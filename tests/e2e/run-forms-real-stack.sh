@@ -147,4 +147,13 @@ if ! node --test --test-reporter=tap tests/e2e/forms-real-stack.spec.mjs >/fixtu
 fi
 grep -Fxq 'ok 1 - Forms real contact stack' /fixture/test.tap
 grep -Fxq '# FORMS_STACK_RECEIPT: contact and inbox verified, retry accepted, delivered webhook deduplicated' /fixture/test.tap
+# Only export the four synthetic captures; logs, secrets and the DB remain private.
+for width in 390 1440; do
+  for stage in contact inbox; do
+    file="/evidence/$stage-$width.png"
+    [[ -s "$file" && ! -L "$file" ]]
+    node -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(b.length<24||b.subarray(0,8).toString("hex")!=="89504e470d0a1a0a"||b.readUInt32BE(16)!==Number(process.argv[2])||b.readUInt32BE(20)===0)process.exit(1)' "$file" "$width"
+    chmod 0644 "$file"
+  done
+done
 echo 'FORMS_STACK_RECEIPT: contact and inbox verified, retry accepted, delivered webhook deduplicated'

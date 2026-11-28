@@ -827,8 +827,13 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: forms-2078-real-stack
-          path: artifacts/forms-2078/*.png
+          path: |
+            artifacts/forms-2078/contact-390.png
+            artifacts/forms-2078/contact-1440.png
+            artifacts/forms-2078/inbox-390.png
+            artifacts/forms-2078/inbox-1440.png
           if-no-files-found: error
+          retention-days: 14
 
       - name: Verify buyer login and reset over real HTTP with disposable MariaDB
         env:
