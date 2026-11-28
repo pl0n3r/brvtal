@@ -23,6 +23,13 @@ if [[ "${1:-}" != --inside ]]; then
     echo 'T31_PROMO_STACK_NOT_PRESENT: no promo evidence'
   fi
   if [[ "${BRVTAL_T31_RECOVERY_REQUIRED:-}" == 1 ]]; then scenarios+=(resend); fi
+  # Always execute refund wiring. Only a tracked, regular spec may certify the full flow.
+  refund_path=tests/e2e/ticketing-refund-real-stack.spec.mjs
+  tracked_refund="$(git ls-tree --name-only HEAD -- "$refund_path")"
+  if [[ -n "$tracked_refund" ]]; then
+    [[ "$tracked_refund" == "$refund_path" && -f "$scratch/source/$refund_path" && ! -L "$scratch/source/$refund_path" ]] || exit 1
+  fi
+  scenarios+=(refund)
   cat > "$scratch/Dockerfile" <<'DOCKERFILE'
 FROM node:22-bookworm-slim AS browser
 RUN npm install --prefix /opt/t31-browser --ignore-scripts --no-audit --no-fund --save-exact playwright-core@1.63.0
@@ -61,6 +68,10 @@ case "$2" in
     spec=tests/e2e/ticketing-promos-real-stack.spec.mjs
     test_name='T31 real promo checkout net payment and idempotent issuance'
     ;;
+  refund)
+    spec=tests/e2e/ticketing-refund-real-stack.spec.mjs
+    test_name='T31 real refund, manual confirmation and QR revocation'
+    ;;
   *) exit 1 ;;
 esac
 [[ "${BRVTAL_T31_ISOLATED:-}" == 1 && -f /.dockerenv && -d /source && -d /fixture ]] || exit 1
@@ -69,12 +80,16 @@ if awk 'NR>1 && $2=="00000000" {found=1} END {exit !found}' /proc/net/route; the
 export DB_NAME="brvtal_test_t31_$(openssl rand -hex 6)"
 [[ "$DB_NAME" =~ ^brvtal_test_t31_[a-f0-9]{12}$ ]] || exit 1
 # Never inherit the synthetic promo switch from the host.
-unset BRVTAL_INTEGRATION_TESTS BRVTAL_T31_RECOVERY
+unset BRVTAL_INTEGRATION_TESTS BRVTAL_T31_RECOVERY BRVTAL_T31_REFUND
+unset BRVTAL_TICKET_REFUNDS_POLICY_ENABLED BRVTAL_TICKET_REFUNDS_MANUAL_ENABLED
+if [[ "$2" == refund ]]; then export BRVTAL_T31_REFUND=1; fi
 if [[ "$2" == resend ]]; then export BRVTAL_T31_RECOVERY=1; fi
 if [[ "$2" == promo ]]; then
   export BRVTAL_INTEGRATION_TESTS=1
 fi
-[[ -f "/source/$spec" && ! -L "/source/$spec" ]] || exit 1
+if [[ "$2" != refund || -e "/source/$spec" || -L "/source/$spec" ]]; then
+  [[ -f "/source/$spec" && ! -L "/source/$spec" ]] || exit 1
+fi
 cp -a /source /tmp/app
 cd /tmp/app
 mkdir -p storage/logs storage/rate_limits storage/buyer_rate_limits /tmp/sessions /tmp/db
@@ -84,6 +99,8 @@ mariadbd --no-defaults --user=root --datadir=/tmp/db --socket=/tmp/t31.sock --pi
 db_pid=$!
 cleanup() {
   [[ -z "${php_pid:-}" ]] || kill "$php_pid" 2>/dev/null || true
+  [[ -z "${refund_policy_off_pid:-}" ]] || kill "$refund_policy_off_pid" 2>/dev/null || true
+  [[ -z "${refund_manual_off_pid:-}" ]] || kill "$refund_manual_off_pid" 2>/dev/null || true
   [[ -z "${provider_pid:-}" ]] || kill "$provider_pid" 2>/dev/null || true
   mariadb --no-defaults --socket=/tmp/t31.sock -uroot -e "DROP DATABASE IF EXISTS $DB_NAME" >/dev/null 2>&1 || true
   kill "$db_pid" 2>/dev/null || true
@@ -108,6 +125,9 @@ done
 if [[ "$2" == resend ]]; then
   "${root[@]}" "$DB_NAME" < database/migration_ticketing_order_notes_01.sql
 fi
+if [[ "$2" == refund ]]; then
+  "${root[@]}" "$DB_NAME" < database/migration_ticketing_refunds_01.sql
+fi
 cat > config/config.php <<'PHP'
 <?php
 return [
@@ -122,6 +142,7 @@ export BRVTAL_TICKET_WOMPI_PRIVATE_KEY=prv_test_fixture_only_123456
 export BRVTAL_TICKET_WOMPI_RECONCILE_REQUESTS_PER_MINUTE=1 BRVTAL_TICKET_WOMPI_RECONCILE_MAX_IN_FLIGHT=1
 export BRVTAL_TICKET_WOMPI_INTEGRITY_SECRET=test_integrity_fixture_only BRVTAL_TICKET_WOMPI_EVENTS_SECRET=test_events_fixture_only
 export BRVTAL_TICKET_WOMPI_ENABLED_METHODS=CARD BRVTAL_TICKET_WOMPI_RETURN_URL=https://brvtal.invalid/return
+if [[ "$2" != promo ]]; then export BRVTAL_TICKET_WOMPI_ENABLED_METHODS=CARD,NEQUI; fi
 export BRVTAL_TICKET_MAIL_MODE=mock BRVTAL_TICKET_MAIL_TESTING=1 BRVTAL_TICKET_MAIL_API_KEY=fixture_only
 export BRVTAL_TICKET_MAIL_DOMAIN=brvtal.invalid BRVTAL_TICKET_MAIL_FROM=test@brvtal.invalid
 # Only event, stock and pre-existing verified synthetic buyers are seeded.
@@ -132,8 +153,9 @@ $pdo=db();
 $pdo->exec("INSERT INTO events(id,title,slug,event_date,status,published_at)
  VALUES(1,'T31 fixture','t31-fixture',DATE_ADD(NOW(),INTERVAL 5 DAY),'published',DATE_SUB(NOW(),INTERVAL 1 DAY))");
 $pdo->exec("INSERT INTO event_ticket_types(id,event_id,name,price,currency,status) VALUES(1,1,'T31 entry',456,'COP','active')");
-$pdo->exec('INSERT INTO ticket_inventory_events VALUES(1,1)');
-$pdo->exec('INSERT INTO ticket_inventory_types(ticket_type_id,event_id,capacity) VALUES(1,1,1)');
+$capacity=getenv('BRVTAL_T31_REFUND')==='1'?3:1;
+$pdo->prepare('INSERT INTO ticket_inventory_events VALUES(1,?)')->execute([$capacity]);
+$pdo->prepare('INSERT INTO ticket_inventory_types(ticket_type_id,event_id,capacity) VALUES(1,1,?)')->execute([$capacity]);
 $q=$pdo->prepare("INSERT INTO ticket_buyers(public_id,email,full_name,password_hash,email_verified_at,status)
  VALUES(RANDOM_BYTES(16),?,?,?,UTC_TIMESTAMP(6),'active')");
 foreach (['buyer','other'] as $name) $q->execute([$name.'@example.test',$name,password_hash('T31 fixture password only!',PASSWORD_DEFAULT)]);
@@ -144,6 +166,7 @@ if (getenv('BRVTAL_T31_RECOVERY') === '1') {
 $staff=$pdo->prepare('INSERT INTO admins(email,password_hash,name,staff_role,is_active) VALUES(?,?,?,?,1)');
 $roles=['door-a'=>'door','door-b'=>'door','no-door'=>'viewer'];
 if (getenv('BRVTAL_T31_RECOVERY') === '1') $roles+=['support-a'=>'superadmin','support-b'=>'superadmin'];
+if (getenv('BRVTAL_T31_REFUND') === '1') $roles+=['refund-owner'=>'superadmin','refund-finance'=>'admin'];
 foreach ($roles as $name=>$role) {
     $staff->execute([$name.'@example.test',password_hash('T31 staff fixture only!',PASSWORD_DEFAULT),$name,$role]);
 }
@@ -191,6 +214,8 @@ $routes=['/index.php','/api/buyer/auth.php','/api/buyer/account.php','/api/ticke
     '/api/index.php/auth','/api/ticketing/checkin.php','/discadmin/ticketing-door.php','/api/ticketing/order-status.php'];
 if (getenv('BRVTAL_T31_RECOVERY') === '1') $routes=array_merge($routes,
     ['/api/ticketing/admin-actions.php','/api/ticketing/admin-entries.php']);
+if (getenv('BRVTAL_T31_REFUND') === '1') $routes=array_merge($routes,
+    ['/api/buyer/refunds.php','/api/ticketing/admin-refunds.php']);
 if (!in_array($path,$routes,true)) {
     http_response_code(404); exit;
 }
@@ -222,17 +247,147 @@ $cycle=brvtal_ticket_mail_worker_cycle(
 echo json_encode($cycle['output'],JSON_THROW_ON_ERROR);
 exit($cycle['exit_code']);
 PHP
+if [[ "$2" == refund ]]; then
+  # No fake paid orders, refund rows, QR credentials or provider grants are seeded.
+  cat > /fixture/refund-guard.php <<'PHP'
+<?php
+require '/tmp/app/config/bootstrap.php';
+require '/tmp/app/config/ticketing_refunds.php';
+$pdo=db();
+$check=static function(bool $ok):void {if (!$ok) throw new RuntimeException('REFUND_FIXTURE_INVALID');};
+$denied=static function(callable $guard) use ($pdo,$check):void {
+    try { $guard($pdo); } catch (DomainException $e) {
+        $check($e->getMessage()==='REFUND_SANDBOX_ONLY'); return;
+    }
+    throw new RuntimeException('REFUND_GUARD_OPEN');
+};
+$check(getenv('BRVTAL_INTEGRATION_TESTS')===false);
+$check((int)$pdo->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
+    AND TABLE_NAME IN ('ticket_refunds','ticket_refund_entries','ticket_refund_adjustments',
+    'ticket_refund_audit','ticket_refund_event_decisions')")->fetchColumn()===5);
+$check((int)$pdo->query('SELECT (SELECT COUNT(*) FROM ticket_refunds)+(SELECT COUNT(*) FROM ticket_refund_entries)
+    +(SELECT COUNT(*) FROM ticket_refund_adjustments)+(SELECT COUNT(*) FROM ticket_refund_audit)
+    +(SELECT COUNT(*) FROM ticket_refund_event_decisions)+(SELECT COUNT(*) FROM ticket_orders)')->fetchColumn()===0);
+$check((int)$pdo->query('SELECT capacity FROM ticket_inventory_events WHERE event_id=1')->fetchColumn()===3);
+$check((int)$pdo->query('SELECT capacity FROM ticket_inventory_types WHERE ticket_type_id=1')->fetchColumn()===3);
+if ($argv[1]==='off') {
+    $check(getenv('BRVTAL_TICKET_REFUNDS_POLICY_ENABLED')===false && getenv('BRVTAL_TICKET_REFUNDS_MANUAL_ENABLED')===false);
+    $denied(brvtalRefundGuard(...));
+} else {
+    $check($argv[1]==='on' && getenv('BRVTAL_TICKET_REFUNDS_POLICY_ENABLED')==='1'
+        && getenv('BRVTAL_TICKET_REFUNDS_MANUAL_ENABLED')==='1');
+    brvtalRefundGuard($pdo);
+}
+$denied(brvtalRefundSandboxGuard(...));
+PHP
+  if ! php /fixture/refund-guard.php off >/fixture/refund-guard.log 2>&1; then
+    echo 'T31_REFUND_DEFAULT_GUARD_FAILED' >&2; exit 1
+  fi
+  # Same real router and DB/session store; separate processes preserve negative flag tests.
+  # The future spec can forward loopback TLS requests to either negative port.
+  export BRVTAL_T31_REFUND_POLICY_OFF_PORT=8081 BRVTAL_T31_REFUND_MANUAL_OFF_PORT=8082
+  php -d curl.cainfo=/fixture/ca.pem -d session.save_path=/tmp/sessions -S 127.0.0.1:8081 -t /tmp/app /fixture/router.php >/fixture/refund-policy-off.log 2>&1 &
+  refund_policy_off_pid=$!
+  BRVTAL_TICKET_REFUNDS_POLICY_ENABLED=1 php -d curl.cainfo=/fixture/ca.pem -d session.save_path=/tmp/sessions -S 127.0.0.1:8082 -t /tmp/app /fixture/router.php >/fixture/refund-manual-off.log 2>&1 &
+  refund_manual_off_pid=$!
+  export BRVTAL_TICKET_REFUNDS_POLICY_ENABLED=1 BRVTAL_TICKET_REFUNDS_MANUAL_ENABLED=1
+fi
 PHP_CLI_SERVER_WORKERS=4 php -d curl.cainfo=/fixture/ca.pem -d session.save_path=/tmp/sessions -S 127.0.0.1:8080 -t /tmp/app /fixture/router.php >/fixture/php.log 2>&1 &
 php_pid=$!
 node tests/e2e/wompi-provider-fixture.mjs >/fixture/provider.log 2>&1 &
 provider_pid=$!
+if [[ "$2" == refund ]]; then
+  # This is only a loopback HTTP wiring baseline, not the HTTPS refund E2E.
+  if ! node --input-type=module >/fixture/refund-baseline.log 2>&1 <<'JS'
+import assert from 'node:assert/strict';
+const ports=[8080,8081,8082];
+const buyerRoute='/api/buyer/refunds.php', staffRoute='/api/ticketing/admin-refunds.php';
+async function request(port,path,session={},body,csrf) {
+  const response=await fetch('http://127.0.0.1:'+port+path,{
+    method:body===undefined?'GET':'POST',redirect:'error',signal:AbortSignal.timeout(5000),
+    headers:{'X-Fixture-TLS':'1',Accept:'application/json',
+      ...(session.cookie?{Cookie:session.cookie}:{}),
+      ...(body===undefined?{}:{'Content-Type':'application/json'}),
+      ...(csrf?{'X-CSRF-Token':csrf}:{})},
+    ...(body===undefined?{}:{body:JSON.stringify(body)})
+  });
+  const cookie=response.headers.getSetCookie().findLast(value=>session.prefix&&value.startsWith(session.prefix));
+  if(cookie) session.cookie=cookie.split(';')[0];
+  return {status:response.status,body:await response.json(),cache:response.headers.get('cache-control')};
+}
+for(const port of ports) {
+  let ready=false;
+  for(let n=0;n<40&&!ready;n++) {
+    try {ready=(await request(port,buyerRoute)).status===401;} catch { /* bounded fixture startup */ }
+    if(!ready) await new Promise(resolve=>setTimeout(resolve,250));
+  }
+  assert.ok(ready,'refund route startup');
+}
+const buyer={prefix:'BRVTAL_BUYER='};
+const challenge=await request(8081,'/api/buyer/auth.php',buyer);
+assert.equal(challenge.status,200);
+const login=await request(8081,'/api/buyer/auth.php',buyer,{action:'login',email:'buyer@example.test',password:'T31 fixture password only!'},challenge.body.csrf);
+assert.equal(login.status,200); assert.equal(login.body.ok,true); assert.ok(buyer.cookie);
+async function staff(name) {
+  const session={prefix:'BRVTAL_ADMIN='};
+  assert.equal((await request(8081,'/api/index.php/auth',session)).status,200);
+  const login=await request(8081,'/api/index.php/auth',session,{email:name+'@example.test',password:'T31 staff fixture only!'});
+  assert.equal(login.status,200); assert.equal(login.body.ok,true); assert.ok(session.cookie);
+  return session;
+}
+const owner=await staff('refund-owner'), finance=await staff('refund-finance'), door=await staff('door-a');
+for(const [path,session] of [[buyerRoute,buyer],[staffRoute,owner],[staffRoute,finance]]) {
+  const result=await request(8081,path,session);
+  assert.equal(result.status,423); assert.equal(result.body.error,'REFUND_SANDBOX_ONLY');
+  assert.match(result.cache,/no-store/);
+}
+for(const port of [8080,8082]) {
+  const result=await request(port,buyerRoute,buyer);
+  assert.equal(result.status,200); assert.deepEqual(result.body.data,[]); assert.match(result.cache,/no-store/);
+  for(const [session,canDecide] of [[owner,true],[finance,false]]) {
+    const admin=await request(port,staffRoute,session);
+    assert.equal(admin.status,200); assert.deepEqual(admin.body.data,[]);
+    assert.equal(admin.body.can_decide,canDecide); assert.match(admin.cache,/no-store/);
+  }
+  assert.equal((await request(port,staffRoute,door)).status,403);
+}
+JS
+  then echo 'T31_REFUND_ROUTE_BASELINE_FAILED' >&2; exit 1; fi
+  if ! php /fixture/refund-guard.php on >/fixture/refund-guard-on.log 2>&1; then
+    echo 'T31_REFUND_FIXTURE_GUARD_FAILED' >&2; exit 1
+  fi
+  [[ ! -e /fixture/audit.jsonl && ! -e /fixture/mail.jsonl ]] || exit 1
+  echo 'T31_REFUND_WIRING_BASELINE_PASS: disposable schema, capacity, real routes, roles and default guards'
+  if [[ ! -f "$spec" ]]; then
+    echo 'T31_REFUND_STACK_NOT_PRESENT: wiring only; no refund certification'
+    exit 0
+  fi
+fi
 # Keep raw TAP and stderr inside the disposable container (no QR or cookies in CI).
 if ! node --test --test-reporter=tap "$spec" >/fixture/test.tap 2>&1; then
   echo "T31_SCENARIO_FAILED: $2" >&2
   exit 1
 fi
 # A file with zero registered tests, or a skipped test, can exit zero.
-if ! grep -Fxq "ok 1 - $test_name" /fixture/test.tap; then
+if [[ "$2" == refund ]]; then
+  # A file without registered tests can produce a passing file wrapper and a log.
+  # The explicit top-level refund test plus receipt must both be present.
+  grep -Fxq "ok 1 - $test_name" /fixture/test.tap || {
+    echo 'T31_REFUND_TEST_MISSING' >&2; exit 1;
+  }
+  # Require actual passing tests and no skipped or TODO subtests.
+  for metric in tests pass; do
+    grep -Eq "^# $metric [1-9][0-9]*$" /fixture/test.tap || exit 1
+  done
+  for metric in fail cancelled skipped todo; do
+    grep -Fxq "# $metric 0" /fixture/test.tap || exit 1
+  done
+  if grep -Eiq '^[[:space:]]*(not )?ok [0-9]+ .*# (SKIP|TODO)([[:space:]]|$)' /fixture/test.tap; then exit 1; fi
+  grep -Fxq '# T31_REFUND_STACK_PASS' /fixture/test.tap || {
+    echo 'T31_REFUND_RECEIPT_MISSING' >&2; exit 1;
+  }
+  echo 'T31_REFUND_STACK_PASS'
+elif ! grep -Fxq "ok 1 - $test_name" /fixture/test.tap; then
   echo "T31_SCENARIO_RECEIPT_MISSING: $2" >&2
   exit 1
 fi

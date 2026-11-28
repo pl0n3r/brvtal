@@ -126,7 +126,7 @@ try {
         formsAdminCheck($page['total']===60,'scope total');
         formsAdminCheck(count($page['items'])<=7 && (!$page['has_more'] || count($page['items'])===7),'requested page size');
         foreach($page['items'] as $item){
-            formsAdminCheck($item['form_key']==='contact'&&!array_key_exists('payload_json',$item)&&!array_key_exists('fields',$item)&&!isset($seen[$item['entry_id']]),'minimal unique list');
+            formsAdminCheck($item['form_key']==='contact'&&($item['revision']===0||$item['revision']===null)&&!array_key_exists('payload_json',$item)&&!array_key_exists('fields',$item)&&!isset($seen[$item['entry_id']]),'minimal unique list');
             $seen[$item['entry_id']]=true;
         }
         $query['cursor']=$page['next_cursor'];
@@ -147,7 +147,7 @@ try {
     $filtered=$get(['view'=>'list','form_key'=>'contact','from'=>'2026-11-10','to'=>'2026-11-10','state'=>'reviewed'])['data'];
     formsAdminCheck($filtered['total']===29,'Bogota half-open UTC range plus state');
     $result=$get($detail)['data'];
-    formsAdminCheck($result['version_number']==1 && $result['fields'][0]['label']==='Mensaje antiguo'
+    formsAdminCheck($result['version_number']==1 && $result['revision']===0 && $result['fields'][0]['label']==='Mensaje antiguo'
         && $result['fields'][0]['value']==='<script>synthetic fixture</script>' && count($result['fields'])===1
         && $result['notifications'][0]['state']==='pending' && !array_key_exists('payload_json',$result)&&!array_key_exists('definition_json',$result),'historical projected detail and durable intent');
     $result=$get(array_replace($detail,['entry_id'=>$id(4)]))['data'];
@@ -180,18 +180,20 @@ try {
     formsAdminCheck($post($note,200,2)['data']['revision']===2,'note revision');
     $managed=$get($detail)['data'];
     formsAdminCheck($managed['state']==='received' && $managed['management_state']==='in_progress'
-        && (int)$managed['revision']===2 && count($managed['notes'])===1
+        && $managed['revision']===2 && count($managed['notes'])===1
         && $managed['notes'][0]['note_text']==='Revisar internamente'
         && (int)$managed['notes'][0]['actor_admin_id']===2,'separate privacy state and audited note');
     $list=$get(['view'=>'list','form_key'=>'contact','management_state'=>'in_progress','limit'=>'100'])['data'];
     formsAdminCheck($list['total']===31 && count($list['items'])===31,'management filter and initial reviewed state');
+    $managedList=array_values(array_filter($list['items'],static fn($item)=>$item['entry_id']===$id(1)));
+    formsAdminCheck(count($managedList)===1 && $managedList[0]['revision']===2,'list revision is JSON integer');
     foreach(['resolved','archived','in_progress','spam','archived','in_progress'] as $i=>$state) {
         $post(array_replace($action,['expected_revision'=>$i+2,'state'=>$state]));
     }
     $pdo->exec("CREATE TRIGGER forms_management_fail BEFORE INSERT ON form_entry_management FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture rollback'");
     try {
         $post(array_replace($note,['expected_revision'=>8]),503);
-        formsAdminCheck((int)$get($detail)['data']['revision']===8,'failed append rollback');
+        formsAdminCheck($get($detail)['data']['revision']===8,'failed append rollback');
     } finally {
         $pdo->exec('DROP TRIGGER forms_management_fail');
     }

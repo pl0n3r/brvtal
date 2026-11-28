@@ -186,8 +186,15 @@ class UploadArtifactV7AdoptionTests(unittest.TestCase):
         self.assertEqual(3, ci.count(image))
         self.assertNotIn("image: mariadb:11.4", ci)
 
-        # Three existing uploads plus the isolated synthetic Finance #2033 evidence.
-        self.assertEqual(4, ci.count("uses: actions/upload-artifact@"))
+        # Preserve all four existing uploads and require the isolated Forms evidence.
+        self.assertEqual(5, ci.count("uses: actions/upload-artifact@"))
+        forms_block = upload_block(ci, target_name="name: forms-2078-real-stack")
+        validate_upload_block(forms_block)
+        self.assertIn("if-no-files-found: error", forms_block)
+        for width in (390, 1440):
+            for stage in ("contact", "inbox", "cms-v1", "cms-v2", "cms-history"):
+                self.assertIn(f"artifacts/forms-2078/{stage}-{width}.png", forms_block)
+        self.assertIn("grep -Fxq 'FORMS_CMS_RECEIPT:", ci)
         finance_block = upload_block(ci, target_name="name: finance-2033-ab-")
         validate_upload_block(finance_block)
         self.assertIn("github.event_name == 'pull_request'", finance_block)

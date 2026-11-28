@@ -77,6 +77,62 @@ try {
     foreach(preg_split('/;\s*(?=CREATE|$)/i',$schemaCopy)?:[] as $stmt) {
         if(trim($stmt)!=='')$db->exec($stmt);
     }
+    $formData = ['form_key'=>'contact','form_name'=>"Contacto & prensa",
+        'entry_reference'=>str_repeat('a',32),'link'=>'https://brvtal.invalid/discadmin/?module=forms'];
+    $beforeForms = (int)$db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn();
+    $formSnapshot = brvtal_mail_delivery_render($db,'form_entry_received',$formData,'forms');
+    mail_delivery_assert($formSnapshot['template_source']==='catalog'
+        && $formSnapshot['template_version']===null
+        && str_contains($formSnapshot['html'],'Contacto &amp; prensa')
+        && str_contains($formSnapshot['html'],'href="https://brvtal.invalid/discadmin/?module=forms"')
+        && str_contains($formSnapshot['text'],$formData['entry_reference'])
+        && !str_contains($formSnapshot['text'],'Evento:')
+        && !str_contains($formSnapshot['text'],'Pedido:')
+        && !str_contains($formSnapshot['text'],'{{form_name}}'), 'forms default has no ticket metadata');
+    foreach ([
+        ['event'=>'Inventado'], ['order_number'=>1], ['email'=>'visitor@example.test'],
+        ['payload'=>['message'=>'secret']], ['form_name'=>'<img src=x onerror=alert(1)>'],
+        ['form_name'=>'visitor@example.test'], ['form_name'=>str_repeat('x',161)],
+        ['form_name'=>"Contacto\r\nBcc: test"], ['entry_reference'=>'visitor@example.test'],
+        ['link'=>'https://evil.invalid/discadmin/?module=forms'],
+        ['link'=>'https://brvtal.invalid/discadmin/?module=forms&entry_id=1'],
+        ['link'=>'https://brvtal.invalid/discadmin/?module=ticketing'],
+        ['link'=>'https://brvtal.invalid/discadmin/?module=forms#secret'],
+        ['link'=>'https://brvtal.invalid/buyer/'], ['link'=>null],
+    ] as $invalidForm) {
+        try {
+            brvtal_mail_delivery_render($db,'form_entry_received',array_replace($formData,$invalidForm),'forms');
+            mail_delivery_assert(false,'unsafe forms input must fail closed');
+        } catch (InvalidArgumentException) {}
+    }
+    foreach ([['form_entry_received','ticketing'],['order_pending','forms']] as [$wrongKey,$wrongScope]) {
+        try {
+            brvtal_mail_delivery_render($db,$wrongKey,$formData,$wrongScope);
+            mail_delivery_assert(false,'cross-scope render must fail closed');
+        } catch (InvalidArgumentException) {}
+    }
+    $formCopy=brvtal_mail_template_catalog()['form_entry_received']['defaults'];
+    $formCopy['message']='Primera versión de {{form_name}}';
+    $formCopy['theme']['accent']='#aabbcc';
+    $formDraft=brvtal_mail_template_save_draft($db,'form_entry_received','forms',$formCopy,1,0);
+    mail_delivery_assert(brvtal_mail_delivery_render($db,'form_entry_received',$formData,'forms')===$formSnapshot,
+        'forms draft does not alter rendering');
+    $formPublished=brvtal_mail_template_publish($db,'form_entry_received','forms',$formDraft['version_id'],1,1);
+    $publishedForm=brvtal_mail_delivery_render($db,'form_entry_received',$formData,'forms');
+    mail_delivery_assert($publishedForm['template_version']===$formPublished['version_id']
+        && $publishedForm['template_source']==='published'
+        && str_contains($publishedForm['html'],'#aabbcc')
+        && str_contains($publishedForm['text'],'Primera versión de Contacto & prensa'),
+        'forms published snapshot uses validated shared renderer and theme');
+    $formCopy['message']='Segunda versión';
+    $formNext=brvtal_mail_template_save_draft($db,'form_entry_received','forms',$formCopy,1,2);
+    brvtal_mail_template_publish($db,'form_entry_received','forms',$formNext['version_id'],1,3);
+    $formRestore=brvtal_mail_template_rollback($db,'form_entry_received','forms',$formDraft['version_id'],1,4);
+    $restoredForm=brvtal_mail_delivery_render($db,'form_entry_received',$formData,'forms');
+    mail_delivery_assert($restoredForm['template_version']===$formRestore['version_id']
+        && $restoredForm['html']===$publishedForm['html']
+        && (int)$db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn()===$beforeForms,
+        'forms restore preserves content and never enqueues or sends');
     $recovery=brvtal_ticket_mail_render('ticket_recovery',
         ['event'=>'Noche de prueba','link'=>'https://brvtal.invalid/buyer/'],$db);
     mail_delivery_assert($recovery['template_key']==='ticket_recovery'

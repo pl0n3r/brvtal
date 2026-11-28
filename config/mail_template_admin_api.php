@@ -118,13 +118,16 @@ function brvtalMailAdminMediaAuthorized(PDO $pdo): callable
     };
 }
 
-/** The preview is plain structured copy, with only a synthetic event variable. */
+/** The preview is plain structured copy, with synthetic variables only. */
 function brvtalMailAdminPreview(array $document): array
 {
     $result = $document;
     foreach (['subject','preheader','title','message','cta','footer'] as $field) {
         if (isset($result[$field]) && is_string($result[$field])) {
-            $result[$field] = str_replace('{{event_name}}', 'Evento de prueba', $result[$field]);
+            $result[$field] = strtr($result[$field], [
+                '{{event_name}}' => 'Evento de prueba',
+                '{{form_name}}' => 'Formulario de prueba',
+            ]);
         }
     }
     return ['template_copy'=>$result, 'synthetic'=>true, 'mail_sent'=>false];

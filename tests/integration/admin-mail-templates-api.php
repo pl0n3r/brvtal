@@ -52,6 +52,15 @@ admin_mail_reject(static fn()=>brvtalMailAdminParsePost(array_replace($draft,['r
     'reject non-integer CAS');
 admin_mail_reject(static fn()=>brvtalMailAdminParsePost(['action'=>'publish','key'=>'order_pending',
     'scope'=>'ticketing','version_id'=>true,'revision'=>1]),'reject boolean version id');
+$formCopy = $catalog['form_entry_received']['defaults'];
+$formPreview = brvtalMailAdminParsePost(['action'=>'preview','key'=>'form_entry_received',
+    'scope'=>'forms','template_copy'=>$formCopy]);
+$syntheticForm = brvtalMailAdminPreview(brvtal_mail_template_validate(
+    'form_entry_received','forms',$formPreview['template_copy']));
+admin_mail_check(str_contains($syntheticForm['template_copy']['message'],'Formulario de prueba')
+    && !str_contains($syntheticForm['template_copy']['message'],'{{form_name}}')
+    && $syntheticForm['mail_sent']===false && $syntheticForm['synthetic']===true,
+    'forms preview uses only synthetic copy');
 $unsafe = $copy; $unsafe['message'] = 'Token {{token}}';
 admin_mail_reject(static fn()=>brvtal_mail_template_validate('order_pending','ticketing',$unsafe),
     'preview rejects sensitive variables');
@@ -95,11 +104,22 @@ admin_mail_check($active['source']==='catalog' && $active['revision']===0,
 admin_mail_reject(static fn()=>brvtalMailAdminDispatch($pdo,'admin',7,'POST',$draft,$audit),
     'read-only admin cannot mutate',DomainException::class);
 $catalogResponse=brvtalMailAdminDispatch($pdo,'admin',7,'GET',['view'=>'catalog'],$audit);
-admin_mail_check(count($catalogResponse['items'])===14,'catalog includes independent recovery template');
+admin_mail_check(count($catalogResponse['items'])===15,'catalog includes independent recovery and forms templates');
 $recoveryItem = array_values(array_filter($catalogResponse['items'],
     static fn(array $item): bool => $item['key'] === 'ticket_recovery'));
 admin_mail_check(count($recoveryItem)===1 && $recoveryItem[0]['scope']==='ticketing',
     'editor discovers recovery through catalog API');
+$formItem = array_values(array_filter($catalogResponse['items'],
+    static fn(array $item): bool => $item['key'] === 'form_entry_received'));
+admin_mail_check(count($formItem)===1 && $formItem[0]['scope']==='forms'
+    && $formItem[0]['allowed_variables']===['form_name'],'forms is discoverable without entry access');
+$formDraftRequest = brvtalMailAdminParsePost(['action'=>'save_draft','key'=>'form_entry_received',
+    'scope'=>'forms','template_copy'=>$formCopy,'revision'=>0]);
+admin_mail_reject(static fn()=>brvtalMailAdminDispatch($pdo,'admin',7,'POST',$formDraftRequest,$audit),
+    'ordinary mail reader cannot mutate forms template',DomainException::class);
+$formPreviewResponse=brvtalMailAdminDispatch($pdo,'admin',7,'POST',$formPreview,$audit);
+admin_mail_check($formPreviewResponse===$syntheticForm && count($events)===0,
+    'forms preview never sends or stores');
 $previewResponse=brvtalMailAdminDispatch($pdo,'admin',7,'POST',$preview,$audit);
 admin_mail_check($previewResponse['mail_sent']===false && count($events)===0,
     'preview never sends, logs or saves');
@@ -258,5 +278,13 @@ foreach (['verify_account'=>'verify','reset_password'=>'confirm-reset'] as $key=
     admin_mail_check($auth['template_key']===$key && $auth['template_version']===null
         && str_contains($auth['text'],'accion='.$action),'auth renderer unchanged');
 }
+$formSaved=brvtalMailAdminDispatch($pdo,'owner',7,'POST',$formDraftRequest,$audit);
+$formPublish=brvtalMailAdminParsePost(['action'=>'publish','key'=>'form_entry_received',
+    'scope'=>'forms','version_id'=>$formSaved['version_id'],'revision'=>1]);
+admin_mail_reject(static fn()=>brvtalMailAdminDispatch($pdo,'admin',7,'POST',$formPublish,$audit),
+    'ordinary mail reader cannot publish forms template',DomainException::class);
+$formPublished=brvtalMailAdminDispatch($pdo,'owner',7,'POST',$formPublish,$audit);
+admin_mail_check($formPublished['mail_sent']===false && $formPublished['state']==='published',
+    'owner publishes forms copy without sending');
 echo "BRVTAL recovery renderer synthetic MariaDB contract passed.\n";
 echo "BRVTAL mail admin synthetic MariaDB integration passed.\n";
