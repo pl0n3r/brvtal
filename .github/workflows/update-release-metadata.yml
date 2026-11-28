@@ -814,7 +814,7 @@ jobs:
           bash tests/e2e/run-ticketing-real-stack.sh | tee "$receipt"
           grep -q '^T31_CHECKOUT_STACK_PASS:' "$receipt"
 
-      - name: Run mandatory isolated Contact Forms real stack
+      - name: Run mandatory isolated Contact and CMS Forms real stack
         shell: bash
         run: |
           set -euo pipefail
@@ -822,8 +822,9 @@ jobs:
           trap 'rm -f "$receipt"' EXIT
           bash tests/e2e/run-forms-real-stack.sh | tee "$receipt"
           grep -q '^BRVTAL_FORMS_REAL_STACK_PASS:' "$receipt"
+          grep -Fxq 'FORMS_CMS_RECEIPT: published v1/v2, historical inbox, rollback, permissions, export and delivery verified' "$receipt"
 
-      - name: Upload Contact Forms synthetic screenshots
+      - name: Upload Contact and CMS Forms synthetic screenshots
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: forms-2078-real-stack
@@ -832,6 +833,12 @@ jobs:
             artifacts/forms-2078/contact-1440.png
             artifacts/forms-2078/inbox-390.png
             artifacts/forms-2078/inbox-1440.png
+            artifacts/forms-2078/cms-v1-390.png
+            artifacts/forms-2078/cms-v1-1440.png
+            artifacts/forms-2078/cms-v2-390.png
+            artifacts/forms-2078/cms-v2-1440.png
+            artifacts/forms-2078/cms-history-390.png
+            artifacts/forms-2078/cms-history-1440.png
           if-no-files-found: error
           retention-days: 14
 
