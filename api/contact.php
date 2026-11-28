@@ -70,9 +70,9 @@ try {
         } catch (DomainException) {
             json_response(['ok' => false, 'error' => 'CONTACT_INTENT_CONFLICT'], 409);
         }
-        // The entry is already committed: keep the owner's usual mail as best effort,
-        // once per new entry, until the durable notification bridge (#2066) exists.
-        if ($fresh) {
+        // Legacy delivery owns only entries captured while the bridge is disabled.
+        // Once enabled, the durable intent owns delivery; never send both.
+        if ($fresh && !brvtalFormsNotificationsEnabled($config)) {
             try {
                 $sent = brvtal_contact_send($validation['data'], $config);
             } catch (Throwable) {
