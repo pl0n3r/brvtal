@@ -230,6 +230,10 @@ try {
     // Real CLI with temporary private config, mock-only provider, and no Wompi/issuance schema.
     $sandbox=sys_get_temp_dir().'/brvtal-forms-worker-'.bin2hex(random_bytes(6));
     $repo=dirname(__DIR__,2);
+    // The real CLI master key enables optional secret lookups even in mock mode.
+    // Mirror the encrypted-store schema, with no actual secrets or staff records.
+    $db->exec('CREATE TABLE admins (id INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB');
+    $db->exec((string)file_get_contents($repo.'/database/migration_integration_secrets_01.sql'));
     formsNotifyCheck(mkdir($sandbox.'/ops',0700,true) && mkdir($sandbox.'/config',0700,true),'CLI sandbox');
     try {
         formsNotifyCheck(copy($repo.'/ops/ticketing-mail-worker.php',$sandbox.'/ops/ticketing-mail-worker.php'),'CLI entrypoint');
