@@ -216,9 +216,21 @@ async function cmsFlow(browser,admin,nonOwner,request,armRace,wasReleased){
   await admin.getByRole('button',{name:'Ver respuestas de '+form,exact:true}).click({timeout:15000});
   await admin.getByRole('button',{name:'Ver respuesta '+one,exact:true}).click();
   await admin.getByRole('heading',{name:'Detalle de respuesta'}).waitFor();
-  check(await admin.getByText('Mensaje original',{exact:true}).isVisible()&&await admin.getByText(cmsValues[0],{exact:true}).isVisible()
-    &&await admin.getByText(attack,{exact:true}).isVisible()&&await admin.evaluate(()=>window.formsXss!==true),'historical UI safe text');
-  await captureCms(admin,'cms-history',admin.locator('[data-admin-module="forms"]'));
+  const managed=await adminCall(admin,detail(one));
+  check(managed.status===200&&managed.data.data.management_enabled===true
+    &&Number(managed.data.data.revision)===2&&managed.data.data.notes.length===1
+    &&managed.data.data.notes[0].note_text===attack,'historical management API snapshot');
+  const workspace=admin.locator('[data-admin-module="forms"]');
+  // Wait for the actual workspace render, not merely its initial heading.
+  for(const [value,label] of [['Mensaje original','historical label'],[cmsValues[0],'historical value'],[attack,'historical note']]){
+    try{await workspace.getByText(value,{exact:true}).waitFor({state:'visible',timeout:5000});}
+    catch{
+      console.log('FORMS_PHASE UI '+label+' revision type '+typeof managed.data.data.revision);
+      throw new Error(label+' not visible');
+    }
+  }
+  check(await admin.evaluate(()=>window.formsXss!==true),'historical UI XSS not executed');
+  await captureCms(admin,'cms-history',workspace);
   row=await write({action:'disable',form_key:form,revision:row.revision});
   check(row.state==='disabled','disable through definition API');
   await page.reload({waitUntil:'domcontentloaded'});
