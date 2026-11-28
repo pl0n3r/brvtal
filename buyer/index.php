@@ -59,6 +59,12 @@
           </section>
           <button id="more" class="account-secondary" hidden type="button">Ver más pedidos</button>
         </section>
+        <section id="recovery-preferences" class="account-panel" aria-labelledby="recovery-title" hidden>
+          <div class="account-section-head"><h2 id="recovery-title">Preferencias de recuperación</h2></div>
+          <p>Retira el consentimiento para recordatorios de compras pendientes por evento. Los mensajes ya enviados no se pueden retirar; tus entradas y correos de compra no cambian.</p>
+          <p id="recovery-feedback" class="account-feedback" role="status" aria-live="polite" tabindex="-1"></p>
+          <div id="recovery-items" class="account-orders"></div>
+        </section>
         <section id="refund-list" class="account-panel account-refunds" aria-labelledby="refund-title">
           <div class="account-section-head"><h2 id="refund-title">Devoluciones</h2></div>
           <div id="refund-items" aria-live="polite"><p>Cargando solicitudes…</p></div>
@@ -189,6 +195,48 @@
     if(order.payment_status==='discrepancy')return 'Estado por confirmar';
     return 'Evidencia no disponible';
   }
+  let recoveryAvailable=false;
+  async function loadRecoveryPreferences(){
+    const section=$('recovery-preferences'),target=$('recovery-items'),status=$('recovery-feedback');
+    section.hidden=false;target.replaceChildren();status.textContent='Cargando preferencias…';status.dataset.tone='neutral';
+    try{
+      const response=await fetch(api+'?recovery_preferences=1',{credentials:'same-origin',cache:'no-store'});
+      if(response.status===401||response.status===404){section.hidden=true;return;}
+      const result=await response.json();
+      if(!response.ok||!result.ok||!Array.isArray(result.data))throw Error('API');
+      status.textContent='';
+      if(!result.data.length){status.textContent='No tienes consentimientos de recuperación registrados.';return;}
+      for(const preference of result.data){
+        const id=preference.event_id;
+        if(!Number.isSafeInteger(id)||id<1||!['active','revoked','unavailable'].includes(preference.state))throw Error('API');
+        const row=el('article');row.className='account-order';
+        const state=el('p',preference.state==='revoked'?'Consentimiento retirado':preference.state==='active'?'Consentimiento vigente':'Consentimiento no vigente');
+        row.append(el('h3',preference.event_title),state);
+        if(preference.state!=='revoked'){
+          const button=el('button','Retirar consentimiento');button.type='button';
+          button.setAttribute('aria-label','Retirar consentimiento de '+preference.event_title);
+          button.addEventListener('click',async()=>{
+            if(button.disabled)return;
+            button.disabled=true;status.textContent='Retirando consentimiento…';status.dataset.tone='neutral';
+            try{
+              const r=await fetch(api,{method:'POST',credentials:'same-origin',cache:'no-store',
+                headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({action:'recovery_optout',event_id:id})});
+              const data=await r.json();
+              if(!r.ok||!data.ok||data.state!=='revoked')throw Error('API');
+              state.textContent='Consentimiento retirado';status.textContent='Baja confirmada para '+preference.event_title+'.';
+              status.focus();button.remove();
+            }catch(_){status.textContent='No pudimos confirmar la baja. Inténtalo de nuevo.';status.dataset.tone='error';button.disabled=false;}
+          });
+          row.append(button);
+        }
+        target.append(row);
+      }
+    }catch(_){
+      target.replaceChildren();status.textContent='No pudimos cargar tus preferencias.';status.dataset.tone='error';
+      const retry=el('button','Reintentar');retry.type='button';retry.className='account-secondary';
+      retry.addEventListener('click',loadRecoveryPreferences);target.append(retry);
+    }
+  }
   const refundsApi='/api/buyer/refunds.php';
   const refundStates={requested:'Solicitada',approved:'Aprobada',processing:'En proceso',manual_pending:'Pendiente manual',
     refunded:'Reembolsada',rejected:'Rechazada',failed:'Fallida'};
@@ -314,6 +362,7 @@
       if(r.status===401){location.href='/buyer/login.php';return;}
       if(!r.ok)throw Error('API');const result=(await r.json()).data;if(request!==accountRequest)return;
       if(!result||!Array.isArray(result.orders))throw Error('API');
+      recoveryAvailable=result.recovery_preferences_available===true;
       const invitations=Array.isArray(result.courtesies)?result.courtesies.filter(entry=>entry?.origin==='courtesy'):[];
       rememberEvents([...result.orders,...invitations]);
       if(!result.orders.length&&!append){
@@ -433,7 +482,7 @@
     finally{URL.revokeObjectURL(svgUrl);}
   });
   (async()=>{try{const r=await fetch('/api/buyer/auth.php',{credentials:'same-origin',cache:'no-store'});const d=await r.json();
-    if(!r.ok||!d.authenticated){if(scopedPurchases.length){showScopedPurchases();return;}location.href='/buyer/login.php';return;}csrf=String(d.csrf||'');if(!csrf)throw Error('AUTH');await load();await loadRefunds();
+    if(!r.ok||!d.authenticated){if(scopedPurchases.length){showScopedPurchases();return;}location.href='/buyer/login.php';return;}csrf=String(d.csrf||'');if(!csrf)throw Error('AUTH');await load();await Promise.all([loadRefunds(),recoveryAvailable?loadRecoveryPreferences():Promise.resolve()]);
   }catch(_){if(scopedPurchases.length){showScopedPurchases();return;}feedback.textContent='No está disponible tu cuenta. Reintenta más tarde.';orders.replaceChildren();}})();
 })();
 </script></body></html>

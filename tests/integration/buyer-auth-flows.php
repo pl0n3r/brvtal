@@ -41,7 +41,7 @@ function buyerAuthMissingMailKeyHttpCheck(
         $root = $directory . '/app';
         buyerAuthAssert(mkdir($root, 0700), 'create isolated HTTP document root');
         $listing = proc_open(['git','ls-files','-z','--','config','database','templates',
-            'api/buyer/auth.php','api/health.php'], [
+            'api/buyer/auth.php','api/buyer/account.php','api/health.php'], [
             0=>['pipe','r'], 1=>['pipe','w'], 2=>['pipe','w'],
         ], $listingPipes, $sourceRoot);
         buyerAuthAssert(is_resource($listing), 'enumerate tracked fixture source files');
@@ -102,6 +102,7 @@ function buyerAuthMissingMailKeyHttpCheck(
         $environment['BRVTAL_TICKET_MAIL_TESTING'] = '1';
         $environment['BRVTAL_TICKET_MAIL_PRIVACY_APPROVED'] = '1';
         $environment['BRVTAL_TICKET_MAIL_MODE'] = 'disabled';
+        $environment['BRVTAL_RECOVERY_PREFERENCES_FIXTURE'] = $resetScenario !== null ? '1' : '0';
         $command = [PHP_BINARY, '-d', 'auto_prepend_file=' . $prependPath,
             '-d', 'session.save_path=' . $directory . '/sessions',
             '-S', '127.0.0.1:' . $listenPort, '-t', $root];
@@ -212,6 +213,48 @@ function buyerAuthMissingMailKeyHttpCheck(
             $beforeReset = $send('/api/buyer/auth.php', 'GET', null, ['Cookie: '.$authenticatedCookie]);
             buyerAuthAssert(($beforeReset['json']['authenticated'] ?? false) === true,
                 'persisted cookie authenticates before reset');
+
+            // #2133: the real account route shares the same persisted session, not a mock.
+            $db->exec("CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,title VARCHAR(160)) ENGINE=InnoDB");
+            $db->exec((string)file_get_contents($sourceRoot.'/database/migration_ticketing_recovery_01.sql'));
+            $db->exec("INSERT INTO events VALUES (213301,'Fixture propio'),(213302,'Fixture ajeno')");
+            $owner=(int)$db->query("SELECT id FROM ticket_buyers WHERE email='buyer@example.test'")->fetchColumn();
+            $db->exec("INSERT INTO ticket_buyers(public_id,email,status,email_verified_at) VALUES
+                (UNHEX(REPLACE(UUID(),'-','')),'foreign-2133@example.test','active',UTC_TIMESTAMP(6))");
+            $foreign=(int)$db->lastInsertId();
+            $db->exec("INSERT INTO ticket_recovery_consents VALUES
+                ($owner,213301,'marketing-v1',UTC_TIMESTAMP(6),NULL,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 DAY)),
+                ($foreign,213302,'marketing-v1',UTC_TIMESTAMP(6),NULL,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 DAY))");
+            $path='/api/buyer/account.php';
+            $getPath=$path.'?recovery_preferences=1';
+            $auth=['Cookie: '.$authenticatedCookie,'X-CSRF-Token: '.$authenticatedCsrf];
+            $payload=['action'=>'recovery_optout','event_id'=>213301];
+            $sessions=$db->query('SELECT * FROM ticket_buyer_sessions ORDER BY id')->fetchAll();
+            buyerAuthAssert($send($getPath)['status']===401 && $send($path,'POST',$payload)['status']===401,
+                'anonymous preferences denied');
+            $before=$send($getPath,'GET',null,$auth);
+            buyerAuthAssert($before['status']===200 && $before['json']['data']===
+                [['event_id'=>213301,'event_title'=>'Fixture propio','state'=>'active']], 'authenticated preferences scoped to owner');
+            buyerAuthAssert($send($path,'POST',$payload,['Cookie: '.$authenticatedCookie])['status']===403,
+                'optout requires CSRF');
+            buyerAuthAssert($send($path,'POST',array_replace($payload,['event_id'=>213302]),$auth)['status']===404
+                && $send($path,'POST',array_replace($payload,['event_id'=>213303]),$auth)['status']===404
+                && $send($path,'POST',$payload+['buyer_id'=>$foreign],$auth)['status']===422,'foreign/absent/payload identity denied');
+            buyerAuthAssert((int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consents WHERE revoked_at_utc IS NULL')->fetchColumn()===2,
+                'GET and denied POST preserve consent');
+            $withdraw=$send($path,'POST',$payload,$auth);
+            $revoked=$db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$owner")->fetchColumn();
+            buyerAuthAssert($withdraw['status']===200 && $withdraw['json']['state']==='revoked' && $revoked!==null
+                && $send($path,'POST',$payload,$auth)['status']===200
+                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$owner")->fetchColumn()===$revoked,
+                'HTTP optout persists and replay does not alter timestamp');
+            buyerAuthAssert($send($getPath,'GET',null,$auth)['json']['data'][0]['state']==='revoked'
+                && (int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consents')->fetchColumn()===2
+                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$foreign")->fetchColumn()===null
+                && $db->query('SELECT * FROM ticket_buyer_sessions ORDER BY id')->fetchAll()===$sessions,'owner revoked only; sessions unchanged');
+            $db->exec('DROP TABLE ticket_recovery_previews,ticket_recovery_consents,events');
+            $db->exec("DELETE FROM ticket_buyers WHERE id=$foreign");
+            echo "BR2133_HTTP_OPTOUT_PASS: real login, CSRF, owner scope, persisted replay and denied foreign\n";
             $reset = $send('/api/buyer/auth.php', 'POST',
                 ['action'=>'confirm-reset','token'=>$resetScenario['token'],
                     'password'=>$resetScenario['password']],

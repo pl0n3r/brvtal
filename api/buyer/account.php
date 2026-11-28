@@ -3,6 +3,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/../../config/bootstrap.php';
 require_once __DIR__ . '/../../config/buyer_auth.php';
 require_once __DIR__ . '/../../config/buyer_account.php';
+require_once __DIR__ . '/../../config/ticketing_recovery.php';
 
 header('Cache-Control: private, no-store, max-age=0');
 header('Referrer-Policy: no-referrer');
@@ -21,14 +22,32 @@ try {
         json_response(['ok'=>false,'error'=>'AUTH_REQUIRED'],401);
     }
     if ($method==='GET') {
+        if ($_GET === ['recovery_preferences'=>'1']) {
+            $preferences=brvtalRecoveryBuyerPreferences($db,$buyer);
+            if ($preferences === null) json_response(['ok'=>false,'error'=>'PREFERENCE_UNAVAILABLE'],404);
+            json_response(['ok'=>true,'data'=>$preferences]);
+        }
         $filters=brvtalBuyerAccountFilters($_GET);
-        json_response(['ok'=>true,'data'=>brvtalBuyerAccountOrders($db,$buyer,$filters)]);
+        $data=brvtalBuyerAccountOrders($db,$buyer,$filters);
+        if (brvtalRecoveryBuyerAllowed($db,$buyer)) $data['recovery_preferences_available']=true;
+        json_response(['ok'=>true,'data'=>$data]);
     }
     if (!brvtalBuyerCsrfValid($_SERVER['HTTP_X_CSRF_TOKEN'] ?? null)) {
         json_response(['ok'=>false,'error'=>'CSRF_INVALID'],403);
     }
     $body=input_json();
     $action = $body['action'] ?? null;
+    if ($action === 'recovery_optout') {
+        $event=$body['event_id'] ?? null;
+        if (!is_int($event) || $event < 1 || $event > 4294967295
+            || array_diff(array_keys($body),['action','event_id'])) {
+            json_response(['ok'=>false,'error'=>'INVALID_REQUEST'],422);
+        }
+        if (!brvtalRecoveryBuyerWithdraw($db,$buyer,$event)) {
+            json_response(['ok'=>false,'error'=>'PREFERENCE_UNAVAILABLE'],404);
+        }
+        json_response(['ok'=>true,'state'=>'revoked']);
+    }
     if (!in_array($action, ['qr','qr_stored'], true)
         || !is_string($body['ticket_id'] ?? null)
         || array_diff(array_keys($body), $action === 'qr'
