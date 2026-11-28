@@ -218,7 +218,7 @@ async function cmsFlow(browser,admin,nonOwner,request,armRace,wasReleased){
   await admin.getByRole('heading',{name:'Detalle de respuesta'}).waitFor();
   const managed=await adminCall(admin,detail(one));
   check(managed.status===200&&managed.data.data.management_enabled===true
-    &&Number(managed.data.data.revision)===2&&managed.data.data.notes.length===1
+    &&managed.data.data.revision===2&&managed.data.data.notes.length===1
     &&managed.data.data.notes[0].note_text===attack,'historical management API snapshot');
   const workspace=admin.locator('[data-admin-module="forms"]');
   // Wait for the actual workspace render, not merely its initial heading.
