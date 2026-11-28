@@ -304,6 +304,26 @@ Producto: `pl0n3r/brvtal`
 - Proveedores: ninguno_declarado
 - Retención: `review_required`
 
+## ticket_recovery_consent_grant
+
+- Categoría: `contact`
+- Campos de software: `id`, `buyer_id`, `event_id`, `policy_version`, `origin`, `consented_at_utc`, `expires_at_utc`, `revoked_at_utc`, `active_slot`
+- Finalidad: `event_scoped_recovery_consent_generation_history`
+- Base documentada: `review_required` (revisión jurídica requerida)
+- Consentimiento: `review_required`
+- Proveedores: ninguno_declarado
+- Retención: `review_required`
+
+## ticket_recovery_consent_projection
+
+- Categoría: `contact`
+- Campos de software: `buyer_id`, `event_id`, `policy_version`, `consented_at_utc`, `revoked_at_utc`, `expires_at_utc`
+- Finalidad: `legacy_event_scoped_recovery_consent_projection`
+- Base documentada: `review_required` (revisión jurídica requerida)
+- Consentimiento: `review_required`
+- Proveedores: ninguno_declarado
+- Retención: `review_required`
+
 ## ticket_waitlist
 
 - Categoría: `contact`
