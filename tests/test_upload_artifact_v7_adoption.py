@@ -192,8 +192,9 @@ class UploadArtifactV7AdoptionTests(unittest.TestCase):
         validate_upload_block(forms_block)
         self.assertIn("if-no-files-found: error", forms_block)
         for width in (390, 1440):
-            for stage in ("contact", "inbox"):
+            for stage in ("contact", "inbox", "cms-v1", "cms-v2", "cms-history"):
                 self.assertIn(f"artifacts/forms-2078/{stage}-{width}.png", forms_block)
+        self.assertIn("grep -Fxq 'FORMS_CMS_RECEIPT:", ci)
         finance_block = upload_block(ci, target_name="name: finance-2033-ab-")
         validate_upload_block(finance_block)
         self.assertIn("github.event_name == 'pull_request'", finance_block)

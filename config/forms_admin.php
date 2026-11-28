@@ -162,6 +162,8 @@ function brvtalFormsAdminReadSnapshot(PDO $pdo, array $input): array
         $q=$pdo->prepare('SELECT action_key,state,created_at_utc FROM form_notification_intents WHERE entry_id=UNHEX(?) ORDER BY action_key');
         $q->execute([$row['entry_id']]);
         $notifications = $q->fetchAll(PDO::FETCH_ASSOC);
+        // MariaDB may return CASE/COALESCE numeric expressions as strings.
+        $row['revision'] = $row['revision'] === null ? null : (int)$row['revision'];
         $notes = [];
         if ($row['revision'] !== null) {
             $q = $pdo->prepare("SELECT revision,actor_admin_id,created_at_utc,note_text
@@ -191,6 +193,9 @@ function brvtalFormsAdminReadSnapshot(PDO $pdo, array $input): array
     $items=$q->fetchAll(PDO::FETCH_ASSOC);
     $more=count($items)>$limit;
     if ($more) array_pop($items);
+    foreach ($items as $i => $item) {
+        $items[$i]['revision'] = $item['revision'] === null ? null : (int)$item['revision'];
+    }
     return ['items' => $items, 'total' => $total, 'has_more' => $more, 'next_cursor' => $more?$items[count($items)-1]['entry_id']:null];
 }
 

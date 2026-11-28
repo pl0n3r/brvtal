@@ -30,13 +30,13 @@ DOCKERFILE
   target="artifacts/forms-2078"
   mkdir -p "$target"
   for width in 390 1440; do
-    for stage in contact inbox; do
+    for stage in contact inbox cms-v1 cms-v2 cms-history; do
       file="$stage-$width.png"
       [[ -s "$scratch/evidence/$file" && ! -L "$scratch/evidence/$file" ]]
       cp "$scratch/evidence/$file" "$target/$file"
     done
   done
-  echo 'BRVTAL_FORMS_REAL_STACK_PASS: browser contact, durable identity, owner inbox, retry and signed webhook'
+  echo 'BRVTAL_FORMS_REAL_STACK_PASS: browser contact, CMS v1/v2, durable identity, owner inbox, retry and signed webhook'
   exit 0
 fi
 [[ $# == 1 && "$1" == --inside && "$BRVTAL_FORMS_ISOLATED" == 1 && -f /.dockerenv ]] || exit 1
@@ -65,6 +65,7 @@ for migration in content_core_01 artist_collective_membership_01 releases_01 blo
   ticketing_mail_history_01 zz_ticketing_wompi_reconcile_01 forms_entries_01 forms_registry_01 forms_management_01; do
   "${root[@]}" "$DB_NAME" < "database/migration_$migration.sql"
 done
+printf '{}\n' > /fixture/approvals.json
 cat > config/config.php <<'PHP'
 <?php
 return [
@@ -73,7 +74,8 @@ return [
  'security'=>['csrf_key'=>str_repeat('c',32),'encryption_key'=>str_repeat('e',32),'integration_secret_master_key'=>str_repeat('a',64)],
  'contact'=>['capture'=>['enabled'=>true,'privacy_approved'=>true,'notice_version'=>'fixture','retention_days'=>2,'retention_policy_key'=>'fixture']],
  'ticketing'=>['mail'=>['webhook_secret'=>'whsec_'.base64_encode(str_repeat('s',32))]],
- 'forms'=>['admin_read_enabled'=>true,'privacy_approved'=>true,'admin_manage_enabled'=>false,
+ 'forms'=>['admin_read_enabled'=>true,'privacy_approved'=>true,'admin_manage_enabled'=>true,'admin_definition_enabled'=>true,
+  'public_submit_enabled'=>true,'public_submit_policies'=>json_decode(file_get_contents('/fixture/approvals.json'),true,16,JSON_THROW_ON_ERROR),
   'notifications'=>['enabled'=>true,'privacy_approved'=>true,'recipient'=>'forms@brvtal.invalid']],
 ];
 PHP
@@ -130,9 +132,13 @@ $result=brvtal_ticket_mail_worker_cycle(
     static fn($pdo)=>brvtal_ticket_mail_deliver_one($pdo,static function($payload,$headers) {
         $keys=array_values(array_filter($headers,static fn($line)=>str_starts_with($line,'Idempotency-Key: ')));
         if (count($keys)!==1 || !in_array('Authorization: Bearer ',$headers,true)) throw new RuntimeException('FIXTURE_TRANSPORT');
-        $file='/fixture/mail.jsonl'; $first=!is_file($file);
+        $file='/fixture/mail.jsonl'; $first=true;
+        foreach (is_file($file) ? file($file,FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [] as $line) {
+            if (json_decode($line,true,16,JSON_THROW_ON_ERROR)['key']===$keys[0]) $first=false;
+        }
         file_put_contents($file,json_encode(['key'=>$keys[0],'payload'=>$payload],JSON_THROW_ON_ERROR)."\n",FILE_APPEND|LOCK_EX);
-        return $first ? ['status'=>503,'body'=>'{}','retry_after'=>60] : ['status'=>200,'body'=>'{"id":"forms-fixture-delivered"}'];
+        $provider=str_contains($keys[0],':contact_notify_bridge:') ? 'forms-fixture-delivered' : 'forms-fixture-'.hash('sha256',$keys[0]);
+        return $first ? ['status'=>503,'body'=>'{}','retry_after'=>60] : ['status'=>200,'body'=>json_encode(['id'=>$provider],JSON_THROW_ON_ERROR)];
     })
 );
 echo json_encode($result,JSON_THROW_ON_ERROR);
@@ -145,11 +151,12 @@ if ! node --test --test-reporter=tap tests/e2e/forms-real-stack.spec.mjs >/fixtu
   grep -E '^# (FORMS_PHASE|fixture operation failed)' /fixture/test.tap >&2 || true
   exit 1
 fi
-grep -Fxq 'ok 1 - Forms real contact stack' /fixture/test.tap
+grep -Fxq 'ok 1 - Forms real Contact and CMS stack' /fixture/test.tap
 grep -Fxq '# FORMS_STACK_RECEIPT: contact and inbox verified, retry accepted, delivered webhook deduplicated' /fixture/test.tap
-# Only export the four synthetic captures; logs, secrets and the DB remain private.
+grep -Fxq '# FORMS_CMS_RECEIPT: published v1/v2, historical inbox, rollback, permissions, export and delivery verified' /fixture/test.tap
+# Only export explicitly named synthetic captures; logs, secrets and the DB remain private.
 for width in 390 1440; do
-  for stage in contact inbox; do
+  for stage in contact inbox cms-v1 cms-v2 cms-history; do
     file="/evidence/$stage-$width.png"
     [[ -s "$file" && ! -L "$file" ]]
     node -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(b.length<24||b.subarray(0,8).toString("hex")!=="89504e470d0a1a0a"||b.readUInt32BE(16)!==Number(process.argv[2])||b.readUInt32BE(20)===0)process.exit(1)' "$file" "$width"
@@ -157,3 +164,4 @@ for width in 390 1440; do
   done
 done
 echo 'FORMS_STACK_RECEIPT: contact and inbox verified, retry accepted, delivered webhook deduplicated'
+echo 'FORMS_CMS_RECEIPT: published v1/v2, historical inbox, rollback, permissions, export and delivery verified'
