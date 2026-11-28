@@ -86,6 +86,20 @@ function brvtal_mail_template_catalog(): array
         'server_only' => [],
         'defaults' => ['theme' => brvtal_mail_template_default_theme()],
     ];
+    $catalog['form_entry_received'] = [
+        'scope' => 'forms',
+        'allowed_variables' => ['form_name'],
+        'server_only' => ['form_key','entry_reference','link','cta_url','recipient','email','payload'],
+        'defaults' => [
+            'subject' => 'Nueva respuesta de formulario · BRVTAL',
+            'preheader' => 'Consulta la respuesta en DISCADMIN.',
+            'title' => 'Nueva respuesta recibida',
+            'message' => 'Se recibió una respuesta en {{form_name}}. Consulta el detalle en DISCADMIN.',
+            'cta' => 'Abrir Formularios',
+            'footer' => 'BRVTAL · Notificación interna.',
+            'theme' => brvtal_mail_template_default_theme(),
+        ],
+    ];
     return $catalog;
 }
 

@@ -21,16 +21,19 @@ function brvtal_mail_delivery_media(PDO $pdo, ?int $id): ?string
 }
 
 /** Resolve the published revision in one read, before queueing; never render in a worker. */
-function brvtal_mail_delivery_document(PDO $pdo, string $kind): array
+function brvtal_mail_delivery_document(PDO $pdo, string $kind, string $scope = 'ticketing'): array
 {
-    $defaults = brvtal_mail_template_definition($kind, 'ticketing')['defaults'];
+    if (!in_array($scope, ['ticketing','forms'], true)) {
+        throw new InvalidArgumentException('MAIL_TEMPLATE_UNKNOWN');
+    }
+    $defaults = brvtal_mail_template_definition($kind, $scope)['defaults'];
     try {
         $query = $pdo->prepare("SELECT v.id,v.document_json FROM mail_template_registry r
             JOIN mail_template_versions v ON v.id=r.published_version_id
                 AND v.template_id=r.id AND v.first_published_at IS NOT NULL
                 AND v.discarded_at IS NULL
-            WHERE r.template_key=? AND r.scope='ticketing' LIMIT 1");
-        $query->execute([$kind]);
+            WHERE r.template_key=? AND r.scope=? LIMIT 1");
+        $query->execute([$kind,$scope]);
         $row = $query->fetch(PDO::FETCH_ASSOC);
     } catch (PDOException $error) {
         if (in_array((string)$error->getCode(), ['42S02','42S22'], true)) {
@@ -42,7 +45,7 @@ function brvtal_mail_delivery_document(PDO $pdo, string $kind): array
     try {
         $decoded = json_decode((string)$row['document_json'], true, 64, JSON_THROW_ON_ERROR);
         if (!is_array($decoded)) throw new RuntimeException('MAIL_TEMPLATE_DOCUMENT_CORRUPTED');
-        $valid = brvtal_mail_template_validate($kind, 'ticketing', $decoded,
+        $valid = brvtal_mail_template_validate($kind, $scope, $decoded,
             static fn(int $id): bool => brvtal_mail_delivery_media($pdo, $id) !== null);
         return ['source'=>'published','document'=>$valid,'version'=>(int)$row['id']];
     } catch (Throwable) {
@@ -79,9 +82,34 @@ function brvtal_mail_delivery_tickets(string $kind, mixed $tickets, bool $fixtur
     return $out;
 }
 
-function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data): array
+/** Only trusted published form metadata, never the visitor's submitted fields. */
+function brvtal_mail_delivery_form_context(array $data): array
 {
-    $definition = brvtal_mail_template_definition($kind, 'ticketing');
+    if (array_diff(array_keys($data), ['form_key','form_name','entry_reference','link']) !== []
+        || !is_string($data['form_key'] ?? null)
+        || !preg_match('/\A[a-z][a-z0-9_]{0,63}\z/D', $data['form_key'])
+        || !is_string($data['entry_reference'] ?? null)
+        || !preg_match('/\A[a-f0-9]{32}\z/D', $data['entry_reference'])
+        || !is_string($data['form_name'] ?? null)
+        || !is_string($data['link'] ?? null)) {
+        throw new InvalidArgumentException('MAIL_FORM_FIELDS_INVALID');
+    }
+    $name = trim($data['form_name']);
+    if (preg_match('/\A.{1,160}\z/uD', $name) !== 1
+        || preg_match('/[^\p{Z}\s]/u', $name) !== 1
+        || preg_match('~[\p{C}<>{}@]|(?:https?|javascript|data|vbscript|file):|//|\b[0-9]{10,}\b~iu', $name) !== 0) {
+        throw new InvalidArgumentException('MAIL_FORM_NAME_INVALID');
+    }
+    return ['name'=>$name, 'key'=>$data['form_key'], 'reference'=>$data['entry_reference']];
+}
+
+function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data, string $scope = 'ticketing'): array
+{
+    if (!in_array($scope, ['ticketing','forms'], true)) {
+        throw new InvalidArgumentException('MAIL_TEMPLATE_UNKNOWN');
+    }
+    brvtal_mail_template_definition($kind, $scope);
+    $form = $scope === 'forms' ? brvtal_mail_delivery_form_context($data) : null;
     if ($kind === 'ticket_recovery'
         && (array_diff(array_keys($data), ['event', 'link', 'order_number']) !== []
             || !is_string($data['event'] ?? null) || !is_string($data['link'] ?? null))) {
@@ -91,7 +119,7 @@ function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data): array
     if ($event !== '' && (strlen($event) > 160 || preg_match('/[\r\n\x00-\x1f]/', $event))) {
         throw new InvalidArgumentException('MAIL_EVENT_INVALID');
     }
-    if ($event === '' && !in_array($kind, ['verify_account','reset_password'], true)) {
+    if ($form === null && $event === '' && !in_array($kind, ['verify_account','reset_password'], true)) {
         throw new InvalidArgumentException('MAIL_EVENT_INVALID');
     }
     $link = (string)($data['link'] ?? '');
@@ -103,6 +131,15 @@ function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data): array
         || isset($parts['user']) || isset($parts['pass']) || isset($parts['port'])
         || isset($parts['fragment']) || strpbrk($link,"\r\n") !== false || strlen($link) > 2048) {
         throw new InvalidArgumentException('MAIL_LINK_INVALID');
+    }
+    if ($form !== null) {
+        // The authenticated inbox is the only forms destination. No entry ID,
+        // bearer token, redirect, extra query parameter or fragment in the CTA.
+        $formsUrl = $fixture ? 'https://brvtal.invalid/discadmin/?module=forms'
+            : 'https://www.brvtal.com.co/discadmin/?module=forms';
+        if ($link !== $formsUrl) {
+            throw new InvalidArgumentException('MAIL_LINK_NOT_PROTECTED');
+        }
     }
     if ($kind === 'ticket_recovery') {
         // Exact account URL: no bearer credential, query, fragment or alternate path.
@@ -141,9 +178,11 @@ function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data): array
     if ($orderNumber !== null && (!is_int($orderNumber) || $orderNumber < 1)) {
         throw new InvalidArgumentException('MAIL_ORDER_NUMBER_INVALID');
     }
-    $resolved = brvtal_mail_delivery_document($pdo,$kind);
+    $resolved = brvtal_mail_delivery_document($pdo,$kind,$scope);
     $copy = $resolved['document'];
-    $replace = static fn(string $value): string => str_replace('{{event_name}}',$event,$value);
+    $replace = $form === null
+        ? static fn(string $value): string => str_replace('{{event_name}}',$event,$value)
+        : static fn(string $value): string => str_replace('{{form_name}}',$form['name'],$value);
     $subject=$replace((string)$copy['subject']);
     $title=$replace((string)$copy['title']);
     $message=$replace((string)$copy['message']);
@@ -159,6 +198,9 @@ function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data): array
     $heroMarkup=$hero===null ? '' : '<p><img alt="" src="'.$escape($hero).'"
         style="max-width:100%;height:auto" width="560"></p>';
     $eventText=($event!=='' ? "Evento: ".$event."\n" : '').($orderNumber!==null ? 'Pedido: #'.$orderNumber."\n" : '');
+    if ($form !== null) {
+        $eventText = "Formulario: ".$form['name']." (".$form['key'].")\nReferencia: ".$form['reference']."\n";
+    }
     $eventText=$eventText!=='' ? $eventText."\n" : '';
     $ticketText='';
     $ticketHtml='';
@@ -200,6 +242,8 @@ function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data): array
         .'<h1 style="font-size:26px;line-height:1.3">'.$escape($title).'</h1>'
         .($event!==''?'<p><strong>Evento:</strong> '.$escape($event).'</p>':'')
         .($orderNumber!==null?'<p><strong>Pedido:</strong> #'.$orderNumber.'</p>':'')
+        .($form!==null?'<p><strong>Formulario:</strong> '.$escape($form['name']).' ('.$escape($form['key']).')</p>'
+            .'<p><strong>Referencia:</strong> '.$escape($form['reference']).'</p>':'')
         .'<p style="white-space:pre-line;line-height:1.6">'.nl2br($escape($message),false).'</p>'
         .$ticketHtml.$guestHtml
         .'<p style="padding:18px 0"><a href="'.$escape($link).'"'
