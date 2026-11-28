@@ -1,6 +1,13 @@
 <?php
 declare(strict_types=1);
 
+/** The bridge is dormant until its own explicit privacy/activation decision. */
+function brvtalFormsNotificationsEnabled(array $config): bool
+{
+    return ($config['forms']['notifications']['enabled'] ?? null) === true
+        && ($config['forms']['notifications']['privacy_approved'] ?? null) === true;
+}
+
 /** Explicit configuration only; an unset flag preserves legacy delivery. */
 function brvtal_contact_capture_policy(array $config): ?array
 {
@@ -70,7 +77,7 @@ function brvtal_contact_capture(PDO $pdo, array $data, mixed $key, array $config
         $fresh = brvtalFormEntryPersist($pdo, ['entry_id'=>$entryId,'form_key'=>'contact','version_number'=>1,
             'definition_sha256'=>$definitionDigest,'idempotency_digest'=>$digest,'payload_json'=>$json,
             'created_at_utc'=>$now,'purpose_key'=>'contact_capture','notice_version'=>$policy['notice_version'],
-            'retention_policy_key'=>$policy['retention_policy_key'],'retention_until_utc'=>$until], ['contact_notify']);
+            'retention_policy_key'=>$policy['retention_policy_key'],'retention_until_utc'=>$until], [brvtalFormsNotificationsEnabled($config) ? 'contact_notify_bridge' : 'contact_notify']);
         $pdo->commit();
         return $fresh;
     } catch (Throwable $e) {
@@ -101,7 +108,12 @@ function brvtalFormEntryPersist(PDO $pdo, array $entry, array $actions): bool
     } else {
         $q = $pdo->prepare("SELECT action_key FROM form_notification_intents WHERE entry_id=? ORDER BY action_key");
         $q->execute([$row['entry_id']]);
-        if ($q->fetchAll(PDO::FETCH_COLUMN) !== $actions) throw new RuntimeException('FORM_CAPTURE_UNAVAILABLE');
+        $storedActions = $q->fetchAll(PDO::FETCH_COLUMN);
+        // A retry across the cutover must keep the original delivery owner.
+        $contactActions = [['contact_notify'], ['contact_notify_bridge']];
+        $sameContactDelivery = $entry['form_key'] === 'contact'
+            && in_array($storedActions, $contactActions, true) && in_array($actions, $contactActions, true);
+        if ($storedActions !== $actions && !$sameContactDelivery) throw new RuntimeException('FORM_CAPTURE_UNAVAILABLE');
     }
     return $fresh;
 }
