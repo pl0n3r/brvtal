@@ -453,3 +453,74 @@ for(const width of [390,1440]){
     }
   });
 }
+
+// #2133: screenshot evidence is emitted only from its own synthetic CI branch.
+function logRecoveryCapture(stage,width,png){
+  if(process.env.GITHUB_ACTIONS!=='true'||process.env.GITHUB_HEAD_REF!=='work/issue-2133')return;
+  expect(png.readUInt32BE(16)).toBe(width);
+  const sha=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
+  const chunks=png.toString('base64').match(/.{1,960}/g);
+  console.log(`ACCOUNT2133-PNG ${sha} ${stage} ${width} ${png.readUInt32BE(20)} ${createHash('sha256').update(png).digest('hex')} ${chunks.length}`);
+  chunks.forEach((chunk,i)=>console.log(`ACCOUNT2133-DATA ${stage} ${width} ${i} ${chunk}`));
+}
+for(const width of [390,1440]){
+  test(`authenticated recovery preferences at ${width}px`,async ({page,browser},testInfo)=>{
+    if(process.env.GITHUB_HEAD_REF==='work/issue-2133'){
+      const before=await browser.newPage({viewport:{width,height:900},locale:'es-CO',timezoneId:'America/Bogota'});
+      try{
+        const baseline=execFileSync('git',['show','6a6babf8f619b866b6c22a994e0929ba99eac109:buyer/index.php'],{encoding:'utf8'});
+        await routeAccount2052Styles(before);
+        await fakeAccount(before,[paid],200,baseline);
+        await before.goto(url);
+        await assertAccount2052Styles(before);
+        await expect(before.locator('#orders .account-order')).toHaveCount(1);
+        const png=await before.screenshot({fullPage:true,animations:'disabled'});
+        await testInfo.attach('recovery-before-'+width,{body:png,contentType:'image/png'});
+        logRecoveryCapture('before',width,png);
+      }finally{await before.close();}
+    }
+    await page.setViewportSize({width,height:900});
+    await routeAccount2052Styles(page);
+    await fakeAccount(page,[paid]);
+    let releaseLoad,fail=true,posts=[];
+    const gate=new Promise(resolve=>{releaseLoad=resolve;});
+    await page.route('**/api/buyer/account.php**',async route=>{
+      const request=route.request(),query=new URL(request.url()).searchParams;
+      if(request.method()==='POST'){
+        posts.push({body:request.postDataJSON(),csrf:request.headers()['x-csrf-token']});
+        return route.fulfill({status:fail?503:200,json:fail?{ok:false}:{ok:true,state:'revoked'}});
+      }
+      if(query.has('recovery_preferences')){
+        await gate;
+        return route.fulfill({json:{ok:true,data:[{event_id:12,event_title:'Noche sintética',state:'active'}]}});
+      }
+      return route.fulfill({json:{ok:true,data:{orders:[paid],has_more:false,recovery_preferences_available:true}}});
+    });
+    await page.goto(url);
+    await expect(page.getByText('Cargando preferencias…')).toBeVisible();
+    releaseLoad();
+    await assertAccount2052Styles(page);
+    const panel=page.locator('#recovery-preferences');
+    const button=panel.getByRole('button',{name:'Retirar consentimiento de Noche sintética'});
+    await expect(button).toBeVisible();
+    await expect(panel.getByText('Consentimiento vigente')).toBeVisible();
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    const png=await page.screenshot({fullPage:true,animations:'disabled'});
+    await testInfo.attach('recovery-after-'+width,{body:png,contentType:'image/png'});
+    logRecoveryCapture('after',width,png);
+    await button.focus();await page.keyboard.press('Enter');
+    await expect(panel.getByText('No pudimos confirmar la baja. Inténtalo de nuevo.')).toBeVisible();
+    await expect(button).toBeEnabled();
+    fail=false;await button.focus();await page.keyboard.press('Enter');
+    await expect(panel.getByText('Consentimiento retirado',{exact:true})).toBeVisible();
+    await expect(page.locator('#recovery-feedback')).toBeFocused();
+    expect(posts).toEqual(Array(2).fill({body:{action:'recovery_optout',event_id:12},csrf:'fake-csrf'}));
+    await expect(page.getByRole('button',{name:'Ver QR'})).toHaveCount(1);
+  });
+}
+test('recovery preferences absent when account does not authorize them',async ({page})=>{
+  const requests=await fakeAccount(page,[paid]);await page.goto(url);
+  await expect(page.locator('#orders .account-order')).toHaveCount(1);
+  await expect(page.locator('#recovery-preferences')).toBeHidden();
+  expect(requests.some(r=>r.url.includes('recovery_preferences'))).toBe(false);
+});
