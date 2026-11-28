@@ -10,7 +10,7 @@ function mail_store_reject(callable $test, string $reason): void {
     throw new RuntimeException('MAIL STORE TEST FAILED: '.$reason);
 }
 $catalog = brvtal_mail_template_catalog();
-mail_store_assert(count($catalog) === 14, '10 legacy ticketing + recovery + 2 staff + global theme');
+mail_store_assert(count($catalog) === 15, '10 legacy ticketing + recovery + 2 staff + global theme + forms');
 $recovery = $catalog['ticket_recovery']['defaults'];
 mail_store_assert($catalog['ticket_recovery']['scope'] === 'ticketing'
     && $recovery['subject'] !== $catalog['payment_approved']['defaults']['subject']
@@ -26,6 +26,19 @@ foreach (['token', 'qr', 'ticket_id', 'guest_password_link'] as $variable) {
 $ticketingDefaults = require __DIR__ . '/../../templates/ticketing/transactional.php';
 mail_store_assert(array_keys($ticketingDefaults) ===
     array_slice(array_keys($catalog),0,10), 'only 10 allowlisted ticketing events');
+$forms = $catalog['form_entry_received']['defaults'];
+mail_store_assert($catalog['form_entry_received']['scope'] === 'forms'
+    && $catalog['form_entry_received']['allowed_variables'] === ['form_name']
+    && brvtal_mail_template_validate('form_entry_received','forms',$forms) === $forms,
+    'forms has an independent allowlisted catalog');
+foreach (['event_name','email','recipient','payload','entry_reference','cta_url'] as $variable) {
+    $badForm = $forms;
+    $badForm['message'] = '{{'.$variable.'}}';
+    mail_store_reject(static fn()=>brvtal_mail_template_validate(
+        'form_entry_received','forms',$badForm),'forms rejects foreign or private variable');
+}
+mail_store_reject(static fn()=>brvtal_mail_template_validate(
+    'form_entry_received','ticketing',$forms),'forms cannot use ticketing scope');
 $original = $catalog['order_pending']['defaults'];
 $mail = brvtal_mail_template_validate('order_pending','ticketing',$original);
 mail_store_assert($mail['subject'] === $original['subject'], 'allowed static copy');
@@ -165,4 +178,21 @@ mail_store_assert(brvtal_mail_template_resolve($pdo,'order_rejected','ticketing'
     'allowlisted existing media can publish');
 mail_store_assert((int)$pdo->query('SELECT COUNT(*) FROM mail_template_versions')->fetchColumn()===5,
     'no repeated publish side effect');
+$formDraft = brvtal_mail_template_save_draft($pdo,'form_entry_received','forms',$forms,7,0);
+mail_store_assert(brvtal_mail_template_resolve($pdo,'form_entry_received','forms')['source']==='catalog',
+    'forms draft does not publish');
+brvtal_mail_template_publish($pdo,'form_entry_received','forms',$formDraft['version_id'],7,1);
+$changedForm = $forms;
+$changedForm['message'] = 'Nueva revisión de {{form_name}}';
+$nextForm = brvtal_mail_template_save_draft($pdo,'form_entry_received','forms',$changedForm,7,2);
+mail_store_assert(brvtal_mail_template_resolve($pdo,'form_entry_received','forms')['document']===$forms,
+    'forms draft leaves prior published copy unchanged');
+mail_store_reject(static fn()=>brvtal_mail_template_publish(
+    $pdo,'form_entry_received','forms',$first['version_id'],7,3),'cross-scope version denied');
+brvtal_mail_template_publish($pdo,'form_entry_received','forms',$nextForm['version_id'],7,3);
+$restoredForm = brvtal_mail_template_rollback($pdo,'form_entry_received','forms',$formDraft['version_id'],7,4);
+mail_store_assert($restoredForm['version_id']!==$formDraft['version_id']
+    && brvtal_mail_template_resolve($pdo,'form_entry_received','forms')['document']===$forms
+    && brvtal_mail_template_resolve($pdo,'order_pending','ticketing')['document']['message']===$original['message'],
+    'forms restore creates independent immutable version');
 echo "BRVTAL mail-template store synthetic MariaDB integration passed.\n";
