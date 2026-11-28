@@ -93,7 +93,7 @@ try {
     $history=$db->query('SELECT * FROM ticket_mail_history')->fetch(PDO::FETCH_ASSOC);
     formsNotifyCheck($mail['recipient_email']==='forms@brvtal.invalid'
         && str_starts_with($mail['related_ref'],'form:contact:')
-        && $history['message_key']===$mail['message_key'] && $history['outbox_id']===$mail['id']
+        && $history['message_key']===$mail['message_key'] && (int)$history['outbox_id']===(int)$mail['id']
         && $history['event_id']===null && $history['order_id']===null
         && $history['buyer_id']===null && $history['ticket_id']===null,'explicit relation without ticket IDs');
     formsNotifyCheck(str_contains($mail['body_html'],'https://brvtal.invalid/discadmin/?module=forms')
@@ -101,19 +101,59 @@ try {
         && $mail['template_key']==='form_entry_received','protected CTA and snapshot');
     foreach ($payload as $value) formsNotifyCheck(!str_contains($mail['body_text'],$value)
         && !str_contains($mail['body_html'],$value),'no submission content');
-    $requests=0;
-    $state=brvtal_ticket_mail_deliver_one($db,static function(array $data,array $headers) use (&$requests): array {
+    $requests=0; $firstPayload=null;
+    $request=static function(array $data,array $headers) use (&$requests,&$firstPayload,$mail): array {
         ++$requests;
         formsNotifyCheck($data['to']===['forms@brvtal.invalid'] && str_contains($data['html'],'module=forms')
-            && in_array('Authorization: Bearer ',$headers,true),'mock provider only');
+            && in_array('Authorization: Bearer ',$headers,true)
+            && in_array('Idempotency-Key: '.$mail['message_key'],$headers,true),'mock provider only');
+        if ($requests===1) {
+            $firstPayload=$data;
+            return ['status'=>429,'body'=>'{}','retry_after'=>60];
+        }
+        formsNotifyCheck($data===$firstPayload,'immutable provider snapshot after quota');
         return ['status'=>200,'body'=>'{"id":"fixture-form-mail"}'];
-    });
-    formsNotifyCheck($state==='accepted' && $requests===1,'provider accepted once');
+    };
+    formsNotifyCheck(brvtal_ticket_mail_deliver_one($db,$request)==='retry' && $requests===1,'provider quota');
+    formsNotifyCheck($db->query('SELECT last_error_code FROM ticket_mail_outbox')->fetchColumn()==='rate_limited'
+        && $db->query('SELECT delivery_state FROM ticket_mail_history')->fetchColumn()==='queued'
+        && $count('form_entries')===2,'quota preserves entry and queue');
+    formsNotifyCheck(brvtal_ticket_mail_deliver_one($db,$request)==='idle','respect retry interval');
+    $db->exec('UPDATE ticket_mail_outbox SET next_attempt_at=UTC_TIMESTAMP()');
+    $state=brvtal_ticket_mail_deliver_one($db,$request);
+    formsNotifyCheck($state==='accepted' && $requests===2 && $count('ticket_mail_outbox')===1,'provider accepted once');
     formsNotifyCheck($db->query('SELECT delivery_state FROM ticket_mail_history')->fetchColumn()==='accepted','history receipt');
     formsNotifyCheck(brvtal_contact_capture($db,$payload,str_repeat('c',32),$config),'next capture');
     $db->exec("UPDATE form_entries SET state='redacted',payload_json=NULL,redacted_at_utc=UTC_TIMESTAMP(6)
         WHERE idempotency_digest=UNHEX('".bin2hex(brvtal_contact_capture_key(str_repeat('c',32)))."')");
     formsNotifyCheck(brvtalFormsNotificationsProcess($db,$config)['suppressed']===1,'redaction suppresses intent');
     formsNotifyCheck($count('ticket_mail_outbox')===1,'no redacted mail');
+    // Published custom form: use the same capture and immutable publication contracts.
+    $public=str_repeat('d',32);
+    $fields=[['id'=>'message','order'=>0,'label'=>'Mensaje','type'=>'text','required'=>true,'max_length'=>100],
+        ['id'=>'consent_ok','order'=>1,'label'=>'Consentimiento','type'=>'consent','required'=>true,'purpose'=>'privacy','notice_version'=>'fixture-v1']];
+    $definition=json_encode(['form_key'=>'fixture','version_number'=>1,'fields'=>$fields],JSON_THROW_ON_ERROR);
+    $digest=hash('sha256',$definition,true);
+    $policy=['notice_version'=>'fixture-v1','notice_text'=>'Aviso sintético','purpose_key'=>'fixture',
+        'retention_policy_key'=>'fixture','form_title'=>'Formulario sintético'];
+    $db->prepare('INSERT INTO form_definition_versions VALUES (?,?,?,?,UTC_TIMESTAMP(6))')->execute(['fixture',1,$digest,$definition]);
+    $db->prepare('INSERT INTO form_publication_policies VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(6))')
+        ->execute(['fixture',1,$digest,'fixture-v1',json_encode($policy,JSON_THROW_ON_ERROR),'{"actions":["form_entry_received"]}']);
+    $db->prepare("INSERT INTO form_definition_registry(form_key,public_id,slug,draft_json,state,published_version_number,created_at_utc,updated_at_utc)
+        VALUES ('fixture',UNHEX(?),'fixture','{}','active',1,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")->execute([$public]);
+    $config['forms']+=['privacy_approved'=>true,'public_submit_enabled'=>true,'public_submit_policies'=>[$public=>[
+        'version_number'=>1,'notice_version'=>'fixture-v1','purpose_key'=>'fixture','retention_policy_key'=>'fixture','retention_days'=>3]]];
+    brvtalFormsSubmit($db,$config,$public,1,str_repeat('e',32),'{"message":"Contenido confidencial sintético","consent_ok":true}');
+    $update=$db->prepare("UPDATE form_publication_policies SET privacy_policy_json=? WHERE form_key='fixture'");
+    // Simulate corrupt publication data in this isolated DB only.
+    $update->execute([json_encode(array_replace($policy,['form_title'=>'<invalid>']),JSON_THROW_ON_ERROR)]);
+    formsNotifyCheck(brvtalFormsNotificationsProcess($db,$config)['failed']===1
+        && $count('form_entries')===4 && $count('ticket_mail_outbox')===1,'renderer failure rolls back');
+    $update->execute([json_encode($policy,JSON_THROW_ON_ERROR)]);
+    formsNotifyCheck(brvtalFormsNotificationsProcess($db,$config)['enqueued']===1
+        && $count('ticket_mail_history')===2,'custom form retry');
+    $custom=$db->query("SELECT body_html,body_text FROM ticket_mail_outbox WHERE related_ref LIKE 'form:fixture:%'")->fetch(PDO::FETCH_ASSOC);
+    formsNotifyCheck(is_array($custom) && str_contains($custom['body_text'],'Formulario sintético')
+        && !str_contains($custom['body_text'],'Contenido confidencial') && !str_contains($custom['body_html'],'Contenido confidencial'),'custom snapshot without payload');
 } finally { $server->exec('DROP DATABASE '.$name); }
-echo "BRVTAL forms notification bridge integration passed.\n";
+echo "BRVTAL_MARKED_DATABASE_PASS: forms-notifications.php\n";
