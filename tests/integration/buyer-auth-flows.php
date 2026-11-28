@@ -41,7 +41,7 @@ function buyerAuthMissingMailKeyHttpCheck(
         $root = $directory . '/app';
         buyerAuthAssert(mkdir($root, 0700), 'create isolated HTTP document root');
         $listing = proc_open(['git','ls-files','-z','--','config','database','templates',
-            'api/buyer/auth.php','api/health.php'], [
+            'api/buyer/auth.php','api/buyer/account.php','api/health.php'], [
             0=>['pipe','r'], 1=>['pipe','w'], 2=>['pipe','w'],
         ], $listingPipes, $sourceRoot);
         buyerAuthAssert(is_resource($listing), 'enumerate tracked fixture source files');
@@ -102,6 +102,7 @@ function buyerAuthMissingMailKeyHttpCheck(
         $environment['BRVTAL_TICKET_MAIL_TESTING'] = '1';
         $environment['BRVTAL_TICKET_MAIL_PRIVACY_APPROVED'] = '1';
         $environment['BRVTAL_TICKET_MAIL_MODE'] = 'disabled';
+        $environment['BRVTAL_RECOVERY_PREFERENCES_FIXTURE'] = $resetScenario !== null ? '1' : '0';
         $command = [PHP_BINARY, '-d', 'auto_prepend_file=' . $prependPath,
             '-d', 'session.save_path=' . $directory . '/sessions',
             '-S', '127.0.0.1:' . $listenPort, '-t', $root];
@@ -212,6 +213,48 @@ function buyerAuthMissingMailKeyHttpCheck(
             $beforeReset = $send('/api/buyer/auth.php', 'GET', null, ['Cookie: '.$authenticatedCookie]);
             buyerAuthAssert(($beforeReset['json']['authenticated'] ?? false) === true,
                 'persisted cookie authenticates before reset');
+
+            // #2133: the real account route shares the same persisted session, not a mock.
+            $db->exec("CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,title VARCHAR(160)) ENGINE=InnoDB");
+            $db->exec((string)file_get_contents($sourceRoot.'/database/migration_ticketing_recovery_01.sql'));
+            $db->exec("INSERT INTO events VALUES (213301,'Fixture propio'),(213302,'Fixture ajeno')");
+            $owner=(int)$db->query("SELECT id FROM ticket_buyers WHERE email='buyer@example.test'")->fetchColumn();
+            $db->exec("INSERT INTO ticket_buyers(public_id,email,status,email_verified_at) VALUES
+                (UNHEX(REPLACE(UUID(),'-','')),'foreign-2133@example.test','active',UTC_TIMESTAMP(6))");
+            $foreign=(int)$db->lastInsertId();
+            $db->exec("INSERT INTO ticket_recovery_consents VALUES
+                ($owner,213301,'marketing-v1',UTC_TIMESTAMP(6),NULL,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 DAY)),
+                ($foreign,213302,'marketing-v1',UTC_TIMESTAMP(6),NULL,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 DAY))");
+            $path='/api/buyer/account.php';
+            $getPath=$path.'?recovery_preferences=1';
+            $auth=['Cookie: '.$authenticatedCookie,'X-CSRF-Token: '.$authenticatedCsrf];
+            $payload=['action'=>'recovery_optout','event_id'=>213301];
+            $sessions=$db->query('SELECT * FROM ticket_buyer_sessions ORDER BY id')->fetchAll();
+            buyerAuthAssert($send($getPath)['status']===401 && $send($path,'POST',$payload)['status']===401,
+                'anonymous preferences denied');
+            $before=$send($getPath,'GET',null,$auth);
+            buyerAuthAssert($before['status']===200 && $before['json']['data']===
+                [['event_id'=>213301,'event_title'=>'Fixture propio','state'=>'active']], 'authenticated preferences scoped to owner');
+            buyerAuthAssert($send($path,'POST',$payload,['Cookie: '.$authenticatedCookie])['status']===403,
+                'optout requires CSRF');
+            buyerAuthAssert($send($path,'POST',array_replace($payload,['event_id'=>213302]),$auth)['status']===404
+                && $send($path,'POST',array_replace($payload,['event_id'=>213303]),$auth)['status']===404
+                && $send($path,'POST',$payload+['buyer_id'=>$foreign],$auth)['status']===422,'foreign/absent/payload identity denied');
+            buyerAuthAssert((int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consents WHERE revoked_at_utc IS NULL')->fetchColumn()===2,
+                'GET and denied POST preserve consent');
+            $withdraw=$send($path,'POST',$payload,$auth);
+            $revoked=$db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$owner")->fetchColumn();
+            buyerAuthAssert($withdraw['status']===200 && $withdraw['json']['state']==='revoked' && $revoked!==null
+                && $send($path,'POST',$payload,$auth)['status']===200
+                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$owner")->fetchColumn()===$revoked,
+                'HTTP optout persists and replay does not alter timestamp');
+            buyerAuthAssert($send($getPath,'GET',null,$auth)['json']['data'][0]['state']==='revoked'
+                && (int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consents')->fetchColumn()===2
+                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$foreign")->fetchColumn()===null
+                && $db->query('SELECT * FROM ticket_buyer_sessions ORDER BY id')->fetchAll()===$sessions,'owner revoked only; sessions unchanged');
+            $db->exec('DROP TABLE ticket_recovery_previews,ticket_recovery_consents,events');
+            $db->exec("DELETE FROM ticket_buyers WHERE id=$foreign");
+            echo "BR2133_HTTP_OPTOUT_PASS: real login, CSRF, owner scope, persisted replay and denied foreign\n";
             $reset = $send('/api/buyer/auth.php', 'POST',
                 ['action'=>'confirm-reset','token'=>$resetScenario['token'],
                     'password'=>$resetScenario['password']],
@@ -355,6 +398,54 @@ buyerAuthAssert((int)$db->query('SELECT COUNT(*) FROM ticket_buyers')->fetchColu
     && (int)$db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn() === 0,
     'privacy rejection atomically rolls back buyer, token and outbox');
 $GLOBALS['config']['ticketing']['mail']['privacy_approved'] = '1';
+// #2205: independent marketing ledger; no mail, provider or real addresses.
+require_once __DIR__ . '/../../config/marketing_consent.php';
+$db->exec((string)file_get_contents(__DIR__ . '/../../database/migration_marketing_consent_01.sql'));
+$marketingEmail = 'buyer@example.test';
+buyerAuthAssert(!brvtalMarketingConsentContactable($db,$marketingEmail), 'no opt-in by default');
+try {
+    brvtalMarketingConsentGrant($db,$marketingEmail,'v1','registration',false);
+    buyerAuthAssert(false,'unchecked consent rejected');
+} catch (InvalidArgumentException $e) {
+    buyerAuthAssert($e->getMessage() === 'MARKETING_CONSENT_INVALID','explicit consent required');
+}
+$marketingToken = brvtalMarketingConsentGrant($db,' BUYER@EXAMPLE.TEST ','v1','registration',true);
+$marketingRow = $db->query('SELECT * FROM marketing_consents')->fetch();
+buyerAuthAssert($marketingRow['email'] === $marketingEmail && $marketingRow['consent_version'] === 'v1'
+    && $marketingRow['origin'] === 'registration' && $marketingRow['granted_at_utc'] !== null
+    && $marketingRow['unsubscribe_hash'] === hash('sha256',$marketingToken)
+    && $marketingRow['unsubscribe_hash'] !== $marketingToken, 'normalized, versioned, hash-only evidence');
+buyerAuthAssert(brvtalMarketingConsentContactable($db,$marketingEmail), 'explicit consent contactable');
+$marketingPeer = new PDO("mysql:host={$host};port={$port};dbname={$dbName};charset=utf8mb4",$user,$pass,$options);
+try {
+    brvtalMarketingConsentGrant($marketingPeer,$marketingEmail,'v2','account',true);
+    buyerAuthAssert(false,'second connection cannot create active duplicate');
+} catch (PDOException $e) {
+    buyerAuthAssert($e->getCode() === '23000','duplicate constrained by database');
+}
+buyerAuthAssert(!brvtalMarketingConsentRevoke($db,'invalid')
+    && !brvtalMarketingConsentRevoke($db,str_repeat('0',64)), 'invalid and unknown tokens rejected');
+buyerAuthAssert(brvtalMarketingConsentRevoke($marketingPeer,$marketingToken)
+    && !brvtalMarketingConsentContactable($db,$marketingEmail), 'revocation visible immediately across connections');
+$marketingNew = brvtalMarketingConsentGrant($db,$marketingEmail,'v2','account',true);
+buyerAuthAssert($marketingNew !== $marketingToken && brvtalMarketingConsentRevoke($db,$marketingToken)
+    && brvtalMarketingConsentContactable($marketingPeer,$marketingEmail), 'old token cannot revoke new explicit grant');
+buyerAuthAssert(brvtalMarketingConsentRevoke($db,$marketingNew)
+    && !brvtalMarketingConsentContactable($db,$marketingEmail), 'new grant independently revoked');
+buyerAuthAssert((int)$db->query("SELECT COUNT(*) FROM marketing_consents WHERE revoked_at_utc IS NOT NULL")->fetchColumn() === 2
+    && (int)$db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn() === 0, 'historical evidence retained and no mail generated');
+putenv('BRVTAL_INTEGRATION_TESTS=0');
+buyerAuthAssert(!brvtalMarketingConsentContactable($db,$marketingEmail)
+    && !brvtalMarketingConsentRevoke($db,$marketingNew), 'activation remains disabled');
+try {
+    brvtalMarketingConsentGrant($db,$marketingEmail,'v3','account',true);
+    buyerAuthAssert(false,'disabled grant rejected');
+} catch (DomainException $e) {
+    buyerAuthAssert($e->getMessage() === 'MARKETING_CONSENT_DISABLED','disabled grant fails closed');
+}
+putenv('BRVTAL_INTEGRATION_TESTS=1');
+// Existing registration, verification and transactional outbox tests below use
+// the same opted-out address and remain independent of marketing.
 $a = brvtalBuyerAuthRegister($db, array_diff_key($input, ['password'=>true]));
 // Use private synthetic mode for the rest of the multi-mail test suite.
 $GLOBALS['config']['ticketing']['mail']['testing'] = '1';

@@ -144,7 +144,35 @@ try {
     t29(brvtalRecoveryMetrics($db)===[],'expired checkout hidden from recovery dashboard');
     $db->exec("UPDATE ticket_orders SET expires_at_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 3 DAY) WHERE id=91");
     t29(count(brvtalRecoveryMetrics($db))===1,'future checkout remains eligible');
-    t29(brvtalRecoveryOptOut($db,3,6),'optout');
+    $priorSession=$_SESSION ?? [];
+    putenv('BRVTAL_RECOVERY_PREFERENCES_FIXTURE=1');
+    $db->exec("INSERT INTO ticket_buyers(id,status,email_verified_at) VALUES
+        (5,'guest',NULL),(6,'active',NULL),(7,'blocked',UTC_TIMESTAMP(6))");
+    $_SESSION=['buyer_id'=>3];
+    $preferences=brvtalRecoveryBuyerPreferences($db,3);
+    t29($preferences===[['event_id'=>6,'event_title'=>'Rave test','state'=>'active']],'owner preferences only');
+    t29(!brvtalRecoveryBuyerWithdraw($db,3,999),'absent consent cannot be created');
+    t29(brvtalRecoveryBuyerPreferences($db,4)===null,'cannot supply another buyer');
+    $_SESSION=['buyer_id'=>4];
+    t29(brvtalRecoveryBuyerPreferences($db,4)===[]&&!brvtalRecoveryBuyerWithdraw($db,4,6),'foreign consent hidden');
+    foreach ([5,6,7] as $denied) {
+        $_SESSION=['buyer_id'=>$denied];
+        t29(brvtalRecoveryBuyerPreferences($db,$denied)===null
+            && !brvtalRecoveryBuyerWithdraw($db,$denied,6),'guest/unverified/blocked denied');
+    }
+    $_SESSION=['buyer_id'=>3,'buyer_checkout_new_order'=>93];
+    t29(brvtalRecoveryBuyerPreferences($db,3)===null&&!brvtalRecoveryBuyerWithdraw($db,3,6),'checkout grant denied');
+    $_SESSION=['buyer_id'=>3];
+    t29(brvtalRecoveryBuyerWithdraw($db,3,6),'optout');
+    $revoked=$db->query('SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=3 AND event_id=6')->fetchColumn();
+    t29(brvtalRecoveryBuyerWithdraw($db,3,6)
+        && $db->query('SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=3 AND event_id=6')->fetchColumn()===$revoked
+        && brvtalRecoveryBuyerPreferences($db,3)[0]['state']==='revoked','idempotent replay');
+    t29((int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consents')->fetchColumn()===1,'no consent creation');
+    $db->exec('DELETE FROM ticket_buyers WHERE id IN (5,6,7)');
+    putenv('BRVTAL_RECOVERY_PREFERENCES_FIXTURE');
+    t29(brvtalRecoveryBuyerPreferences($db,3)===null,'fixture switch defaults off');
+    $_SESSION=$priorSession;
     t29(brvtalRecoveryMetrics($db)===[],'optout removes dashboard count');
     t29(brvtalRecoverySend($db,7,'superadmin',$input,$ready)['reason']==='consent_unavailable',
         'optout blocks marketing');

@@ -157,6 +157,61 @@ function brvtalRecoveryOptOut(PDO $db, int $buyerId, int $eventId): bool {
 }
 
 
+/** #2133: build-ahead only; legal approval and a separate activation change are required. */
+function brvtalRecoveryBuyerAllowed(PDO $db, int $buyerId, bool $lock = false): bool
+{
+    if (getenv('BRVTAL_RECOVERY_PREFERENCES_FIXTURE') !== '1'
+        || !brvtalRecoverySynthetic($db) || $buyerId < 1
+        || (int)($_SESSION['buyer_id'] ?? 0) !== $buyerId
+        || isset($_SESSION['buyer_checkout_new_order'])) return false;
+    $q = $db->prepare("SELECT id FROM ticket_buyers WHERE id=? AND status='active'
+        AND email_verified_at IS NOT NULL" . ($lock ? ' FOR UPDATE' : ''));
+    $q->execute([$buyerId]);
+    return $q->fetchColumn() !== false;
+}
+
+function brvtalRecoveryBuyerPreferences(PDO $db, int $buyerId): ?array
+{
+    if (!brvtalRecoveryBuyerAllowed($db,$buyerId)) return null;
+    $q = $db->prepare("SELECT c.event_id,e.title AS event_title,
+        CASE WHEN c.revoked_at_utc IS NOT NULL THEN 'revoked'
+             WHEN c.consented_at_utc<=UTC_TIMESTAMP(6) AND c.expires_at_utc>UTC_TIMESTAMP(6)
+             THEN 'active' ELSE 'unavailable' END AS state
+        FROM ticket_recovery_consents c JOIN events e ON e.id=c.event_id
+        JOIN ticket_buyers b ON b.id=c.buyer_id AND b.status='active' AND b.email_verified_at IS NOT NULL
+        WHERE c.buyer_id=? AND BINARY c.policy_version LIKE 'marketing-%' ORDER BY c.event_id");
+    $q->execute([$buyerId]);
+    return array_map(static fn(array $row): array => [
+        'event_id'=>(int)$row['event_id'],'event_title'=>(string)$row['event_title'],'state'=>$row['state'],
+    ],$q->fetchAll(PDO::FETCH_ASSOC));
+}
+
+/** Existing consent only, same result on replay; lock identity before changing the consent. */
+function brvtalRecoveryBuyerWithdraw(PDO $db, int $buyerId, int $eventId): bool
+{
+    if ($eventId < 1 || !brvtalRecoveryBuyerAllowed($db,$buyerId)) return false;
+    $db->beginTransaction();
+    try {
+        if (!brvtalRecoveryBuyerAllowed($db,$buyerId,true)) {
+            $db->rollBack();
+            return false;
+        }
+        $q=$db->prepare("SELECT event_id FROM ticket_recovery_consents
+            WHERE buyer_id=? AND event_id=? AND BINARY policy_version LIKE 'marketing-%' FOR UPDATE");
+        $q->execute([$buyerId,$eventId]);
+        if ($q->fetchColumn() === false) {
+            $db->rollBack();
+            return false;
+        }
+        brvtalRecoveryOptOut($db,$buyerId,$eventId);
+        $db->commit();
+        return true;
+    } catch (Throwable $error) {
+        if ($db->inTransaction()) $db->rollBack();
+        throw $error;
+    }
+}
+
 /** #1983: one marketing reminder per order, queued only by authorized staff. */
 /** New commercial flow stays disabled after source deploy until deliberately enabled. */
 function brvtalRecoveryEnabled(): bool
