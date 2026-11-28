@@ -32,6 +32,7 @@ const fixture = (visible = ids) => {
 };
 
 async function setup(page, response = {status:200,body:fixture()}) {
+  await page.route('**/api/ticketing/admin-dashboard.php*',route=>route.fulfill({json:{ok:true,dashboard:{timezone:'America/Bogota',period_basis:'order_created',current_basis:'all_channels_all_dates',rows:[]}}}));
   await page.route('**/discadmin/ticketing.php', route => route.fulfill({
     contentType:'text/html; charset=utf-8',...response
   }));

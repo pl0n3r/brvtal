@@ -1,9 +1,9 @@
 /* T18b: private records plus synthetic-only audited actions; server enforces RBAC. */
-export async function mount(panel, initialKind = 'orders') {
+export async function mount(panel, initialKind = 'orders', filters = {}, isCurrent = () => true) {
   const active = () => {
     const module = panel.closest('[data-admin-module="ticketing"]');
     const tab = module?.querySelector('[data-ticketing-tab="' + initialKind + '"]');
-    return panel.isConnected && !!module && !!tab && tab.getAttribute('aria-selected') === 'true';
+    return isCurrent() && panel.isConnected && !!module && !!tab && tab.getAttribute('aria-selected') === 'true';
   };
   const error = message => { if (active()) panel.replaceChildren(document.createTextNode(message)); };
   try {
@@ -92,6 +92,10 @@ export async function mount(panel, initialKind = 'orders') {
   }
   kind.value = initialKind === 'buyers' ? 'buyers' : 'orders';
   options();
+  if (initialKind === 'orders') for (const key of ['event_id','from','to']) {
+    const field = form.elements.namedItem(key);
+    if (field && filters[key]) field.value = filters[key];
+  }
   let cursor = null, pageCursor = null, generation = 0, applied = null;
   let loading = false, exporting = false, exportAllowed = false, exportMax = 0;
   const params = () => new URLSearchParams(new FormData(form));

@@ -229,8 +229,8 @@ function mountSettlements(root, live) {
   return load;
 }
 
-export async function mount(panel) {
-  const live = () => panel.isConnected &&
+export async function mount(panel, filters = {}, isCurrent = () => true) {
+  const live = () => isCurrent() && panel.isConnected &&
     panel.closest('[data-admin-module="ticketing"]')?.querySelector('[data-ticketing-tab="finance"]')?.getAttribute('aria-selected') === 'true';
   const notice = msg => { if (live()) panel.replaceChildren(make('p',msg)); };
   try {
@@ -287,7 +287,7 @@ export async function mount(panel) {
       const selected=event.value;
       const options=new Map();
       for (const row of catalog) options.set(String(row.id),String(row.title));
-      for (const id of reportEvents) if (!options.has(String(id))) options.set(String(id),'Evento '+id);
+      for (const id of [...reportEvents, ...(selected ? [selected] : [])]) if (!options.has(String(id))) options.set(String(id),'Evento '+id);
       event.replaceChildren(make('option','Todos los eventos'));
       event.firstElementChild.value='';
       for (const [id,title] of options) {
@@ -418,7 +418,12 @@ export async function mount(panel) {
       } catch { /* Leave the authenticated finance report usable. */ }
     }
     if (!live()) return;
+    if (filters.event_id) reportEvents.push(filters.event_id);
     fillEventOptions();
+    for (const key of ['event_id','from','to']) {
+      const field = form.elements.namedItem(key);
+      if (field && filters[key]) field.value = filters[key];
+    }
     await refresh();
   } catch { notice('No fue posible cargar el módulo financiero.'); }
 }
