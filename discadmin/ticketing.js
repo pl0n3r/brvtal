@@ -52,7 +52,8 @@ window.BRVTALTicketing = (() => {
     if (stopDashboard) { stopDashboard(); stopDashboard = null; }
     panel.replaceChildren(element('h2', titles[key]), element('p', descriptions[key], 'ticketing-empty'));
     const isCurrent = () => panel.isConnected && generation === selectionGeneration
-      && panel.getAttribute('aria-labelledby') === active.id && window.state?.section === 'ticketing';
+      && panel.getAttribute('aria-labelledby') === active.id
+      && (!window.state || window.state.section === 'ticketing');
     if (key === 'dashboard') {
       const commercial = ['superadmin','root','owner','platform_owner','admin']
         .includes((root.dataset.ticketingRole || '').trim().toLowerCase())
