@@ -70,6 +70,7 @@ case "$2" in
     ;;
   refund)
     spec=tests/e2e/ticketing-refund-real-stack.spec.mjs
+    test_name='T31 real refund, manual confirmation and QR revocation'
     ;;
   *) exit 1 ;;
 esac
@@ -369,7 +370,12 @@ if ! node --test --test-reporter=tap "$spec" >/fixture/test.tap 2>&1; then
 fi
 # A file with zero registered tests, or a skipped test, can exit zero.
 if [[ "$2" == refund ]]; then
-  # A logged receipt alone is insufficient: require actual passing tests, no skips or TODOs.
+  # A file without registered tests can produce a passing file wrapper and a log.
+  # The explicit top-level refund test plus receipt must both be present.
+  grep -Fxq "ok 1 - $test_name" /fixture/test.tap || {
+    echo 'T31_REFUND_TEST_MISSING' >&2; exit 1;
+  }
+  # Require actual passing tests and no skipped or TODO subtests.
   for metric in tests pass; do
     grep -Eq "^# $metric [1-9][0-9]*$" /fixture/test.tap || exit 1
   done
