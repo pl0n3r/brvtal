@@ -2,6 +2,8 @@
 declare(strict_types=1);
 // @brvtal-ci database
 require_once __DIR__.'/../../config/form_notifications.php';
+require_once __DIR__.'/../../ops/ticketing-mail-worker.php';
+require_once __DIR__.'/../../api/ticketing/webhook-resend.php';
 
 function formsNotifyCheck(bool $ok, string $why): void {
     if (!$ok) throw new RuntimeException('Forms notification: '.$why);
@@ -155,5 +157,119 @@ try {
     $custom=$db->query("SELECT body_html,body_text FROM ticket_mail_outbox WHERE related_ref LIKE 'form:fixture:%'")->fetch(PDO::FETCH_ASSOC);
     formsNotifyCheck(is_array($custom) && str_contains($custom['body_text'],'Formulario sintético')
         && !str_contains($custom['body_text'],'Contenido confidencial') && !str_contains($custom['body_html'],'Contenido confidencial'),'custom snapshot without payload');
+    // Exercise the actual CLI cycle contract with real bridge/outbox and provider-only mock.
+    // Drain the previous custom-form fixture so the next delivery belongs to the worker.
+    formsNotifyCheck(brvtal_ticket_mail_deliver_one($db)==='accepted','drain custom fixture');
+    $calls=[]; $providerCalls=0; $expectedOutbox=2;
+    $reconcile=static function(PDO $p) use (&$calls,$db): string {
+        formsNotifyCheck($p===$db,'same reconcile DB'); $calls[]='reconcile'; return 'approved';
+    };
+    $issue=static function(PDO $p) use (&$calls,$db): string {
+        formsNotifyCheck($p===$db,'same issue DB'); $calls[]='issue'; return 'issued';
+    };
+    $deliver=static function(PDO $p) use (&$calls,&$providerCalls,&$expectedOutbox): string {
+        $calls[]='mail';
+        formsNotifyCheck((int)$p->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn()
+            ===$expectedOutbox,'Forms stage precedes mail');
+        return brvtal_ticket_mail_deliver_one($p,static function(array $data,array $headers) use (&$providerCalls): array {
+            ++$providerCalls;
+            formsNotifyCheck(in_array('Authorization: Bearer ',$headers,true),'provider-only mock');
+            return ['status'=>200,'body'=>json_encode(['id'=>'fixture-worker-'.$providerCalls],JSON_THROW_ON_ERROR)];
+        });
+    };
+    $cycle=static function(array $cfg,string $mailGate='ready') use ($db,$reconcile,$issue,$deliver,&$calls): array {
+        $calls=[];
+        return brvtal_ticket_mail_worker_cycle(static fn(): array=>['pdo'=>$db,
+            'gate'=>['mail'=>$mailGate,'issue'=>'ready'],'forms_config'=>$cfg],$reconcile,$issue,$deliver);
+    };
+    formsNotifyCheck(brvtal_contact_capture($db,$payload,str_repeat('f',32),$config),'worker pending capture');
+    $r=$cycle($off);
+    formsNotifyCheck($r['output']['forms']==='disabled' && $r['exit_code']===0
+        && $count('ticket_mail_outbox')===2 && $providerCalls===0,'OFF does not enqueue');
+    $r=$cycle($config,'not_ready');
+    formsNotifyCheck($r['output']['forms']==='not_ready' && $r['exit_code']===1
+        && $calls===['reconcile','issue'] && $count('ticket_mail_outbox')===2,'mail not ready');
+    $r=$cycle($bad);
+    formsNotifyCheck($r['output']['forms']==='unavailable' && $r['exit_code']===1
+        && $calls===['reconcile','issue','mail'] && $count('ticket_mail_outbox')===2,'bad routing isolated');
+    $db->beginTransaction();
+    $otherId=brvtal_ticket_mail_enqueue($db,'ticket:fixture:2076','ticket:2076',
+        'other@brvtal.invalid','Synthetic other mail','Unrelated message');
+    $db->commit();
+    $db->exec("CREATE TRIGGER fixture_worker_fail BEFORE INSERT ON ticket_mail_history
+        FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='private@example.invalid synthetic_secret'");
+    $expectedOutbox=3;
+    $r=$cycle($config);
+    formsNotifyCheck($r['output']['forms']==='failed' && $r['output']['state']==='accepted'
+        && $r['exit_code']===1 && $calls===['reconcile','issue','mail'] && $providerCalls===1,
+        'bridge failure leaves independent work running');
+    $db->exec('DROP TRIGGER fixture_worker_fail');
+    $expectedOutbox=4;
+    $r=$cycle($config);
+    formsNotifyCheck($r['output']['forms']==='enqueued' && $r['output']['state']==='accepted'
+        && $r['exit_code']===0 && $providerCalls===2,'worker recovery delivers durable Forms job');
+    $r=$cycle($config);
+    formsNotifyCheck($r['output']['forms']==='idle' && $r['output']['state']==='idle'
+        && $r['exit_code']===0 && $providerCalls===2 && $count('ticket_mail_outbox')===4,'second cycle idempotent');
+    $history=$db->query("SELECT h.* FROM ticket_mail_history h JOIN ticket_mail_outbox o ON o.id=h.outbox_id
+        WHERE o.provider_message_id='fixture-worker-2'")->fetch(PDO::FETCH_ASSOC);
+    formsNotifyCheck(is_array($history) && $history['delivery_state']==='accepted'
+        && $history['ticket_id']===null && $history['order_id']===null,'accepted is not delivered');
+    $stamp=time(); $webhookId='fixture-worker-webhook'; $key=str_repeat('s',32);
+    $raw=json_encode(['type'=>'email.delivered','created_at'=>gmdate('c',$stamp),
+        'data'=>['email_id'=>'fixture-worker-2']],JSON_THROW_ON_ERROR);
+    $headers=['svix-id'=>$webhookId,'svix-timestamp'=>(string)$stamp,'svix-signature'=>'v1,'.
+        base64_encode(hash_hmac('sha256',$webhookId.'.'.$stamp.'.'.$raw,$key,true))];
+    $secret='whsec_'.base64_encode($key);
+    formsNotifyCheck(brvtal_mail_webhook_process($db,$raw,$headers,$secret,$stamp)===200
+        && brvtal_mail_webhook_process($db,$raw,$headers,$secret,$stamp)===200,'signed webhook replay');
+    $q=$db->prepare('SELECT delivery_state FROM ticket_mail_history WHERE id=?');
+    $q->execute([$history['id']]);
+    formsNotifyCheck($q->fetchColumn()==='delivered' && $count('ticket_mail_provider_events')===1,
+        'authentic delivered projection');
+    // Real CLI with temporary private config, mock-only provider, and no Wompi/issuance schema.
+    $sandbox=sys_get_temp_dir().'/brvtal-forms-worker-'.bin2hex(random_bytes(6));
+    $repo=dirname(__DIR__,2);
+    // The real CLI master key enables optional secret lookups even in mock mode.
+    // Mirror the encrypted-store schema, with no actual secrets or staff records.
+    $db->exec('CREATE TABLE admins (id INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB');
+    $db->exec((string)file_get_contents($repo.'/database/migration_integration_secrets_01.sql'));
+    formsNotifyCheck(mkdir($sandbox.'/ops',0700,true) && mkdir($sandbox.'/config',0700,true),'CLI sandbox');
+    try {
+        formsNotifyCheck(copy($repo.'/ops/ticketing-mail-worker.php',$sandbox.'/ops/ticketing-mail-worker.php'),'CLI entrypoint');
+        foreach (['form_notifications.php','ticketing_mail_outbox.php','ticketing_issue_delivery.php',
+            'ticketing_wompi_reconcile.php','integration_secrets_store.php','secrets.php'] as $file) {
+            formsNotifyCheck(symlink($repo.'/config/'.$file,$sandbox.'/config/'.$file),'CLI dependency');
+        }
+        $cli=$config+['db'=>['host'=>'127.0.0.1','port'=>$port,'name'=>$name,'user'=>$user,'pass'=>$pass],
+            'security'=>['integration_secret_master_key'=>bin2hex(random_bytes(32))],
+            'ticketing'=>['mail'=>['mode'=>'mock','testing'=>true,'api_key'=>'synthetic-only',
+                'domain'=>'brvtal.invalid','from'=>'test@brvtal.invalid']]];
+        formsNotifyCheck(file_put_contents($sandbox.'/config/config.php','<?php return '.var_export($cli,true).';')!==false,
+            'synthetic CLI config');
+        chmod($sandbox.'/config/config.php',0600);
+        formsNotifyCheck(brvtal_contact_capture($db,$payload,str_repeat('1',32),$config),'CLI pending capture');
+        $runCli=static function() use ($sandbox): array {
+            $p=proc_open([PHP_BINARY,$sandbox.'/ops/ticketing-mail-worker.php'],
+                [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']],$pipes);
+            formsNotifyCheck(is_resource($p),'CLI process');
+            fclose($pipes[0]); $out=stream_get_contents($pipes[1]); $err=stream_get_contents($pipes[2]);
+            fclose($pipes[1]); fclose($pipes[2]);
+            $exit=proc_close($p);
+            formsNotifyCheck($err==='' && !str_contains($out,'@') && !str_contains($out,'synthetic')
+                && !str_contains($out,'Private'),'no sensitive CLI logs');
+            return [$exit,json_decode($out,true,16,JSON_THROW_ON_ERROR)];
+        };
+        [$exit,$output]=$runCli();
+        formsNotifyCheck($exit===1 && $output['reconcile']==='unavailable' && $output['issue']==='unavailable'
+            && $output['forms']==='enqueued' && $output['state']==='accepted','actual CLI stage isolation');
+        [$exit,$output]=$runCli();
+        formsNotifyCheck($exit===1 && $output['forms']==='idle' && $output['state']==='idle'
+            && $count('ticket_mail_outbox')===5,'actual CLI replay');
+    } finally {
+        foreach (glob($sandbox.'/config/*')?:[] as $file) unlink($file);
+        unlink($sandbox.'/ops/ticketing-mail-worker.php'); rmdir($sandbox.'/ops');
+        rmdir($sandbox.'/config'); rmdir($sandbox);
+    }
 } finally { $server->exec('DROP DATABASE '.$name); }
 echo "BRVTAL_MARKED_DATABASE_PASS: forms-notifications.php\n";
