@@ -6,7 +6,7 @@ window.BRVTALTicketing = (() => {
   const modulePath = name => '/discadmin/' + name + '.js' + moduleVersion;
   // #1964 (A): task-oriented copy; provider state lives in the status strip above.
   const descriptions = {
-    dashboard:'Aquí verás ventas, ingresos y lo que necesita atención de cada evento.',
+    dashboard:'Cargando resumen…',
     orders:'Busca pedidos por evento, estado o comprador.', entries:'Consulta y gestiona las boletas emitidas.',
     buyers:'Busca compradores y su historial.', door:'Abre el lector para validar boletas en la entrada.', courtesies:'Consulta y gestiona invitaciones sin cobro.',
     finance:'Concilia pagos, comisiones y caja por evento.', promos:'Crea y gestiona los cupones de descuento de cada evento.',
@@ -20,6 +20,7 @@ window.BRVTALTicketing = (() => {
   };
   let stopDoor = null;
   let stopMail = null;
+  let stopDashboard = null;
   let selectionGeneration = 0;
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -27,7 +28,7 @@ window.BRVTALTicketing = (() => {
     if (className) node.className = className;
     return node;
   }
-  function select(root, key, focus = false) {
+  function select(root, key, focus = false, filters = {}) {
     const tabs = [...root.querySelectorAll('[role="tab"][data-ticketing-tab]')];
     const active = tabs.find(tab => tab.dataset.ticketingTab === key);
     if (!active) return false;
@@ -48,7 +49,28 @@ window.BRVTALTicketing = (() => {
     const generation = ++selectionGeneration;
     if (stopDoor) { stopDoor(); stopDoor = null; }
     if (stopMail) { stopMail(); stopMail = null; }
+    if (stopDashboard) { stopDashboard(); stopDashboard = null; }
     panel.replaceChildren(element('h2', titles[key]), element('p', descriptions[key], 'ticketing-empty'));
+    const isCurrent = () => panel.isConnected && generation === selectionGeneration
+      && panel.getAttribute('aria-labelledby') === active.id && window.state?.section === 'ticketing';
+    if (key === 'dashboard') {
+      const commercial = ['superadmin','root','owner','platform_owner','admin']
+        .includes((root.dataset.ticketingRole || '').trim().toLowerCase())
+        && ['orders','finance'].every(tab => tabs.some(node => node.dataset.ticketingTab === tab));
+      if (!commercial) {
+        panel.replaceChildren(element('h2','Resumen'), element('p','Sin permiso para consultar métricas comerciales.'));
+      } else {
+        import(modulePath('ticketing-dashboard')).then(mod => {
+          if (isCurrent()) stopDashboard = mod.mount(panel, isCurrent,
+            tab => tabs.some(node => node.dataset.ticketingTab === tab),
+            (tab, values) => {
+              if (isCurrent() && select(root, tab, true, values)) rememberTab(tab, true);
+            });
+        }).catch(() => {
+          if (isCurrent()) panel.replaceChildren(element('p','No se pudo cargar Resumen.','ticketing-error'));
+        });
+      }
+    }
     if (key === 'recovery') {
       const frame = document.createElement('iframe');
       frame.title = 'Panel de recuperación de compras';
@@ -115,20 +137,18 @@ window.BRVTALTicketing = (() => {
     }
     if (key === 'orders' || key === 'buyers') {
       import(modulePath('ticketing-orders')).then(mod => {
-        if (panel.isConnected && panel.getAttribute('aria-labelledby') === active.id) {
-          return mod.mount(panel, key);
-        }
+        if (isCurrent()) return mod.mount(panel, key, filters, isCurrent);
       }).catch(() => {
-        if (panel.isConnected && panel.getAttribute('aria-labelledby') === active.id) {
+        if (isCurrent()) {
           panel.replaceChildren(element('p', 'No se pudo cargar Pedidos y Compradores.', 'ticketing-error'));
         }
       });
     }
     if (key === 'finance') {
       import(modulePath('ticketing-finance')).then(async mod => {
-        if (!panel.isConnected || panel.getAttribute('aria-labelledby') !== active.id) return;
-        await mod.mount(panel);
-        if (!panel.isConnected || panel.getAttribute('aria-labelledby') !== active.id) return;
+        if (!isCurrent()) return;
+        await mod.mount(panel, filters, isCurrent);
+        if (!isCurrent()) return;
         // T21 shares the single finance workspace. The API still enforces staff capability.
         if (['superadmin','root','owner','platform_owner','admin'].includes(root.dataset.ticketingRole)) {
           const openRefunds = element('button', 'Devoluciones', 'tk-button');
@@ -256,6 +276,7 @@ window.BRVTALTicketing = (() => {
   async function mount() {
     const host = document.getElementById('admin-module-host');
     if (!host || window.state?.authed !== true || window.state?.section !== 'ticketing') return false;
+    if (stopDashboard) { stopDashboard(); stopDashboard = null; }
     host.replaceChildren(element('p', 'Cargando Boletería…', 'ticketing-loading'));
     try {
       const response = await fetch('/discadmin/ticketing.php', {
