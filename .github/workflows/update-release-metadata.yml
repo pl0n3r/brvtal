@@ -814,6 +814,22 @@ jobs:
           bash tests/e2e/run-ticketing-real-stack.sh | tee "$receipt"
           grep -q '^T31_CHECKOUT_STACK_PASS:' "$receipt"
 
+      - name: Run mandatory isolated Contact Forms real stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$(mktemp)"
+          trap 'rm -f "$receipt"' EXIT
+          bash tests/e2e/run-forms-real-stack.sh | tee "$receipt"
+          grep -q '^BRVTAL_FORMS_REAL_STACK_PASS:' "$receipt"
+
+      - name: Upload Contact Forms synthetic screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: forms-2078-real-stack
+          path: artifacts/forms-2078/*.png
+          if-no-files-found: error
+
       - name: Verify buyer login and reset over real HTTP with disposable MariaDB
         env:
           BRVTAL_INTEGRATION_TESTS: '1'
