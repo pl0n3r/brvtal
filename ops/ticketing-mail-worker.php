@@ -91,6 +91,33 @@ function brvtal_ticket_mail_worker_state(string $stage, mixed $value): string
     return in_array($value, $allowed, true) ? $value : 'unavailable';
 }
 
+/** A configured Forms stage reports only bounded, non-sensitive states.
+ * Its independent failure never stops the existing outbox delivery.
+ */
+function brvtal_ticket_mail_worker_forms(PDO $pdo, array $config, string $mailGate): string
+{
+    try {
+        require_once dirname(__DIR__) . '/config/form_notifications.php';
+        if (!brvtalFormsNotificationsEnabled($config)) {
+            return 'disabled';
+        }
+        if ($mailGate !== 'ready'
+            || !brvtalFormsNotificationTransportReady(brvtalFormsNotificationRecipient($config))) {
+            return 'not_ready';
+        }
+        $result = brvtalFormsNotificationsProcess($pdo, $config, 25);
+        if ($result['failed'] > 0) {
+            return 'failed';
+        }
+        if ($result['enqueued'] > 0) {
+            return 'enqueued';
+        }
+        return $result['suppressed'] > 0 ? 'suppressed' : 'idle';
+    } catch (Throwable) {
+        return 'unavailable';
+    }
+}
+
 /**
  * One cycle: preflight globally, then reconcile independently of mail config;
  * issuance must never mint a QR which cannot be queued for mail delivery.
@@ -122,6 +149,13 @@ function brvtal_ticket_mail_worker_cycle(
         $output['reconcile'] = 'unavailable';
     }
     foreach (['issue' => $issue, 'state' => $mail] as $name => $step) {
+        // An absent Forms configuration preserves the legacy three-field JSON.
+        // A configured stage runs once before mail delivery, even if issuance failed.
+        if ($name === 'state' && array_key_exists('forms_config', $context)) {
+            $output['forms'] = is_array($context['forms_config'])
+                ? brvtal_ticket_mail_worker_forms($pdo, $context['forms_config'], $gate['mail'])
+                : 'unavailable';
+        }
         $authorization = $name === 'issue' ? $gate['issue'] : $gate['mail'];
         if ($authorization !== 'ready') {
             $output[$name] = $authorization;
@@ -135,7 +169,8 @@ function brvtal_ticket_mail_worker_cycle(
     }
     $ok = in_array($output['reconcile'], ['idle','approved','duplicate'], true)
         && in_array($output['issue'], ['idle','issued','duplicate'], true)
-        && in_array($output['state'], ['idle','accepted','suppressed'], true);
+        && in_array($output['state'], ['idle','accepted','suppressed'], true)
+        && in_array($output['forms'] ?? 'disabled', ['disabled','idle','enqueued','suppressed'], true);
     return ['output' => $output, 'exit_code' => $ok ? 0 : 1];
 }
 
@@ -179,7 +214,11 @@ $preflight = static function () use ($root): array {
     require_once $root . '/config/secrets.php';
     $secret = static fn(string $key): string => brvtal_secret_value($key, null, $config, $pdo);
     $gate = brvtal_ticket_mail_worker_gate($secret);
-    return compact('pdo', 'gate');
+    $context = compact('pdo', 'gate');
+    if (is_array($config['forms'] ?? null) && array_key_exists('notifications', $config['forms'])) {
+        $context['forms_config'] = $config;
+    }
+    return $context;
 };
 $reconcile = static function (PDO $pdo) use ($root): string {
     // The verified-payment path may enqueue mail, but never contacts Resend.
