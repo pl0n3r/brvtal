@@ -25,6 +25,7 @@ if (!brvtalFormsCaptureEnabled($config)) json_response(['ok'=>false,'error'=>'FO
 $id = $_GET['public_id'] ?? null;
 $v = $_GET['version'] ?? null;
 $key = $_SERVER['HTTP_IDEMPOTENCY_KEY'] ?? null;
+$eventRaw = $_GET['event_id'] ?? null;
 $validId = is_string($id) && preg_match('/\A[a-f0-9]{32}\z/D',$id);
 try {
     $rate = brvtalFormsRate($config,$validId ? $id : 'invalid');
@@ -33,13 +34,16 @@ try {
             ['Retry-After'=>(string)$rate['retry_after']]);
     }
     if (!$validId || !is_string($v) || !preg_match('/\A[1-9][0-9]{0,9}\z/D',$v) || (int)$v>4294967295
+        || (array_key_exists('event_id',$_GET) && (!is_string($eventRaw) || !preg_match('/\A[1-9][0-9]{0,9}\z/D',$eventRaw) || (int)$eventRaw>4294967295))
         || !is_string($key) || !preg_match('/\A[a-f0-9]{32}\z/D',$key)) {
         json_response(['ok'=>false,'error'=>'FORM_REQUEST_INVALID'],422);
     }
     $version = (int)$v;
-    $context = $id.'|'.$version.'|'.$key;
+    $event = $eventRaw === null ? null : (int)$eventRaw;
+    $context = $id.'|'.$version.'|'.$key.($event === null ? '' : '|rsvp|'.$event);
     if ($method === 'GET') {
         brvtalFormsPublished(db(),$config,$id,$version);
+        brvtalFormsRsvpContext(db(),$config,$id,$event);
         json_response(['ok'=>true,'data'=>brvtal_public_abuse_challenge($config,'forms',null,$context)]);
     }
     if (strtolower(trim(explode(';',(string)($_SERVER['CONTENT_TYPE'] ?? ''))[0])) !== 'application/json') {
@@ -51,10 +55,11 @@ try {
     if (($_SERVER['HTTP_X_FORM_HONEYPOT'] ?? '') !== ''
         || !brvtal_public_abuse_verify_challenge($config,'forms',['captcha_token'=>$_SERVER['HTTP_X_FORM_CAPTCHA_TOKEN'] ?? null,
             'captcha_answer'=>$_SERVER['HTTP_X_FORM_CAPTCHA_ANSWER'] ?? null],null,$context)) json_response(['ok'=>false,'error'=>'FORM_CHALLENGE_INVALID'],422);
-    brvtalFormsSubmit(db(),$config,$id,$version,$key,$raw);
+    brvtalFormsSubmit(db(),$config,$id,$version,$key,$raw,$event);
     json_response(['ok'=>true,'message'=>'FORM_RECEIVED']);
 } catch (DomainException $e) {
-    json_response(['ok'=>false,'error'=>$e->getMessage()==='FORM_VERSION_CONFLICT'?'FORM_VERSION_CONFLICT':'FORM_INTENT_CONFLICT'],409);
+    $code = $e->getMessage();
+    json_response(['ok'=>false,'error'=>in_array($code,['FORM_VERSION_CONFLICT','FORM_RSVP_FULL'],true)?$code:'FORM_INTENT_CONFLICT'],409);
 } catch (InvalidArgumentException) {
     json_response(['ok'=>false,'error'=>'FORM_PAYLOAD_INVALID'],422);
 } catch (Throwable) {

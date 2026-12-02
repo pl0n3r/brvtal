@@ -74,6 +74,7 @@ $expectedIds = [
     'form_entry_management',
     'form_public_capture',
     'form_public_rate_limit',
+    'form_rsvp_association',
     'internal_analytics_events',
     'legacy_admin_activity_ip',
     'marketing_consent',
@@ -100,6 +101,11 @@ foreach ($data['treatments'] as $row) {
     privacy_expect(($row['consent'] ?? null) === 'review_required', $row['id'] . ' consent must stay pending legal review');
 }
 
+$rsvp = privacy_treatment($data, 'form_rsvp_association');
+privacy_expect($rsvp['fields'] === ['entry_id','event_id'] && $rsvp['category'] === 'contact'
+    && $rsvp['purpose'] === 'event_rsvp_entry_association_and_capacity'
+    && $rsvp['providers'] === [] && $rsvp['retention'] === 'review_required',
+    'RSVP association only, no duplicated payload or legal activation');
 $marketing = privacy_treatment($data, 'marketing_consent');
 privacy_expect($marketing['category'] === 'contact'
     && $marketing['purpose'] === 'versioned_voluntary_marketing_consent_and_revocation'

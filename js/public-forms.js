@@ -59,7 +59,9 @@
     return {group, value:() => fieldValue(f,controls), restore:v => restoreField(f,controls,v), validate, field:f};
   }
   async function api(spec, key, post = null) {
-    const url = '/api/forms.php?' + new URLSearchParams({public_id:spec.id, version:String(spec.version)});
+    const params = new URLSearchParams({public_id:spec.id, version:String(spec.version)});
+    if (spec.event_id !== undefined) params.set('event_id', String(spec.event_id));
+    const url = '/api/forms.php?' + params;
     const headers = {'Idempotency-Key':key};
     if (post) Object.assign(headers, {'Content-Type':'application/json','X-Form-Captcha-Token':post.token,
       'X-Form-Captcha-Answer':post.answer,'X-Form-Honeypot':post.honey});
@@ -73,7 +75,7 @@
     if (!response.ok) throw new Error('page');
     const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
     return Array.from(doc.querySelectorAll('[data-public-form]'), n => JSON.parse(n.dataset.publicForm))
-      .find(s => s.id === spec.id);
+      .find(s => s.id === spec.id && s.event_id === spec.event_id);
   }
   function mount(root, spec, prior = new Map(), message = '') {
     const prefix = 'public-form-' + intent(), form = node('form'), fields = node('fieldset');
@@ -139,6 +141,7 @@
         stopped = true; token = ''; frozen = null; form.replaceChildren(status); say('Formulario recibido. Gracias.'); status.focus(); return;
       }
       if (code === 409 && data.error === 'FORM_VERSION_CONFLICT') { await recover(); return; }
+      if (code === 409 && data.error === 'FORM_RSVP_FULL') { stopped = true; say('Cupo agotado.'); return; }
       if (code === 409) { stopped = true; say('No se pudo confirmar este intento. No lo envíes de nuevo.'); return; }
       if (code === 422) {
         if (!unknown) frozen = null;

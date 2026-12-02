@@ -42,6 +42,7 @@ Estado: `documented_not_legally_approved` (sin aprobación jurídica).
 | form_entry_management | contact | entry_id, revision, workflow_state, action_kind, actor_admin_id, created_at_utc, note_text | form_entry_management | review_required | review_required | ninguno_declarado | review_required |
 | form_public_capture | contact | payload_json, entry_id, form_key, version_number, definition_sha256, idempotency_digest, created_at_utc, purpose_key, notice_version, retention_policy_key, retention_until_utc, state, redacted_at_utc, action_key | versioned_public_form_capture | review_required | review_required | ninguno_declarado | review_required |
 | form_public_rate_limit | usage | client_key_hash, timestamps, public_id | versioned_public_form_abuse_prevention | review_required | review_required | ninguno_declarado | review_required |
+| form_rsvp_association | contact | entry_id, event_id | event_rsvp_entry_association_and_capacity | review_required | review_required | ninguno_declarado | review_required |
 | internal_analytics_events | usage | event_name, page_url, referrer, locale, user_agent, created_at | internal_usage_analytics | review_required | review_required | ninguno_declarado | review_required |
 | legacy_admin_activity_ip | usage | ip_address | legacy_admin_activity_audit | review_required | review_required | ninguno_declarado | review_required |
 | marketing_consent | contact | id, email, consent_version, origin, granted_at_utc, revoked_at_utc, unsubscribe_hash, active_slot | versioned_voluntary_marketing_consent_and_revocation | review_required | review_required | ninguno_declarado | review_required |
@@ -132,6 +133,7 @@ El canal debe contemplar solicitudes de acceso, rectificación/corrección, actu
 | form_entry_management | contact | entry_id, revision, workflow_state, action_kind, actor_admin_id, created_at_utc, note_text | form_entry_management | review_required | review_required | ninguno_declarado | review_required |
 | form_public_capture | contact | payload_json, entry_id, form_key, version_number, definition_sha256, idempotency_digest, created_at_utc, purpose_key, notice_version, retention_policy_key, retention_until_utc, state, redacted_at_utc, action_key | versioned_public_form_capture | review_required | review_required | ninguno_declarado | review_required |
 | form_public_rate_limit | usage | client_key_hash, timestamps, public_id | versioned_public_form_abuse_prevention | review_required | review_required | ninguno_declarado | review_required |
+| form_rsvp_association | contact | entry_id, event_id | event_rsvp_entry_association_and_capacity | review_required | review_required | ninguno_declarado | review_required |
 | internal_analytics_events | usage | event_name, page_url, referrer, locale, user_agent, created_at | internal_usage_analytics | review_required | review_required | ninguno_declarado | review_required |
 | legacy_admin_activity_ip | usage | ip_address | legacy_admin_activity_audit | review_required | review_required | ninguno_declarado | review_required |
 | marketing_consent | contact | id, email, consent_version, origin, granted_at_utc, revoked_at_utc, unsubscribe_hash, active_slot | versioned_voluntary_marketing_consent_and_revocation | review_required | review_required | ninguno_declarado | review_required |
@@ -334,6 +336,16 @@ Producto: `pl0n3r/brvtal`
 - Proveedores: ninguno_declarado
 - Retención: `review_required`
 
+## form_rsvp_association
+
+- Categoría: `contact`
+- Campos de software: `entry_id`, `event_id`
+- Finalidad: `event_rsvp_entry_association_and_capacity`
+- Base documentada: `review_required` (revisión jurídica requerida)
+- Consentimiento: `review_required`
+- Proveedores: ninguno_declarado
+- Retención: `review_required`
+
 ## internal_analytics_events
 
 - Categoría: `usage`
@@ -524,6 +536,7 @@ Producto: `pl0n3r/brvtal`
 | form_entry_management | contact | review_required | review_required |
 | form_public_capture | contact | review_required | review_required |
 | form_public_rate_limit | usage | review_required | review_required |
+| form_rsvp_association | contact | review_required | review_required |
 | internal_analytics_events | usage | review_required | review_required |
 | legacy_admin_activity_ip | usage | review_required | review_required |
 | marketing_consent | contact | review_required | review_required |
