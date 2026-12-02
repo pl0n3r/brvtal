@@ -178,6 +178,77 @@ function brvtalFormsRsvpFixture(PDO $pdo, array $config): bool
             (string)$pdo->query('SELECT DATABASE()')->fetchColumn()) === 1;
 }
 
+/** RSVP identity survives removal of the configuration row; redaction retains the opaque entry. */
+function brvtalFormsRsvpHistory(PDO $pdo, string $id): bool
+{
+    $q = $pdo->prepare('SELECT r.entry_id FROM form_definition_registry d
+        JOIN form_entries e ON e.form_key=d.form_key JOIN event_rsvp_entries r ON r.entry_id=e.entry_id
+        WHERE d.public_id=UNHEX(?) LIMIT 1'.($pdo->inTransaction() ? ' FOR UPDATE' : ''));
+    $q->execute([$id]);
+    return $q->fetchColumn() !== false;
+}
+
+function brvtalFormsRsvpConfiguration(PDO $pdo, array $config, int $event): ?array
+{
+    if ($event < 1 || $event > 4294967295 || !brvtalFormsRsvpFixture($pdo,$config)) {
+        throw new RuntimeException('FORM_CAPTURE_UNAVAILABLE');
+    }
+    $q = $pdo->prepare('SELECT LOWER(HEX(form_public_id)) AS public_id,capacity FROM event_rsvp_forms WHERE event_id=?');
+    $q->execute([$event]);
+    $row = $q->fetch(PDO::FETCH_ASSOC);
+    return $row ? ['public_id'=>$row['public_id'],'capacity'=>$row['capacity'] === null ? null : (int)$row['capacity']] : null;
+}
+
+/** Internal fixture-only writer. Null version unlinks the explicitly identified current form. */
+function brvtalFormsRsvpConfigure(PDO $pdo, array $config, int $event, string $id, ?int $version, ?int $capacity): void
+{
+    if (!brvtalFormsRsvpFixture($pdo,$config)) throw new RuntimeException('FORM_CAPTURE_UNAVAILABLE');
+    if ($pdo->inTransaction() || $event < 1 || $event > 4294967295 || !preg_match('/\A[a-f0-9]{32}\z/D',$id)
+        || ($version !== null && ($version < 1 || $version > 4294967295))
+        || ($capacity !== null && ($version === null || $capacity < 1 || $capacity > 4294967295))) {
+        throw new InvalidArgumentException('FORM_PAYLOAD_INVALID');
+    }
+    $pdo->beginTransaction();
+    try {
+        if ($version !== null) {
+            brvtalFormsPublished($pdo,$config,$id,$version);
+        } else {
+            // Allow removal of an unpublished link, but serialize with submissions on its registry row.
+            $q = $pdo->prepare('SELECT form_key FROM form_definition_registry WHERE public_id=UNHEX(?) FOR UPDATE');
+            $q->execute([$id]);
+            if ($q->fetchColumn() === false) throw new DomainException('FORM_INTENT_CONFLICT');
+        }
+        $q = $pdo->prepare('SELECT id FROM events WHERE id=? FOR UPDATE');
+        $q->execute([$event]);
+        if ($q->fetchColumn() === false) throw new DomainException('FORM_INTENT_CONFLICT');
+        $q = $pdo->prepare('SELECT LOWER(HEX(form_public_id)) FROM event_rsvp_forms WHERE event_id=? FOR UPDATE');
+        $q->execute([$event]);
+        $current = $q->fetchColumn();
+        // Never replace another registry identity without an explicit safe unlink first.
+        if ($current !== false && $current !== $id) throw new DomainException('FORM_INTENT_CONFLICT');
+        if ($version === null) {
+            if ($current === false) throw new DomainException('FORM_INTENT_CONFLICT');
+            $q = $pdo->prepare('SELECT event_id FROM event_rsvp_forms WHERE form_public_id=UNHEX(?) AND event_id<>? LIMIT 1 FOR UPDATE');
+            $q->execute([$id,$event]);
+            // Without a second link or preserved history, removal would reopen generic submission.
+            if ($q->fetchColumn() === false && !brvtalFormsRsvpHistory($pdo,$id)) {
+                throw new DomainException('FORM_INTENT_CONFLICT');
+            }
+            $pdo->prepare('DELETE FROM event_rsvp_forms WHERE event_id=?')->execute([$event]);
+        } else {
+            $q = $pdo->prepare('SELECT COUNT(*) FROM event_rsvp_entries WHERE event_id=? FOR UPDATE');
+            $q->execute([$event]);
+            if ($capacity !== null && (int)$q->fetchColumn() > $capacity) throw new DomainException('FORM_RSVP_FULL');
+            $pdo->prepare('INSERT INTO event_rsvp_forms (event_id,form_public_id,capacity) VALUES (?,UNHEX(?),?)
+                ON DUPLICATE KEY UPDATE capacity=VALUES(capacity)')->execute([$event,$id,$capacity]);
+        }
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
 /** Registry/version lock precedes the event/config lock. No generic bypass for shared forms. */
 function brvtalFormsRsvpContext(PDO $pdo, array $config, string $id, ?int $event): ?array
 {
@@ -189,7 +260,7 @@ function brvtalFormsRsvpContext(PDO $pdo, array $config, string $id, ?int $event
     if ($event === null) {
         $q = $pdo->prepare('SELECT event_id FROM event_rsvp_forms WHERE form_public_id=UNHEX(?) LIMIT 1'.$lock);
         $q->execute([$id]);
-        if ($q->fetchColumn() !== false) throw new DomainException('FORM_INTENT_CONFLICT');
+        if ($q->fetchColumn() !== false || brvtalFormsRsvpHistory($pdo,$id)) throw new DomainException('FORM_INTENT_CONFLICT');
         return null;
     }
     if ($event < 1 || $event > 4294967295 || !brvtalFormsRsvpFixture($pdo,$config)) {

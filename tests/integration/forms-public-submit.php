@@ -165,6 +165,55 @@ try {
     } finally {$db->commit();}
     $results=[];foreach($race as [$p,$output]){fclose($output);$results[]=proc_close($p);} sort($results);
     submitCheck($results===[0,3]&&$count('event_rsvp_entries')===3&&$count('form_entries')===5&&$count('form_notification_intents')===5,'last slot concurrent, no orphan');
+    // Exercise configuration through the service, not raw SQL; prior fixtures remain regression coverage.
+    $read=static fn(int $event)=>brvtalFormsRsvpConfiguration($db,$config,$event);
+    $write=static fn(int $event,string $form,?int $version,?int $capacity)=>brvtalFormsRsvpConfigure($db,$config,$event,$form,$version,$capacity);
+    submitCheck($read(7)===null,'unconfigured event');
+    $write(7,$other,1,null);
+    submitCheck($read(7)===['public_id'=>$other,'capacity'=>null],'new link round-trip null');
+    $write(7,$other,1,2);
+    submitCheck($read(7)===['public_id'=>$other,'capacity'=>2],'positive capacity');
+    $expect(fn()=>$write(7,$id,1,2),'FORM_INTENT_CONFLICT');
+    $expect(fn()=>$write(7,$other,2,2),'FORM_VERSION_CONFLICT');
+    $expect(fn()=>$write(99,$other,1,2),'FORM_INTENT_CONFLICT');
+    $expect(fn()=>brvtalFormsRsvpConfiguration($db,$disabled,7),'FORM_CAPTURE_UNAVAILABLE');
+    $expect(fn()=>brvtalFormsRsvpConfigure($db,$disabled,7,$other,1,2),'FORM_CAPTURE_UNAVAILABLE');
+    try {$write(7,$other,1,0);throw new RuntimeException('invalid capacity accepted');} catch(InvalidArgumentException) {}
+    $write(5,$other,null,null);
+    submitCheck($read(5)===null,'unlink shared form');
+    $expect(fn()=>$write(7,$other,null,null),'FORM_INTENT_CONFLICT');
+    $expect(fn()=>brvtalFormsSubmit($db,$config,$other,1,str_repeat('8',32),$payload),'FORM_INTENT_CONFLICT');
+    $write(1,$id,1,null);
+    $submit(1,str_repeat('a',32));
+    $expect(fn()=>$write(1,$id,1,1),'FORM_RSVP_FULL');
+    submitCheck($read(1)['capacity']===null,'failed reduction preserves capacity');
+    $write(1,$id,1,2);
+    $expect(fn()=>$submit(1,str_repeat('b',32)),'FORM_RSVP_FULL');
+    // Capacity reduction and submission race on an event with one confirmation and two slots.
+    $write(2,$id,1,2);
+    $reduce=str_replace('brvtalFormsSubmit($p,$c,$argv[3],1,$argv[4],$argv[5],2);',
+        'brvtalFormsRsvpConfigure($p,$c,2,$argv[3],1,1);',$code);
+    $db->beginTransaction(); $db->query('SELECT id FROM events WHERE id=2 FOR UPDATE')->fetchColumn();
+    $race=[];
+    try {
+        foreach ([$reduce,$code] as $run) {
+            $p=proc_open([PHP_BINARY,'-r',$run,$root.'/config/form_entries.php',$root.'/config/config.php',$id,str_repeat('b',32),$payload],
+                [0=>['file','/dev/null','r'],1=>['pipe','w'],2=>STDERR],$pipes);
+            submitCheck(is_resource($p)&&trim(fgets($pipes[1]))==='ready','config/submit worker');
+            $race[]=[$p,$pipes[1]];
+        }
+    } finally {$db->commit();}
+    $results=[];foreach($race as [$p,$output]){fclose($output);$results[]=proc_close($p);}
+    $confirmed=(int)$db->query('SELECT COUNT(*) FROM event_rsvp_entries WHERE event_id=2')->fetchColumn();
+    submitCheck(($results===[0,3]&&$confirmed===1&&$read(2)['capacity']===1)
+        || ($results===[3,0]&&$confirmed===2&&$read(2)['capacity']===2),'concurrent reduction cannot overbook');
+    $history=$count('event_rsvp_entries'); $entries=$count('form_entries'); $intents=$count('form_notification_intents');
+    foreach ([1,2,3,4,6,8,9,10,11] as $event) $write($event,$id,null,null);
+    submitCheck($read(1)===null&&$count('event_rsvp_entries')===$history&&$count('form_entries')===$entries
+        &&$count('form_notification_intents')===$intents,'unlink last historically used form retains all history');
+    $expect(fn()=>$submit(1,str_repeat('d',32)),'FORM_INTENT_CONFLICT');
+    $expect(fn()=>$submit(null,str_repeat('d',32)),'FORM_INTENT_CONFLICT');
+    echo "BRVTAL_RSVP_CONFIG_PASS: round-trip, guard, publication, reduction, concurrent submit and history\n";
     $db->exec("UPDATE form_definition_registry SET published_version_number=2 WHERE form_key='fixture'");
     $http('POST',$id,1,$intent,409,$payload,$h); $http('GET',$id,2,$intent,503);
     $db->exec("UPDATE form_definition_registry SET state='disabled' WHERE form_key='fixture'");
