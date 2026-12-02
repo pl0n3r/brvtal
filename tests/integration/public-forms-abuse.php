@@ -197,6 +197,13 @@ abuseAssert(brvtalTicketStatusBudget($statusConfig, 'order', $parallelPath, $now
 
 /** Inventory every syntactically public API POST entrypoint from source. */
 $root = dirname(__DIR__,2);
+$context = str_repeat('a',32).'|1|'.str_repeat('b',32);
+$challenge = brvtal_public_abuse_challenge($config,'forms',$now-3,$context.'|rsvp|1');
+preg_match('/^(\d+) \+ (\d+) = \?$/',$challenge['question'],$numbers);
+$input = ['captcha_token'=>$challenge['captcha_token'],'captcha_answer'=>(string)((int)$numbers[1]+(int)$numbers[2])];
+abuseAssert(brvtal_public_abuse_verify_challenge($config,'forms',$input,$now,$context.'|rsvp|1'),'RSVP challenge exact event');
+foreach ([$context,$context.'|rsvp|2'] as $wrong) abuseAssert(
+    !brvtal_public_abuse_verify_challenge($config,'forms',$input,$now,$wrong),'RSVP challenge cannot be replayed outside its scope');
 $public = [
     // A generic project prefix is NOT evidence of abuse protection.
     'api/buyer/auth.php' => ['brvtal_public_abuse_check(', 'brvtalBuyerCsrfValid('],

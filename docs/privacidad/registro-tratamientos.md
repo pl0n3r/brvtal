@@ -174,6 +174,16 @@ Producto: `pl0n3r/brvtal`
 - Proveedores: ninguno_declarado
 - Retención: `review_required`
 
+## form_rsvp_association
+
+- Categoría: `contact`
+- Campos de software: `entry_id`, `event_id`
+- Finalidad: `event_rsvp_entry_association_and_capacity`
+- Base documentada: `review_required` (revisión jurídica requerida)
+- Consentimiento: `review_required`
+- Proveedores: ninguno_declarado
+- Retención: `review_required`
+
 ## internal_analytics_events
 
 - Categoría: `usage`

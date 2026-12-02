@@ -163,22 +163,87 @@ function brvtalFormsPublished(PDO $pdo, array $config, string $id, int $version)
     return [$definition, $row['definition_sha256'], $policy, $delivery['actions'], $approved['retention_days']];
 }
 
-function brvtalFormsSubmit(PDO $pdo, array $config, string $id, int $version, string $key, string $raw): void
+/** Only an explicit synthetic RSVP fixture may receive a scoped entry. */
+function brvtalFormsRsvpFixture(PDO $pdo, array $config): bool
+{
+    $base = (string)getenv('BRVTAL_TEST_DB_NAME');
+    return ($config['forms']['rsvp_fixture'] ?? false) === true
+        && getenv('BRVTAL_INTEGRATION_TESTS') === '1'
+        && getenv('BRVTAL_TEST_DB_HOST') === '127.0.0.1'
+        && preg_match('/^brvtal_test[a-zA-Z0-9_]*$/D', $base) === 1
+        && $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql'
+        && str_starts_with((string)$pdo->getAttribute(PDO::ATTR_CONNECTION_STATUS), '127.0.0.1 ')
+        && stripos((string)$pdo->query('SELECT VERSION()')->fetchColumn(), 'MariaDB') !== false
+        && preg_match('/^'.preg_quote($base,'/').'_submit_[0-9a-f]{8}$/D',
+            (string)$pdo->query('SELECT DATABASE()')->fetchColumn()) === 1;
+}
+
+/** Registry/version lock precedes the event/config lock. No generic bypass for shared forms. */
+function brvtalFormsRsvpContext(PDO $pdo, array $config, string $id, ?int $event): ?array
+{
+    $lock = $pdo->inTransaction() ? ' FOR UPDATE' : '';
+    $tables = (int)$pdo->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
+        AND TABLE_NAME IN ('event_rsvp_forms','event_rsvp_entries') AND TABLE_TYPE='BASE TABLE'")->fetchColumn();
+    if ($tables === 0 && $event === null && ($config['forms']['rsvp_fixture'] ?? false) === false) return null;
+    if ($tables !== 2) throw new RuntimeException('FORM_CAPTURE_UNAVAILABLE');
+    if ($event === null) {
+        $q = $pdo->prepare('SELECT event_id FROM event_rsvp_forms WHERE form_public_id=UNHEX(?) LIMIT 1'.$lock);
+        $q->execute([$id]);
+        if ($q->fetchColumn() !== false) throw new DomainException('FORM_INTENT_CONFLICT');
+        return null;
+    }
+    if ($event < 1 || $event > 4294967295 || !brvtalFormsRsvpFixture($pdo,$config)) {
+        throw new RuntimeException('FORM_CAPTURE_UNAVAILABLE');
+    }
+    require_once __DIR__.'/public_visibility.php';
+    $visibility = brvtal_public_event_visibility_select($pdo);
+    $q = $pdo->prepare("SELECT status,event_date,published_at,$visibility FROM events WHERE id=?".$lock);
+    $q->execute([$event]);
+    $row = $q->fetch(PDO::FETCH_ASSOC);
+    if (!$row || !brvtal_public_event_has_public_visibility($row)
+        || !brvtal_public_event_allows_ticketing($row)
+        || !brvtal_public_event_datetime($row['event_date'])) throw new DomainException('FORM_INTENT_CONFLICT');
+    $q = $pdo->prepare('SELECT capacity FROM event_rsvp_forms WHERE event_id=? AND form_public_id=UNHEX(?)'.$lock);
+    $q->execute([$event,$id]);
+    $rsvp = $q->fetch(PDO::FETCH_ASSOC);
+    if (!$rsvp) throw new DomainException('FORM_INTENT_CONFLICT');
+    return $rsvp;
+}
+
+function brvtalFormsSubmit(PDO $pdo, array $config, string $id, int $version, string $key, string $raw, ?int $event = null): void
 {
     if ($pdo->inTransaction() || !preg_match('/\A[a-f0-9]{32}\z/D', $id)
         || !preg_match('/\A[a-f0-9]{32}\z/D', $key)) throw new InvalidArgumentException('FORM_PAYLOAD_INVALID');
     $pdo->beginTransaction();
     try {
         [$definition,$digest,$policy,$actions,$days] = brvtalFormsPublished($pdo,$config,$id,$version);
+        $rsvp = brvtalFormsRsvpContext($pdo,$config,$id,$event);
         $values = brvtalFormPayloadValidate($definition,$definition['form_key'],$version,$raw);
         foreach ($values as $value) if (is_string($value) && preg_match('~[<>]|(?:https?|javascript|data|vbscript|file):|//~iu', $value) !== 0) brvtalFormPayloadFail();
         $json = json_encode((object)$values, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
         $now = new DateTimeImmutable('now', new DateTimeZone('UTC'));
-        brvtalFormEntryPersist($pdo, ['entry_id'=>random_bytes(16),'form_key'=>$definition['form_key'],
-            'version_number'=>$version,'definition_sha256'=>$digest,'idempotency_digest'=>hash('sha256','forms:'.$id.':'.$key,true),
+        $entryId = random_bytes(16);
+        $intent = hash('sha256','forms:'.$id.':'.$key.($event === null ? '' : ':rsvp:'.$event),true);
+        $fresh = brvtalFormEntryPersist($pdo, ['entry_id'=>$entryId,'form_key'=>$definition['form_key'],
+            'version_number'=>$version,'definition_sha256'=>$digest,'idempotency_digest'=>$intent,
             'payload_json'=>$json,'created_at_utc'=>$now->format('Y-m-d H:i:s.u'),'purpose_key'=>$policy['purpose_key'],
             'notice_version'=>$policy['notice_version'],'retention_policy_key'=>$policy['retention_policy_key'],
             'retention_until_utc'=>$now->modify('+'.$days.' days')->format('Y-m-d H:i:s.u')], $actions);
+        if ($rsvp !== null) {
+            if ($fresh) {
+                $q = $pdo->prepare('SELECT COUNT(*) FROM event_rsvp_entries WHERE event_id=? FOR UPDATE');
+                $q->execute([$event]);
+                if ($rsvp['capacity'] !== null && (int)$q->fetchColumn() >= (int)$rsvp['capacity']) {
+                    throw new DomainException('FORM_RSVP_FULL');
+                }
+                $pdo->prepare('INSERT INTO event_rsvp_entries (entry_id,event_id) VALUES (?,?)')->execute([$entryId,$event]);
+            } else {
+                $q = $pdo->prepare('SELECT r.event_id FROM form_entries e JOIN event_rsvp_entries r ON r.entry_id=e.entry_id
+                    WHERE e.form_key=? AND e.idempotency_digest=? FOR UPDATE');
+                $q->execute([$definition['form_key'],$intent]);
+                if ((int)$q->fetchColumn() !== $event) throw new DomainException('FORM_INTENT_CONFLICT');
+            }
+        }
         $pdo->commit();
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();

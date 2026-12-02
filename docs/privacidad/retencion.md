@@ -23,6 +23,7 @@ Producto: `pl0n3r/brvtal`
 | form_entry_management | contact | review_required | review_required |
 | form_public_capture | contact | review_required | review_required |
 | form_public_rate_limit | usage | review_required | review_required |
+| form_rsvp_association | contact | review_required | review_required |
 | internal_analytics_events | usage | review_required | review_required |
 | legacy_admin_activity_ip | usage | review_required | review_required |
 | marketing_consent | contact | review_required | review_required |

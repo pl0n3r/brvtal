@@ -1,4 +1,4 @@
-Última actualización automática de las fuentes: 2026-11-28 · SHA-256 de fuentes: `750f07edf03409beb3a666e2ed800c70492b809bcb36f8c8adbe9785b6284da8`
+Última actualización automática de las fuentes: 2026-12-02 · SHA-256 de fuentes: `21be5fd73399694b068c3fc57893299218030f872b2308b3051a89e87832a69e`
 
 # Carpeta de revisión jurídica · BRVTAL
 
@@ -7,7 +7,7 @@
 ## Procedencia
 
 - Proyecto `pl0n3r/brvtal`.
-- Fuentes canónicas `docs/privacidad/` y `datos.yml`. Última modificación de contenido registrada: 2026-11-28; huella SHA-256 de las fuentes: `750f07edf03409beb3a666e2ed800c70492b809bcb36f8c8adbe9785b6284da8`.
+- Fuentes canónicas `docs/privacidad/` y `datos.yml`. Última modificación de contenido registrada: 2026-12-02; huella SHA-256 de las fuentes: `21be5fd73399694b068c3fc57893299218030f872b2308b3051a89e87832a69e`.
 - Los seis documentos incluidos son copias byte a byte de sus fuentes. Las correcciones jurídicas se hacen en las fuentes, y luego se regenera.
 
 ## Documentos que valida el abogado

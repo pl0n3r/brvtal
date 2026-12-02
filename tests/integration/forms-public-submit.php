@@ -16,7 +16,12 @@ $server->exec('CREATE DATABASE '.$name.' CHARACTER SET utf8mb4');
 $root=sys_get_temp_dir().'/brvtal-submit-'.bin2hex(random_bytes(8)); $proc=null;
 try {
     $db=new PDO($dsn.';dbname='.$name,$user,$pass,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);
-    foreach (['migration_forms_entries_01.sql','migration_forms_registry_01.sql'] as $file) {
+    $db->exec("CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,status VARCHAR(30),event_date DATETIME,
+        published_at DATETIME NULL,visibility VARCHAR(20) NOT NULL DEFAULT 'public') ENGINE=InnoDB");
+    foreach (range(1,7) as $event) $db->exec("INSERT INTO events VALUES ($event,'published',DATE_ADD(NOW(),INTERVAL 30 DAY),NULL,'public')");
+    $db->exec("UPDATE events SET status='draft' WHERE id=4");
+    $db->exec("UPDATE events SET visibility='private' WHERE id=6");
+    foreach (['migration_forms_entries_01.sql','migration_forms_registry_01.sql','migration_forms_rsvp_01.sql'] as $file) {
         $sql=preg_replace('/^\h*--[^\r\n]*$/m','',(string)file_get_contents(__DIR__.'/../../database/'.$file));
         foreach(explode(';',$sql) as $stmt) if(trim($stmt)!=='') $db->exec($stmt);
     }
@@ -38,10 +43,10 @@ try {
     $approved=['version_number'=>1,'notice_version'=>'fixture-v1','purpose_key'=>'fixture','retention_policy_key'=>'fixture','retention_days'=>3];
     $config=['app'=>['base_url'=>'https://forms.example.invalid'],'security'=>['csrf_key'=>str_repeat('fixture-hmac-',4)],
         'db'=>['host'=>'127.0.0.1','port'=>$port,'name'=>$name,'user'=>$user,'pass'=>$pass],
-        'forms'=>['privacy_approved'=>true,'public_submit_enabled'=>true,'public_submit_policies'=>[$id=>$approved,$other=>$approved]]];
+        'forms'=>['privacy_approved'=>true,'public_submit_enabled'=>true,'rsvp_fixture'=>true,'public_submit_policies'=>[$id=>$approved,$other=>$approved]]];
     mkdir($root,0700); foreach (['api','config'] as $dir) mkdir($root.'/'.$dir,0700);
     foreach (['api/forms.php','config/bootstrap.php','config/public_health.php','config/db_connect_recovery.php',
-        'config/form_entries.php','config/form_schema.php','config/public_abuse_guard.php','config/public_contact.php',
+        'config/form_entries.php','config/form_schema.php','config/public_abuse_guard.php','config/public_contact.php','config/public_visibility.php',
         'config/password_rate_limit.php','config/rate_limit_store.php'] as $file) submitCheck(copy(dirname(__DIR__,2).'/'.$file,$root.'/'.$file),'fixture copy');
     file_put_contents($root.'/config/config.php','<?php return '.var_export($config,true).';',LOCK_EX); chmod($root.'/config/config.php',0600);
     file_put_contents($root.'/router.php','<?php $_SERVER["HTTPS"]="on"; require __DIR__."/api/forms.php";');
@@ -52,10 +57,10 @@ try {
     submitCheck(is_resource($proc),'HTTP fixture'); fclose($pipes[0]);
     for($i=0;$i<50;$i++){ $probe=@stream_socket_client('tcp://'.$address,$eno,$err,0.2); if(is_resource($probe)){fclose($probe);break;} usleep(100000); }
     submitCheck($i<50,'HTTP ready');
-    $http=static function(string $method,string $public,int $version,string $key,int $status,string $raw='',array $extra=[])use($address):array{
+    $http=static function(string $method,string $public,int $version,string $key,int $status,string $raw='',array $extra=[],?string $event=null)use($address):array{
         $headers=array_replace(['Host'=>'forms.example.invalid','Origin'=>'https://forms.example.invalid','Content-Type'=>'application/json','Idempotency-Key'=>$key],$extra);
         $lines=[];foreach($headers as $h=>$value)$lines[]=$h.': '.$value;
-        $body=file_get_contents('http://'.$address.'/api/forms.php?public_id='.$public.'&version='.$version,false,
+        $body=file_get_contents('http://'.$address.'/api/forms.php?public_id='.$public.'&version='.$version.($event===null?'':'&event_id='.$event),false,
             stream_context_create(['http'=>['method'=>$method,'header'=>implode("\r\n",$lines),'content'=>$raw,'ignore_errors'=>true,'timeout'=>10]]));
         $response=http_get_last_response_headers();
         submitCheck(preg_match('/^HTTP\/\S+ '.$status.' /',$response[0]??'')===1,'HTTP '.$status);
@@ -63,8 +68,8 @@ try {
         return json_decode((string)$body,true,flags:JSON_THROW_ON_ERROR);
     };
     $payload='{"message":"Sintético","consent_ok":true}';
-    $challenge=static function(string $key,int $at)use($config,$id):array{
-        $c=brvtal_public_abuse_challenge($config,'forms',$at,$id.'|1|'.$key);
+    $challenge=static function(string $key,int $at,?int $event=null)use($config,$id):array{
+        $c=brvtal_public_abuse_challenge($config,'forms',$at,$id.'|1|'.$key.($event===null?'':'|rsvp|'.$event));
         preg_match('/^(\d+) \+ (\d+) = \?$/',$c['question'],$m);
         return ['X-Form-Captcha-Token'=>$c['captcha_token'],'X-Form-Captcha-Answer'=>(string)((int)$m[1]+(int)$m[2])];
     };
@@ -90,6 +95,53 @@ try {
     $db->exec('DROP TRIGGER submit_fail');
     submitCheck((int)$db->query('SELECT COUNT(*) FROM form_entries')->fetchColumn()===2
         && (int)$db->query('SELECT COUNT(*) FROM form_notification_intents')->fetchColumn()===2,'atomic unique entry and intent');
+    $link=$db->prepare('INSERT INTO event_rsvp_forms VALUES (?,UNHEX(?),?)');
+    foreach ([1,2,3,4,6] as $event) $link->execute([$event,$id,$event===3?null:1]);
+    $link->execute([5,$other,1]);
+    $rsvpKey=str_repeat('9',32); $rsvpHeaders=$challenge($rsvpKey,time()-3,1);
+    $http('GET',$id,1,$rsvpKey,409);
+    $http('GET',$id,1,$rsvpKey,200,'',[],'1');
+    $http('POST',$id,1,$rsvpKey,422,$payload,$rsvpHeaders,'2');
+    $http('POST',$id,1,$rsvpKey,409,$payload,$challenge($rsvpKey,time()-3));
+    $http('POST',$id,1,$rsvpKey,200,$payload,$rsvpHeaders,'1');
+    $http('POST',$id,1,$rsvpKey,200,$payload,$rsvpHeaders,'1');
+    $http('POST',$id,1,$rsvpKey,409,'{"message":"Distinto","consent_ok":true}',$rsvpHeaders,'1');
+    $http('GET',$id,1,$rsvpKey,422,'',[],'0');
+    $count=static fn(string $table):int=>(int)$db->query('SELECT COUNT(*) FROM '.$table)->fetchColumn();
+    $expect=static function(callable $fn,string $error):void{
+        try {$fn();} catch (DomainException|RuntimeException $e) {
+            submitCheck($e->getMessage()===$error,'expected '.$error);return;
+        }
+        throw new RuntimeException('missing rejection '.$error);
+    };
+    $submit=static fn(?int $event,?string $key=null)=>brvtalFormsSubmit($db,$config,$id,1,$key??$rsvpKey,$payload,$event);
+    foreach ([4,5,6,7,99,null] as $event) $expect(fn()=>$submit($event),'FORM_INTENT_CONFLICT');
+    $disabled=$config; $disabled['forms']['rsvp_fixture']=false;
+    $expect(fn()=>brvtalFormsSubmit($db,$disabled,$id,1,$rsvpKey,$payload,1),'FORM_CAPTURE_UNAVAILABLE');
+    $expect(fn()=>$submit(1,str_repeat('7',32)),'FORM_RSVP_FULL');
+    submitCheck($count('event_rsvp_entries')===1&&$count('form_entries')===3&&$count('form_notification_intents')===3,'full, replay and bypass preserve counts');
+    // Same form/key, separate event, separate digest and association.
+    $submit(3); $submit(3);
+    submitCheck($count('event_rsvp_entries')===2,'shared form isolated by event');
+    $db->exec("CREATE TRIGGER rsvp_fail BEFORE INSERT ON event_rsvp_entries FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'");
+    try {$submit(3,str_repeat('6',32));throw new RuntimeException('expected association rollback');} catch(PDOException) {}
+    $db->exec('DROP TRIGGER rsvp_fail');
+    submitCheck($count('event_rsvp_entries')===2&&$count('form_entries')===4&&$count('form_notification_intents')===4,'association failure rolls back entry and intents');
+    // Hold the event row so both independent processes are launched before the last slot opens.
+    $db->beginTransaction(); $db->query('SELECT id FROM events WHERE id=2 FOR UPDATE')->fetchColumn();
+    $code=str_replace('brvtalFormsSubmit($p,$c,$argv[3],1,$argv[4],$argv[5]);',
+        'echo "ready\\n";flush();try{brvtalFormsSubmit($p,$c,$argv[3],1,$argv[4],$argv[5],2);}catch(DomainException $e){exit($e->getMessage()==="FORM_RSVP_FULL"?3:4);}', $worker);
+    $race=[];
+    try {
+        foreach (['1','2'] as $digit) {
+            $p=proc_open([PHP_BINARY,'-r',$code,$root.'/config/form_entries.php',$root.'/config/config.php',$id,str_repeat($digit,32),$payload],
+                [0=>['file','/dev/null','r'],1=>['pipe','w'],2=>STDERR],$pipes);
+            submitCheck(is_resource($p)&&trim(fgets($pipes[1]))==='ready','independent RSVP worker');
+            $race[]=[$p,$pipes[1]];
+        }
+    } finally {$db->commit();}
+    $results=[];foreach($race as [$p,$output]){fclose($output);$results[]=proc_close($p);} sort($results);
+    submitCheck($results===[0,3]&&$count('event_rsvp_entries')===3&&$count('form_entries')===5&&$count('form_notification_intents')===5,'last slot concurrent, no orphan');
     $db->exec("UPDATE form_definition_registry SET published_version_number=2 WHERE form_key='fixture'");
     $http('POST',$id,1,$intent,409,$payload,$h); $http('GET',$id,2,$intent,503);
     $db->exec("UPDATE form_definition_registry SET state='disabled' WHERE form_key='fixture'");
