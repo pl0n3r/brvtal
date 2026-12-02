@@ -1,10 +1,12 @@
 import { test, expect } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 
 const root = process.cwd();
+const playwrightVersion = createRequire(import.meta.url)('@playwright/test/package.json').version;
 const cssFiles = [
   'css/style.css',
   'css/input-accessibility.css',
@@ -878,6 +880,20 @@ const issue1442ScreenshotBaselines = {
     color:'6fca2a67864cf3c4ee17e6c214695e55e0dddb34415a14498e0ef6a29d9da8a3',
   },
 };
+// #2385: explicit synthetic A/B review in issue comment 7351832451,
+// Linux Chromium run 46528802429 / job 142236967358 (PR #2379).
+// Only the reviewed CSS/copy combination is calibrated for 1.65.1.
+// Retain historical 1.63.0 values; this is not production visual approval.
+const playwright1651ScreenshotBaselines = {
+  390: {
+    structure:'dff68ef8c03db20876cf48e0a11d56b361a95a2703c888d1e29be860790c16b9',
+    color:'ee258e750452f9c2e2a5b9464ef154897012eeb41d01befb084c57f62cd14a5a',
+  },
+  1440: {
+    structure:'16cb98cf3873698f8d44d589329e0f9503cc4cda6aab89ef089ff05fc5236e26',
+    color:'67496129bcb0d06dddec4c15d9c2c8d3cde1f813933a109655c545bd2128c78b',
+  },
+};
 // #1448: owner-authorized contrast refresh (#965 comment 6094235414).
 // All four CSS blobs match those of the historic screenshot calibration
 // Chromium run 41789025086, artifact 13302607095, at 390/1440.
@@ -901,7 +917,7 @@ const currentScreenshotCssBlobs = screenshotCssPaths.map(file => {
   // SHA of the Git blob, including the canonical header, not raw file SHA.
   return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 });
-function baselineForCssBlobs(blobs, spanishOnly = false, spanishCopy = false) {
+function baselineForCssBlobs(blobs, spanishOnly = false, spanishCopy = false, version = '1.63.0') {
   if (blobs.length !== screenshotCssPaths.length) {
     throw new Error('Unknown Concept 05 CSS blobs: incomplete triple');
   }
@@ -910,6 +926,12 @@ function baselineForCssBlobs(blobs, spanishOnly = false, spanishCopy = false) {
   const matchesIssue1448 = screenshotCssBlobs.issue1448.every((sha, i) => sha === blobs[i]);
   if (!matchesMain && !matchesIssue1415 && !matchesIssue1448) {
     throw new Error(`Unknown Concept 05 CSS blobs: ${blobs.join(', ')}`);
+  }
+  if (version === '1.65.1' && matchesIssue1448 && spanishOnly && spanishCopy) {
+    return playwright1651ScreenshotBaselines;
+  }
+  if (version !== '1.63.0') {
+    throw new Error(`Unapproved Concept 05 screenshot baseline for Playwright ${version}`);
   }
   if (matchesIssue1448 && spanishOnly && spanishCopy) return issue1442ScreenshotBaselines;
   if (matchesIssue1448) return issue1448ScreenshotBaselines;
@@ -948,6 +970,18 @@ test('Concept 05 screenshot baseline CSS blobs reject mixed and unknown revision
   const unknown = [...screenshotCssBlobs.main];
   unknown[0] = '0'.repeat(40);
   expect(() => baselineForCssBlobs(unknown)).toThrow(/Unknown Concept 05 CSS blobs/);
+  expect(baselineForCssBlobs(screenshotCssBlobs.issue1448, true, true, '1.65.1'))
+    .toBe(playwright1651ScreenshotBaselines);
+  for (const blobs of [screenshotCssBlobs.main, screenshotCssBlobs.issue1415]) {
+    expect(() => baselineForCssBlobs(blobs, true, true, '1.65.1')).toThrow(/Unapproved/);
+  }
+  for (const [nav, copy] of [[false, false], [false, true], [true, false]]) {
+    expect(() => baselineForCssBlobs(screenshotCssBlobs.issue1448, nav, copy, '1.65.1'))
+      .toThrow(/Unapproved/);
+  }
+  expect(() => baselineForCssBlobs(unknown, true, true, '1.65.1')).toThrow(/Unknown/);
+  expect(() => baselineForCssBlobs(screenshotCssBlobs.issue1448, true, true, '1.65.2'))
+    .toThrow(/Unapproved/);
 });
 
 
@@ -1059,7 +1093,7 @@ for (const viewport of [{ width:390, height:844 }, { width:1440, height:900 }]) 
   test(`Concept 05 canonical ${viewport.width}px screenshot fingerprint stays approved`, async ({ page }) => {
     await mount(page, viewport);
     const actual = await captureCanonicalVisualFingerprint(page);
-    const expected = baselineForCssBlobs(currentScreenshotCssBlobs, spanishOnlyPublicNav, spanishAuthoredHomeCopy)[viewport.width];
+    const expected = baselineForCssBlobs(currentScreenshotCssBlobs, spanishOnlyPublicNav, spanishAuthoredHomeCopy, playwrightVersion)[viewport.width];
 
     if (expected.structure === 'PENDING_CALIBRATION') {
       console.log(`CONCEPT05_SCREENSHOT_BASELINE_${viewport.width}=${JSON.stringify(actual)}`);
