@@ -917,7 +917,7 @@ const currentScreenshotCssBlobs = screenshotCssPaths.map(file => {
   // SHA of the Git blob, including the canonical header, not raw file SHA.
   return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 });
-function baselineForCssBlobs(blobs, spanishOnly = false, spanishCopy = false, version = '1.63.0') {
+function baselineForCssBlobs(blobs, spanishOnly, spanishCopy, version) {
   if (blobs.length !== screenshotCssPaths.length) {
     throw new Error('Unknown Concept 05 CSS blobs: incomplete triple');
   }
@@ -940,19 +940,19 @@ function baselineForCssBlobs(blobs, spanishOnly = false, spanishCopy = false, ve
 }
 
 test('Concept 05 screenshot baseline CSS blobs reject mixed and unknown revisions', () => {
-  expect(baselineForCssBlobs(screenshotCssBlobs.main))
+  expect(baselineForCssBlobs(screenshotCssBlobs.main, false, false, '1.63.0'))
     .toBe(canonicalScreenshotBaselines);
-  expect(baselineForCssBlobs(screenshotCssBlobs.issue1415))
+  expect(baselineForCssBlobs(screenshotCssBlobs.issue1415, false, false, '1.63.0'))
     .toBe(issue1415ScreenshotBaselines);
-  expect(baselineForCssBlobs(screenshotCssBlobs.issue1448))
+  expect(baselineForCssBlobs(screenshotCssBlobs.issue1448, false, false, '1.63.0'))
     .toBe(issue1448ScreenshotBaselines);
-  expect(baselineForCssBlobs(screenshotCssBlobs.issue1448, true))
+  expect(baselineForCssBlobs(screenshotCssBlobs.issue1448, true, false, '1.63.0'))
     .toBe(issue1448ScreenshotBaselines);
-  expect(baselineForCssBlobs(screenshotCssBlobs.issue1448, true, true))
+  expect(baselineForCssBlobs(screenshotCssBlobs.issue1448, true, true, '1.63.0'))
     .toBe(issue1442ScreenshotBaselines);
-  expect(baselineForCssBlobs(screenshotCssBlobs.issue1415, true))
+  expect(baselineForCssBlobs(screenshotCssBlobs.issue1415, true, false, '1.63.0'))
     .toBe(spanishOnlyScreenshotBaselines);
-  expect(baselineForCssBlobs(screenshotCssBlobs.main, true))
+  expect(baselineForCssBlobs(screenshotCssBlobs.main, true, false, '1.63.0'))
     .toBe(spanishOnlyScreenshotBaselines);
   for (let index = 0; index < screenshotCssPaths.length; index += 1) {
     const mixed = [...screenshotCssBlobs.main];
@@ -981,6 +981,8 @@ test('Concept 05 screenshot baseline CSS blobs reject mixed and unknown revision
   }
   expect(() => baselineForCssBlobs(unknown, true, true, '1.65.1')).toThrow(/Unknown/);
   expect(() => baselineForCssBlobs(screenshotCssBlobs.issue1448, true, true, '1.65.2'))
+    .toThrow(/Unapproved/);
+  expect(() => baselineForCssBlobs(screenshotCssBlobs.issue1448, true, true))
     .toThrow(/Unapproved/);
 });
 
