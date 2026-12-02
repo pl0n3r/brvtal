@@ -80,7 +80,7 @@ if awk 'NR>1 && $2=="00000000" {found=1} END {exit !found}' /proc/net/route; the
 export DB_NAME="brvtal_test_t31_$(openssl rand -hex 6)"
 [[ "$DB_NAME" =~ ^brvtal_test_t31_[a-f0-9]{12}$ ]] || exit 1
 # Never inherit the synthetic promo switch from the host.
-unset BRVTAL_INTEGRATION_TESTS BRVTAL_T31_RECOVERY BRVTAL_T31_REFUND
+unset BRVTAL_INTEGRATION_TESTS BRVTAL_T31_RECOVERY BRVTAL_T31_REFUND BRVTAL_TICKET_ATTENDEES_FIXTURE
 unset BRVTAL_TICKET_REFUNDS_POLICY_ENABLED BRVTAL_TICKET_REFUNDS_MANUAL_ENABLED
 if [[ "$2" == refund ]]; then export BRVTAL_T31_REFUND=1; fi
 if [[ "$2" == resend ]]; then export BRVTAL_T31_RECOVERY=1; fi
@@ -127,6 +127,12 @@ if [[ "$2" == resend ]]; then
 fi
 if [[ "$2" == refund ]]; then
   "${root[@]}" "$DB_NAME" < database/migration_ticketing_refunds_01.sql
+fi
+if [[ "$2" == checkout ]]; then
+  export BRVTAL_TICKET_ATTENDEES_FIXTURE=1
+  for migration in courtesy_01 refunds_01 entry_holders_01; do
+    "${root[@]}" "$DB_NAME" < "database/migration_ticketing_$migration.sql"
+  done
 fi
 cat > config/config.php <<'PHP'
 <?php
@@ -212,6 +218,7 @@ if (isset($assets[$path])) {
 if ($path === '/events/t31-fixture') { $_GET['type']='events'; $_GET['slug']='t31-fixture'; $path='/index.php'; }
 $routes=['/index.php','/api/buyer/auth.php','/api/buyer/account.php','/api/ticketing/webhook-wompi.php',
     '/api/index.php/auth','/api/ticketing/checkin.php','/discadmin/ticketing-door.php','/api/ticketing/order-status.php'];
+if (getenv('BRVTAL_TICKET_ATTENDEES_FIXTURE') === '1') $routes[]='/api/ticketing/admin-attendees.php';
 if (getenv('BRVTAL_T31_RECOVERY') === '1') $routes=array_merge($routes,
     ['/api/ticketing/admin-actions.php','/api/ticketing/admin-entries.php']);
 if (getenv('BRVTAL_T31_REFUND') === '1') $routes=array_merge($routes,
@@ -402,6 +409,8 @@ if [[ "$2" == checkout ]]; then
     echo 'T31_CHECKIN_RECEIPT_MISSING' >&2; exit 1;
   }
   echo 'T31_CHECKIN_STACK_PASS: issued QR, real door, concurrent audit, mobile negatives'
+  grep -Fxq '# T31_ATTENDEES_STACK_PASS' /fixture/test.tap || { echo 'T31_ATTENDEES_RECEIPT_MISSING' >&2; exit 1; }
+  echo 'T31_ATTENDEES_STACK_PASS'
 fi
 if [[ "$2" == resend ]]; then
   grep -Fxq '# T31_RESEND_STACK_PASS: authenticated recovery, concurrent rotation, immutable mail and single admission' /fixture/test.tap || exit 1

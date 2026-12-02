@@ -84,7 +84,7 @@ async function run() {
       let raw = '';
       res.setEncoding('utf8');
       res.on('data', chunk => { raw += chunk; });
-      res.on('end', () => { try { resolve({ status: res.statusCode, body: JSON.parse(raw) }); } catch { reject(new Error('non-JSON HTTP response')); } });
+      res.on('end', () => { try { resolve({ status: res.statusCode, body: JSON.parse(raw), headers: res.headers }); } catch { reject(new Error('non-JSON HTTP response')); } });
     });
     req.setTimeout(8000, () => req.destroy());
     req.on('error', () => reject(new Error('local HTTPS request failed')));
@@ -290,6 +290,41 @@ async function run() {
       console.log('T31_RESEND_STACK_PASS: authenticated recovery, concurrent rotation, immutable mail and single admission');
     } else {
       await checkinIssued({ check, db, request, qr: qr.body.qr, ticketId: item.ticket_id, armDoorRace });
+      const staff = async name => {
+        const session = {};
+        const begin=await request('/api/index.php/auth',session);
+        check(begin.status===200&&!begin.body.authenticated,'attendee staff challenge');
+        const result=await request('/api/index.php/auth',session,{email:name+'@example.test',password:'T31 staff fixture only!'});
+        check(result.status===200&&result.body.ok&&session.cookie?.startsWith('BRVTAL_ADMIN='),'attendee real login');
+        return session;
+      };
+      const one=await staff('door-a'), two=await staff('door-b'), denied=await staff('no-door');
+      const path='/api/ticketing/admin-attendees.php?event_id=1';
+      const audit=db('SELECT COUNT(*) FROM ticket_checkins');
+      const entryId=db('SELECT id FROM ticket_entries');
+      const forbid=async(session,status,url=path)=>{
+        const r=await request(url,session);
+        check(r.status===status&&!r.body.ok&&!r.body.data&&r.headers['cache-control']?.includes('no-store'),'attendee denied without rows or counts');
+      };
+      await forbid({},401); await forbid(denied,403);
+      const first=await request(path+'&limit=1',one);
+      check(first.status===200&&first.body.read_only===true&&first.headers['cache-control']?.includes('no-store'),'attendee read-only no-store');
+      const expected={folio:'E1-'+entryId,ticket_type_id:1,kind:'purchase',status:'used'};
+      check(JSON.stringify(first.body.data.rows)===JSON.stringify([expected])&&!first.body.data.has_more,'used entry, strict projection');
+      check(JSON.stringify((await request(path,two)).body.data)===JSON.stringify(first.body.data),'second global door operator');
+      for(const query of ['event_id=2&folio=E1-'+entryId,'event_id=2&folio=E2-'+entryId,'event_id=2&cursor=E2-'+entryId]){
+        const r=await request('/api/ticketing/admin-attendees.php?'+query,two);
+        check(r.status===200&&JSON.stringify(r.body.data)==='{"rows":[],"has_more":false,"next_cursor":null}','foreign folio and cursor non-disclosure');
+      }
+      await forbid(one,422,path+'&limit=51');
+      await forbid(one,422,path+'&q=buyer%40example.test');
+      db("UPDATE admins SET staff_role='viewer' WHERE email='door-a@example.test'");
+      await forbid(one,403);
+      db("UPDATE admins SET is_active=0 WHERE email='door-b@example.test'");
+      await forbid(two,401);
+      check(db('SELECT COUNT(*) FROM ticket_checkins')===audit&&db('SELECT status FROM ticket_entries')==='used','attendee GET does not scan or mutate');
+      console.log('T31_ATTENDEES_STACK_PASS');
+
     }
   } finally {
     if (race) {
