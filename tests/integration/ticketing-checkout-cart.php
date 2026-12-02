@@ -57,14 +57,15 @@ register_shutdown_function(static function () use ($server, $name): void {
 });
 $db = new PDO("mysql:host=$host;port=$port;dbname=$name;charset=utf8mb4", $user, $pass, $opt);
 foreach ([
-    "CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,status VARCHAR(32),event_date DATETIME,published_at DATETIME)",
+    "CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,status VARCHAR(32),event_date DATETIME,published_at DATETIME,max_per_buyer INT UNSIGNED NULL DEFAULT NULL)",
     "CREATE TABLE event_ticket_types (id INT UNSIGNED PRIMARY KEY,event_id INT UNSIGNED,
         name VARCHAR(120) NOT NULL,price INT UNSIGNED NOT NULL,sort_order INT NOT NULL DEFAULT 0,
-        status VARCHAR(32),currency VARCHAR(3),available_from DATETIME,available_until DATETIME)",
+        status VARCHAR(32),currency VARCHAR(3),available_from DATETIME,available_until DATETIME,
+        min_per_order INT UNSIGNED NULL DEFAULT NULL,max_per_order INT UNSIGNED NULL DEFAULT NULL)",
     "CREATE TABLE ticket_inventory_events (event_id INT UNSIGNED PRIMARY KEY,capacity INT UNSIGNED)",
     "CREATE TABLE ticket_inventory_types (ticket_type_id INT UNSIGNED PRIMARY KEY,
         event_id INT UNSIGNED,capacity INT UNSIGNED,courtesy_capacity INT UNSIGNED DEFAULT 0)",
-    "CREATE TABLE ticket_buyers (id BIGINT UNSIGNED PRIMARY KEY,status VARCHAR(20),email_verified_at DATETIME(6))",
+    "CREATE TABLE ticket_buyers (id BIGINT UNSIGNED PRIMARY KEY,status VARCHAR(20),email_verified_at DATETIME(6),email VARCHAR(190))",
     "CREATE TABLE ticket_orders (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,event_id INT UNSIGNED,
         buyer_id BIGINT UNSIGNED,status VARCHAR(20),public_id BINARY(16),checkout_key_hash CHAR(64) UNIQUE,
         currency CHAR(3),total_cop BIGINT UNSIGNED,expires_at_utc DATETIME(6),updated_at_utc DATETIME(6))",
@@ -90,7 +91,7 @@ $now = new DateTimeImmutable('now', new DateTimeZone('UTC'));
 $eventAt = $now->modify('+5 days')->setTimezone(new DateTimeZone('America/Bogota'))->format('Y-m-d H:i:s');
 $from = $now->modify('-1 day')->format('Y-m-d H:i:s');
 $until = $now->modify('+2 days')->format('Y-m-d H:i:s');
-$db->prepare("INSERT INTO events VALUES (1,'published',?,?),(2,'published',?,?)")
+$db->prepare("INSERT INTO events(id,status,event_date,published_at) VALUES (1,'published',?,?),(2,'published',?,?)")
     ->execute([$eventAt, $from, $eventAt, $from]);
 $types = $db->prepare("INSERT INTO event_ticket_types
     (id,event_id,name,price,status,currency,available_from,available_until) VALUES (?,?,?,?, 'active','COP',?,?)");
@@ -181,7 +182,7 @@ cartAssert((int)$after['order_id'] > 0, 'the same intent succeeds once the lock 
 
 
 // #2120: a read never acquires new inventory, creates an attempt or re-quotes.
-$db->exec("INSERT INTO ticket_buyers VALUES (7,'active',UTC_TIMESTAMP(6)),(10,'guest',NULL),
+$db->exec("INSERT INTO ticket_buyers(id,status,email_verified_at) VALUES (7,'active',UTC_TIMESTAMP(6)),(10,'guest',NULL),
     (11,'active',UTC_TIMESTAMP(6)),(12,'active',UTC_TIMESTAMP(6))");
 $token = brvtal_public_ticket_checkout_order_token($db, $orderId);
 $mesaId = (int)$ok['order_id'];
@@ -257,6 +258,63 @@ cartAssert(brvtal_public_ticket_checkout_snapshot($db,1,['order_token'=>$mesaTok
     'paid checkout session reads its own grant');
 cartAssert(brvtal_public_ticket_checkout_snapshot($db,1,['order_token'=>$token])===$denied, 'paid session remains scoped');
 $_SESSION = [];
+
+// #2180: nullable rules preserve all the legacy scenarios above. Exercise
+// configured limits on a separate event with ample stock and synthetic emails.
+$db->prepare("INSERT INTO events(id,status,event_date,published_at,max_per_buyer)
+    VALUES (3,'published',?,?,3)")->execute([$eventAt,$from]);
+foreach ([[30,3,'General',25000],[31,3,'VIP',60000]] as $row) {
+    $types->execute([...$row,$from,$until]);
+}
+$db->exec("INSERT INTO ticket_inventory_events VALUES (3,20)");
+$db->exec("INSERT INTO ticket_inventory_types VALUES (30,3,10,0),(31,3,10,0)");
+$db->exec("UPDATE event_ticket_types SET min_per_order=2,max_per_order=3 WHERE id=30");
+$db->exec("INSERT INTO ticket_buyers(id,status,email) VALUES
+    (21,'guest',' Limit@Example.test '),(22,'guest','limit@example.test'),
+    (23,'guest','other@example.test')");
+$buy = static function (PDO $conn,int $buyer,int $type,int $qty,string $key): array {
+    return brvtal_public_ticket_checkout_prepare($conn,3,$buyer,
+        ['ticket_type_id'=>$type,'quantity'=>$qty,'idempotency_key'=>str_repeat($key,24),'method'=>'CARD']);
+};
+$rejectLimit = static function (callable $call,string $reason): void {
+    try {
+        $call();
+    } catch (BrvtalCheckoutPurchaseLimit $error) {
+        cartAssert($error->getMessage()==='PURCHASE_LIMIT' && $error->reason===$reason,
+            'neutral limit code and exact reason');
+        return;
+    }
+    throw new RuntimeException('CART: purchase limit was not enforced');
+};
+$rejectLimit(fn()=>$buy($db,21,30,1,'a'),'below_min');
+$rejectLimit(fn()=>$buy($db,21,30,4,'b'),'above_type_max');
+$limited = $buy($db,21,30,2,'c');
+$limitedId = (int)$limited['order_id'];
+$second = new PDO("mysql:host=$host;port=$port;dbname=$name;charset=utf8mb4",$user,$pass,$opt);
+$rejectLimit(fn()=>$buy($second,22,30,2,'d'),'above_buyer_max');
+$limitCart = ['lines'=>[['ticket_type_id'=>30,'quantity'=>2],['ticket_type_id'=>31,'quantity'=>1]],
+    'idempotency_key'=>str_repeat('e',24),'method'=>'CARD'];
+$rejectLimit(fn()=>brvtal_public_ticket_checkout_prepare($second,3,22,$limitCart),'above_buyer_max');
+$db->exec("UPDATE events SET max_per_buyer=1 WHERE id=3");
+cartAssert($buy($db,21,30,2,'c')===$limited,'idempotent retry does not re-evaluate changed limits');
+$db->exec("UPDATE events SET max_per_buyer=3 WHERE id=3");
+$db->exec("UPDATE ticket_orders SET status='paid' WHERE id=$limitedId");
+// Paid plus still-active hold represents two units, not four.
+$last = $buy($second,22,31,1,'f');
+$lastId = (int)$last['order_id'];
+$rejectLimit(fn()=>$buy($db,21,31,1,'g'),'above_buyer_max');
+$db->exec("UPDATE ticket_inventory_holds SET expires_at_utc=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND
+    WHERE order_id=$lastId");
+$replacement = $buy($db,22,31,1,'h');
+$db->exec("UPDATE ticket_orders SET status='refunded' WHERE id=$limitedId");
+$db->exec("UPDATE ticket_orders SET status='cancelled' WHERE id=".(int)$replacement['order_id']);
+$cartPurchase = brvtal_public_ticket_checkout_prepare($second,3,22,$limitCart);
+cartAssert((int)$cartPurchase['order_id']>0,'expired, refunded and cancelled orders release limits');
+cartAssert(brvtal_public_ticket_checkout_prepare($db,3,22,$limitCart)===$cartPurchase,
+    'multitype replay remains one order');
+$rejectLimit(fn()=>$buy($db,21,31,1,'i'),'above_buyer_max');
+cartAssert((int)$buy($second,23,31,1,'j')['order_id']>0,'different email has separate limit');
+
 echo "BRVTAL_MARKED_DATABASE_PASS: ticketing-checkout-cart.php\n";
 
 echo "BRVTAL #1929 cart: multi-type orders, holds, idempotency, capacity and rollback passed.\n";
