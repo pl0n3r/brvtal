@@ -7,14 +7,16 @@ const NAMES = {
   verify_account:'Confirmación de cuenta', reset_password:'Recuperación de contraseña',
   order_pending:'Pedido pendiente', order_rejected:'Pago rechazado',
   payment_approved:'Compra aprobada', reminder:'Recordatorio de evento',
-  refund:'Actualización de devolución', staff_password_recovery:'Acceso del personal',
+  refund:'Actualización de devolución', event_cancelled:'Cancelación de evento',
+  event_postponed:'Aplazamiento de evento', staff_password_recovery:'Acceso del personal',
   staff_password_changed:'Contraseña del personal', brand_theme:'Identidad BRVTAL'
 };
 const TRIGGERS = {
   verify_account:'Registro', reset_password:'Restablecimiento de acceso',
   order_pending:'Creación de pedido', order_rejected:'Pago no aprobado',
   payment_approved:'Confirmación de pago', reminder:'Aviso previo al evento',
-  refund:'Cambio de devolución', staff_password_recovery:'Solicitud del personal',
+  refund:'Cambio de devolución', event_cancelled:'Aviso de cancelación',
+  event_postponed:'Aviso de aplazamiento', staff_password_recovery:'Solicitud del personal',
   staff_password_changed:'Cambio de contraseña', brand_theme:'Marca compartida'
 };
 const FIELDS = [

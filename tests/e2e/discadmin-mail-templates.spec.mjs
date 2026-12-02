@@ -21,7 +21,14 @@ const entries = [
     message:'Confirma tu cuenta con el enlace seguro.',cta:'Confirmar',
     footer:'BRVTAL',theme:{...defaultTheme}
   }},
-  {key:'brand_theme',scope:'global',allowed_variables:[],defaults:{theme:{...defaultTheme}}}
+  {key:'brand_theme',scope:'global',allowed_variables:[],defaults:{theme:{...defaultTheme}}},
+  ...['event_cancelled','event_postponed'].map((key,i)=>({
+    key,scope:'ticketing',allowed_variables:['event_name'],defaults:{
+      ...original,subject:i?'Aviso de aplazamiento':'Aviso de cancelación',
+      title:i?'Evento aplazado':'Evento cancelado',
+      message:'Consulta la información de {{event_name}}.',cta:'Ir a Mi cuenta'
+    }
+  }))
 ];
 const clone = value => JSON.parse(JSON.stringify(value));
 const json = (value,status=200) => ({status,contentType:'application/json; charset=utf-8',body:JSON.stringify(value)});
@@ -66,7 +73,9 @@ async function setup(page,{width=1440,role='superadmin'}={}) {
       if(view==='catalog')return route.fulfill(json({ok:true,data:{items:clone(entries)}}));
       if(view==='active')return route.fulfill(json({ok:true,data:{
         source:state.versionId?'published':'catalog',
-        document:clone(state.active),revision:state.revision,version_id:state.versionId
+        document:clone(entries.find(x=>x.key===parsed.searchParams.get('key')
+          && x.key.startsWith('event_'))?.defaults || state.active),
+        revision:state.revision,version_id:state.versionId
       }}));
       if(view==='history')return route.fulfill(json({ok:true,data:{items:clone(state.history)}}));
       if(view==='draft'&&state.draft)return route.fulfill(json({ok:true,data:{
@@ -134,7 +143,7 @@ test('AC-01/AC-04: editor real en el shell a 390/1440, preview HTML/texto y foco
     const state=await setup(page,{width});
     const editor=page.locator('[data-mail-workspace]');
     await expect(editor.getByText('Correos transaccionales')).toBeVisible();
-    await expect(editor.locator('[data-mail-catalog] button')).toHaveCount(3);
+    await expect(editor.locator('[data-mail-catalog] button')).toHaveCount(5);
     await expect(editor.locator('[data-mail-catalog] button[data-mail-key="payment_approved"]')).toBeVisible();
     await expect(editor.getByRole('button',{name:'Enviar prueba'})).toBeDisabled();
     await expect(editor.getByText(/enlaces de verificación y recuperación/)).toBeVisible();
@@ -174,6 +183,35 @@ test('AC-01/AC-04: editor real en el shell a 390/1440, preview HTML/texto y foco
     await info.attach('1888-despues-'+width+'.png',{body:after,contentType:'image/png'});
     expect(state.requests.some(x=>x.action==='preview')).toBe(true);
   }
+});
+
+test('#2091: avisos de evento identificables y vista previa sintética sin envío',async({page},info)=>{
+  const state=await setup(page);
+  const editor=page.locator('[data-mail-workspace]');
+  const visualDir='test-results/public-concept05-fidelity-mail-2091';
+  mkdirSync(visualDir,{recursive:true});
+  const before=await page.screenshot({fullPage:true});
+  writeFileSync(visualDir+'/catalogo-antes.png',before);
+  await info.attach('2091-catalogo-antes.png',{body:before,contentType:'image/png'});
+  for(const [key,label,title] of [
+    ['event_cancelled','Cancelación de evento','Evento cancelado'],
+    ['event_postponed','Aplazamiento de evento','Evento aplazado']
+  ]){
+    const item=editor.locator('[data-mail-catalog] button[data-mail-key="'+key+'"]');
+    await expect(item).toContainText(label);
+    await item.click();
+    await expect(editor.getByRole('heading',{name:label,exact:true})).toBeVisible();
+    await expect(editor.locator('[data-mail-preview-frame]').contentFrame().locator('h1')).toHaveText(title);
+    await expect(editor.locator('[data-mail-preview-frame]').contentFrame().locator('body'))
+      .toContainText('Evento de prueba');
+    await expect(editor.getByRole('button',{name:'Enviar prueba'})).toBeDisabled();
+    const after=await page.screenshot({fullPage:true});
+    writeFileSync(visualDir+'/'+key+'-despues.png',after);
+    await info.attach('2091-'+key+'-despues.png',{body:after,contentType:'image/png'});
+  }
+  expect(state.requests.filter(x=>x.action!=='preview')).toHaveLength(0);
+  expect(state.requests.some(x=>x.key==='event_cancelled')).toBe(true);
+  expect(state.requests.some(x=>x.key==='event_postponed')).toBe(true);
 });
 
 test('AC-02: guardar borrador no publica; publicar con confirmación, rol y CAS',async({page})=>{

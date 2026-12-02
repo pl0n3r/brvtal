@@ -36,6 +36,34 @@ function brvtal_mail_template_catalog(): array
             ],
         ];
     }
+    // Event notices are versioned-only: do not expose them to the legacy mail
+    // renderer or to the order queue. Activation and recipient selection are separate.
+    $eventNotices = [
+        'event_cancelled' => [
+            'subject' => 'BRVTAL | Aviso de cancelación de evento',
+            'title' => 'Evento cancelado',
+            'message' => 'Se ha cancelado {{event_name}}. Consulta Mi cuenta para conocer la información disponible y el estado de tus pedidos.',
+        ],
+        'event_postponed' => [
+            'subject' => 'BRVTAL | Aviso de aplazamiento de evento',
+            'title' => 'Evento aplazado',
+            'message' => 'Se ha aplazado {{event_name}}. Consulta Mi cuenta para conocer la información confirmada y el estado de tus pedidos.',
+        ],
+    ];
+    foreach ($eventNotices as $key => $notice) {
+        $catalog[$key] = [
+            'scope' => 'ticketing',
+            'allowed_variables' => ['event_name'],
+            'server_only' => ['link','recipient','email','buyer_id','order_id','ticket_id','qr','token','cta_url'],
+            'defaults' => [
+                'subject' => $notice['subject'], 'preheader' => '',
+                'title' => $notice['title'], 'message' => $notice['message'],
+                'cta' => 'Ir a Mi cuenta',
+                'footer' => 'BRVTAL · Mensaje transaccional, no publicitario.',
+                'theme' => brvtal_mail_template_default_theme(),
+            ],
+        ];
+    }
     // Account-only recovery is not a purchase confirmation or a legacy fallback.
     $catalog['ticket_recovery'] = [
         'scope' => 'ticketing',

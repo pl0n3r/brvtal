@@ -77,6 +77,76 @@ try {
     foreach(preg_split('/;\s*(?=CREATE|$)/i',$schemaCopy)?:[] as $stmt) {
         if(trim($stmt)!=='')$db->exec($stmt);
     }
+    // #2091: render only, no queue, recipient or provider access.
+    $noticeData = ['event'=>'Festival <script>alert(1)</script> & prueba',
+        'link'=>'https://brvtal.invalid/buyer/'];
+    $beforeNotices = (int)$db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn();
+    foreach (['event_cancelled','event_postponed'] as $noticeKey) {
+        $notice = brvtal_mail_delivery_render($db,$noticeKey,$noticeData);
+        $otherKey = $noticeKey==='event_cancelled' ? 'event_postponed' : 'event_cancelled';
+        $otherBefore = brvtal_mail_delivery_render($db,$otherKey,$noticeData);
+        $orderBefore = brvtal_mail_delivery_render($db,'order_cancelled',$event);
+        mail_delivery_assert($notice['template_key']===$noticeKey
+            && $notice['template_source']==='catalog' && $notice['template_version']===null
+            && $notice['subject']!==$otherBefore['subject'] && $notice['subject']!==$orderBefore['subject']
+            && str_contains($notice['text'],$noticeData['event'])
+            && str_contains($notice['html'],'&lt;script&gt;alert(1)&lt;/script&gt; &amp; prueba')
+            && !str_contains($notice['html'],'<script>')
+            && str_contains($notice['html'],'href="'.$noticeData['link'].'"')
+            && !str_contains($notice['text'],'Pedido: #') && !str_contains($notice['text'],'código QR'),
+            'event notice distinct default and escaped account CTA');
+        foreach ([
+            ['link'=>'https://brvtal.invalid/buyer/?token=fixture'],
+            ['link'=>'https://brvtal.invalid/buyer/#BRVTAL:T1:fixture'],
+            ['link'=>'https://brvtal.invalid/buyer/123'],
+            ['link'=>'https://brvtal.invalid/discadmin/'],
+            ['link'=>'https://evil.invalid/buyer/'],
+            ['link'=>'http://brvtal.invalid/buyer/'],
+            ['event'=>[]], ['event'=>''], ['event'=>"Evento\r\nBcc:fixture"],
+            ['order_number'=>123], ['tickets'=>[]], ['new_date'=>'sin confirmar'],
+            ['recipient'=>'synthetic@example.test'],
+        ] as $unsafeNotice) {
+            try {
+                brvtal_mail_delivery_render($db,$noticeKey,array_replace($noticeData,$unsafeNotice));
+                mail_delivery_assert(false,'unsafe event notice fields/CTA rejected');
+            } catch (InvalidArgumentException) {}
+        }
+        try {
+            brvtal_ticket_mail_render($noticeKey,$noticeData);
+            mail_delivery_assert(false,'legacy renderer must reject event notice');
+        } catch (InvalidArgumentException $error) {
+            mail_delivery_assert($error->getMessage()==='MAIL_TEMPLATE_UNKNOWN','no legacy fallback');
+        }
+        $noticeCopy=brvtal_mail_template_catalog()[$noticeKey]['defaults'];
+        $noticeCopy['message']='Información confirmada de {{event_name}}';
+        $noticeCopy['theme']['accent']='#aabbcc';
+        $draftNotice=brvtal_mail_template_save_draft($db,$noticeKey,'ticketing',$noticeCopy,1,0);
+        mail_delivery_assert($draftNotice['revision']===1
+            && brvtal_mail_delivery_render($db,$noticeKey,$noticeData)===$notice,'notice draft isolated');
+        $publishedNotice=brvtal_mail_template_publish($db,$noticeKey,'ticketing',$draftNotice['version_id'],1,1);
+        $snapshotNotice=brvtal_mail_delivery_render($db,$noticeKey,$noticeData);
+        mail_delivery_assert($publishedNotice['revision']===2
+            && $snapshotNotice['template_version']===$publishedNotice['version_id']
+            && $snapshotNotice['template_source']==='published'
+            && str_contains($snapshotNotice['text'],'Información confirmada de')
+            && str_contains($snapshotNotice['html'],'#aabbcc'),'notice published snapshot');
+        $noticeCopy['message']='Otra revisión confirmada';
+        $nextNotice=brvtal_mail_template_save_draft($db,$noticeKey,'ticketing',$noticeCopy,1,2);
+        brvtal_mail_template_publish($db,$noticeKey,'ticketing',$nextNotice['version_id'],1,3);
+        $restoredNotice=brvtal_mail_template_rollback($db,$noticeKey,'ticketing',$draftNotice['version_id'],1,4);
+        $restoredSnapshot=brvtal_mail_delivery_render($db,$noticeKey,$noticeData);
+        mail_delivery_assert($restoredNotice['revision']===5
+            && $restoredSnapshot['template_version']===$restoredNotice['version_id']
+            && $restoredSnapshot['template_version']!==$snapshotNotice['template_version']
+            && $restoredSnapshot['subject']===$snapshotNotice['subject']
+            && $restoredSnapshot['text']===$snapshotNotice['text']
+            && $restoredSnapshot['html']===$snapshotNotice['html']
+            && brvtal_mail_delivery_render($db,$otherKey,$noticeData)===$otherBefore
+            && brvtal_mail_delivery_render($db,'order_cancelled',$event)===$orderBefore,
+            'notice restore immutable and independent of other keys');
+    }
+    mail_delivery_assert((int)$db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn() === $beforeNotices,
+        'event notices never enqueue or send');
     $formData = ['form_key'=>'contact','form_name'=>"Contacto & prensa",
         'entry_reference'=>str_repeat('a',32),'link'=>'https://brvtal.invalid/discadmin/?module=forms'];
     $beforeForms = (int)$db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn();
