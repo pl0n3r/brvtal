@@ -200,7 +200,8 @@ function brvtalFormsRsvpContext(PDO $pdo, array $config, string $id, ?int $event
     $q = $pdo->prepare("SELECT status,event_date,published_at,$visibility FROM events WHERE id=?".$lock);
     $q->execute([$event]);
     $row = $q->fetch(PDO::FETCH_ASSOC);
-    if (!$row || !brvtal_public_event_has_public_visibility($row)
+    // Direct-link RSVP is allowed for canonical unlisted events, never discovery.
+    if (!$row || !in_array($row['visibility'], ['public', 'unlisted'], true)
         || !brvtal_public_event_allows_ticketing($row)
         || !brvtal_public_event_datetime($row['event_date'])) throw new DomainException('FORM_INTENT_CONFLICT');
     $q = $pdo->prepare('SELECT capacity FROM event_rsvp_forms WHERE event_id=? AND form_public_id=UNHEX(?)'.$lock);
