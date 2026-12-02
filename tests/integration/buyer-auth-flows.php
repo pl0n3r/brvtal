@@ -103,6 +103,7 @@ function buyerAuthMissingMailKeyHttpCheck(
         $environment['BRVTAL_TICKET_MAIL_PRIVACY_APPROVED'] = '1';
         $environment['BRVTAL_TICKET_MAIL_MODE'] = 'disabled';
         $environment['BRVTAL_RECOVERY_PREFERENCES_FIXTURE'] = $resetScenario !== null ? '1' : '0';
+        $environment['BRVTAL_RECOVERY_CONSENT_FIXTURE'] = $resetScenario !== null ? '1' : '0';
         $command = [PHP_BINARY, '-d', 'auto_prepend_file=' . $prependPath,
             '-d', 'session.save_path=' . $directory . '/sessions',
             '-S', '127.0.0.1:' . $listenPort, '-t', $root];
@@ -215,16 +216,24 @@ function buyerAuthMissingMailKeyHttpCheck(
                 'persisted cookie authenticates before reset');
 
             // #2133: the real account route shares the same persisted session, not a mock.
-            $db->exec("CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,title VARCHAR(160)) ENGINE=InnoDB");
+            require_once $sourceRoot.'/config/ticketing_recovery_consent.php';
+            putenv('BRVTAL_RECOVERY_CONSENT_FIXTURE=1');
+            $db->exec("CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,title VARCHAR(160),
+                status VARCHAR(32),event_date DATETIME,published_at DATETIME NULL) ENGINE=InnoDB");
             $db->exec((string)file_get_contents($sourceRoot.'/database/migration_ticketing_recovery_01.sql'));
-            $db->exec("INSERT INTO events VALUES (213301,'Fixture propio'),(213302,'Fixture ajeno')");
+            $db->exec((string)file_get_contents($sourceRoot.'/database/migration_zz_ticketing_recovery_consent_01.sql'));
+            $db->exec("INSERT INTO events VALUES
+                (213301,'Fixture propio','published',DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 DAY),NULL),
+                (213302,'Fixture ajeno','published',DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 DAY),NULL)");
             $owner=(int)$db->query("SELECT id FROM ticket_buyers WHERE email='buyer@example.test'")->fetchColumn();
             $db->exec("INSERT INTO ticket_buyers(public_id,email,status,email_verified_at) VALUES
                 (UNHEX(REPLACE(UUID(),'-','')),'foreign-2133@example.test','active',UTC_TIMESTAMP(6))");
             $foreign=(int)$db->lastInsertId();
-            $db->exec("INSERT INTO ticket_recovery_consents VALUES
-                ($owner,213301,'marketing-v1',UTC_TIMESTAMP(6),NULL,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 DAY)),
-                ($foreign,213302,'marketing-v1',UTC_TIMESTAMP(6),NULL,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 DAY))");
+            $policy=BrvtalRecoveryConsentFixture::policy()['version'];
+            $ownerGrant=BrvtalRecoveryConsentFixture::grant($db,$owner,213301,true,$policy,'account');
+            buyerAuthAssert($ownerGrant!==null
+                && BrvtalRecoveryConsentFixture::grant($db,$foreign,213302,true,$policy,'account')!==null,
+                'HTTP grants originate from consent service');
             $path='/api/buyer/account.php';
             $getPath=$path.'?recovery_preferences=1';
             $auth=['Cookie: '.$authenticatedCookie,'X-CSRF-Token: '.$authenticatedCsrf];
@@ -246,14 +255,16 @@ function buyerAuthMissingMailKeyHttpCheck(
             $revoked=$db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$owner")->fetchColumn();
             buyerAuthAssert($withdraw['status']===200 && $withdraw['json']['state']==='revoked' && $revoked!==null
                 && $send($path,'POST',$payload,$auth)['status']===200
-                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$owner")->fetchColumn()===$revoked,
+                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$owner")->fetchColumn()===$revoked
+                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consent_grants WHERE id=$ownerGrant")->fetchColumn()===$revoked,
                 'HTTP optout persists and replay does not alter timestamp');
             buyerAuthAssert($send($getPath,'GET',null,$auth)['json']['data'][0]['state']==='revoked'
                 && (int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consents')->fetchColumn()===2
                 && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$foreign")->fetchColumn()===null
                 && $db->query('SELECT * FROM ticket_buyer_sessions ORDER BY id')->fetchAll()===$sessions,'owner revoked only; sessions unchanged');
-            $db->exec('DROP TABLE ticket_recovery_previews,ticket_recovery_consents,events');
+            $db->exec('DROP TABLE ticket_recovery_previews,ticket_recovery_consent_grants,ticket_recovery_consents,events');
             $db->exec("DELETE FROM ticket_buyers WHERE id=$foreign");
+            putenv('BRVTAL_RECOVERY_CONSENT_FIXTURE');
             echo "BR2133_HTTP_OPTOUT_PASS: real login, CSRF, owner scope, persisted replay and denied foreign\n";
             $reset = $send('/api/buyer/auth.php', 'POST',
                 ['action'=>'confirm-reset','token'=>$resetScenario['token'],
@@ -347,7 +358,7 @@ $host = (string)(getenv('BRVTAL_TEST_DB_HOST') ?: '127.0.0.1');
 $port = (int)(getenv('BRVTAL_TEST_DB_PORT') ?: 3306);
 $user = (string)(getenv('BRVTAL_TEST_DB_USER') ?: 'root');
 $pass = (string)(getenv('BRVTAL_TEST_DB_PASS') ?: '');
-$dbName = $prefix . '_buyer_auth_' . bin2hex(random_bytes(4));
+$dbName = $prefix . '_recovery_consent_' . bin2hex(random_bytes(4));
 $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
     PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
     PDO::ATTR_EMULATE_PREPARES => false];
