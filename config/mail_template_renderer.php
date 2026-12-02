@@ -115,6 +115,12 @@ function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data, string
             || !is_string($data['event'] ?? null) || !is_string($data['link'] ?? null))) {
         throw new InvalidArgumentException('MAIL_RECOVERY_FIELDS_INVALID');
     }
+    $eventNotice = in_array($kind, ['event_cancelled','event_postponed'], true);
+    if ($eventNotice && (array_diff(array_keys($data), ['event','link']) !== []
+        || !is_string($data['event'] ?? null) || !is_string($data['link'] ?? null)
+        || preg_match('/[\x00-\x1f\x7f]/', $data['event']))) {
+        throw new InvalidArgumentException('MAIL_EVENT_NOTICE_FIELDS_INVALID');
+    }
     $event = trim((string)($data['event'] ?? ''));
     if ($event !== '' && (strlen($event) > 160 || preg_match('/[\r\n\x00-\x1f]/', $event))) {
         throw new InvalidArgumentException('MAIL_EVENT_INVALID');
@@ -141,7 +147,7 @@ function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data, string
             throw new InvalidArgumentException('MAIL_LINK_NOT_PROTECTED');
         }
     }
-    if ($kind === 'ticket_recovery') {
+    if ($kind === 'ticket_recovery' || $eventNotice) {
         // Exact account URL: no bearer credential, query, fragment or alternate path.
         $accountUrl = $fixture ? 'https://brvtal.invalid/buyer/' : 'https://www.brvtal.com.co/buyer/';
         if ($link !== $accountUrl) {

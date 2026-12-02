@@ -10,7 +10,25 @@ function mail_store_reject(callable $test, string $reason): void {
     throw new RuntimeException('MAIL STORE TEST FAILED: '.$reason);
 }
 $catalog = brvtal_mail_template_catalog();
-mail_store_assert(count($catalog) === 15, '10 legacy ticketing + recovery + 2 staff + global theme + forms');
+mail_store_assert(count($catalog) === 17, '10 legacy ticketing + 2 event notices + recovery + 2 staff + global theme + forms');
+foreach (['event_cancelled','event_postponed'] as $noticeKey) {
+    $notice = $catalog[$noticeKey]['defaults'];
+    mail_store_assert($catalog[$noticeKey]['scope'] === 'ticketing'
+        && $catalog[$noticeKey]['allowed_variables'] === ['event_name']
+        && brvtal_mail_template_validate($noticeKey,'ticketing',$notice) === $notice
+        && $notice['subject'] !== $catalog['order_cancelled']['defaults']['subject'],
+        'independent event notice catalog');
+    foreach (['token','qr','ticket_id','order_id','recipient','new_date','form_name','cta_url'] as $variable) {
+        $unsafeNotice = $notice;
+        $unsafeNotice['message'] = '{{'.$variable.'}}';
+        mail_store_reject(static fn()=>brvtal_mail_template_validate(
+            $noticeKey,'ticketing',$unsafeNotice),'event notice rejects foreign/private variable');
+    }
+    mail_store_reject(static fn()=>brvtal_mail_template_validate(
+        $noticeKey,'forms',$notice),'event notice cannot use forms scope');
+}
+mail_store_assert($catalog['event_cancelled']['defaults']['subject'] !==
+    $catalog['event_postponed']['defaults']['subject'], 'different incident types');
 $recovery = $catalog['ticket_recovery']['defaults'];
 mail_store_assert($catalog['ticket_recovery']['scope'] === 'ticketing'
     && $recovery['subject'] !== $catalog['payment_approved']['defaults']['subject']
