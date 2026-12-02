@@ -1,5 +1,6 @@
 import {test, expect} from '@playwright/test';
 import {readFileSync,mkdirSync,writeFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 
 const shellScript = readFileSync('discadmin/ticketing.js','utf8');
 const moduleScript = readFileSync('discadmin/ticketing-mail-templates.js','utf8');
@@ -33,7 +34,8 @@ const entries = [
 const clone = value => JSON.parse(JSON.stringify(value));
 const json = (value,status=200) => ({status,contentType:'application/json; charset=utf-8',body:JSON.stringify(value)});
 
-async function setup(page,{width=1440,role='superadmin'}={}) {
+async function setup(page,{width=1440,role='superadmin',catalog=entries,
+  sources={shellScript,moduleScript,moduleCss}}={}) {
   await page.setViewportSize({width,height:900});
   const state = {
     requests:[],active:clone(original),revision:0,versionId:null,draft:null,
@@ -54,10 +56,10 @@ async function setup(page,{width=1440,role='superadmin'}={}) {
       + '<script>window.csrf="csrf-sintetico-1888";window.state={authed:true,section:"ticketing"};</script></body></html>'
   }));
   await page.route('**/discadmin/ticketing-mail-templates.js',route=>route.fulfill({
-    contentType:'text/javascript; charset=utf-8',body:moduleScript
+    contentType:'text/javascript; charset=utf-8',body:sources.moduleScript
   }));
   await page.route('**/discadmin/ticketing-mail-templates.css',route=>route.fulfill({
-    contentType:'text/css; charset=utf-8',body:moduleCss
+    contentType:'text/css; charset=utf-8',body:sources.moduleCss
   }));
   await page.route('**/api/media-library.php?action=list',route=>route.fulfill(json({
     ok:true,data:[{id:21,type:'image',status:'published',title:'Logo de prueba',
@@ -70,10 +72,10 @@ async function setup(page,{width=1440,role='superadmin'}={}) {
     const parsed=new URL(request.url());
     const view=parsed.searchParams.get('view');
     if(request.method()==='GET'){
-      if(view==='catalog')return route.fulfill(json({ok:true,data:{items:clone(entries)}}));
+      if(view==='catalog')return route.fulfill(json({ok:true,data:{items:clone(catalog)}}));
       if(view==='active')return route.fulfill(json({ok:true,data:{
         source:state.versionId?'published':'catalog',
-        document:clone(entries.find(x=>x.key===parsed.searchParams.get('key')
+        document:clone(catalog.find(x=>x.key===parsed.searchParams.get('key')
           && x.key.startsWith('event_'))?.defaults || state.active),
         revision:state.revision,version_id:state.versionId
       }}));
@@ -130,8 +132,8 @@ async function setup(page,{width=1440,role='superadmin'}={}) {
     throw Error('Unexpected action '+body.action);
   });
   await page.goto('http://127.0.0.1:4173/discadmin/mail-editor-fixture.html');
-  await page.addStyleTag({content:moduleCss});
-  await page.addScriptTag({content:shellScript});
+  await page.addStyleTag({content:sources.moduleCss});
+  await page.addScriptTag({content:sources.shellScript});
   await page.evaluate(()=>window.BRVTALTicketing.selectTab('mail'));
   await expect(page.locator('[data-mail-workspace]')).toBeVisible();
   await expect(page.getByRole('textbox',{name:'Asunto'})).toHaveValue('Compra aprobada');
@@ -185,34 +187,64 @@ test('AC-01/AC-04: editor real en el shell a 390/1440, preview HTML/texto y foco
   }
 });
 
-test('#2091: avisos de evento identificables y vista previa sintética sin envío',async({page},info)=>{
-  const state=await setup(page);
-  const editor=page.locator('[data-mail-workspace]');
-  const visualDir='test-results/public-concept05-fidelity-mail-2091';
-  mkdirSync(visualDir,{recursive:true});
-  const before=await page.screenshot({fullPage:true});
-  writeFileSync(visualDir+'/catalogo-antes.png',before);
-  await info.attach('2091-catalogo-antes.png',{body:before,contentType:'image/png'});
-  for(const [key,label,title] of [
-    ['event_cancelled','Cancelación de evento','Evento cancelado'],
-    ['event_postponed','Aplazamiento de evento','Evento aplazado']
-  ]){
-    const item=editor.locator('[data-mail-catalog] button[data-mail-key="'+key+'"]');
-    await expect(item).toContainText(label);
-    await item.click();
-    await expect(editor.getByRole('heading',{name:label,exact:true})).toBeVisible();
-    await expect(editor.locator('[data-mail-preview-frame]').contentFrame().locator('h1')).toHaveText(title);
-    await expect(editor.locator('[data-mail-preview-frame]').contentFrame().locator('body'))
-      .toContainText('Evento de prueba');
-    await expect(editor.getByRole('button',{name:'Enviar prueba'})).toBeDisabled();
-    const after=await page.screenshot({fullPage:true});
-    writeFileSync(visualDir+'/'+key+'-despues.png',after);
-    await info.attach('2091-'+key+'-despues.png',{body:after,contentType:'image/png'});
-  }
-  expect(state.requests.filter(x=>x.action!=='preview')).toHaveLength(0);
-  expect(state.requests.some(x=>x.key==='event_cancelled')).toBe(true);
-  expect(state.requests.some(x=>x.key==='event_postponed')).toBe(true);
-});
+// The dedicated evidence job supplies the authenticated PR BASE; ordinary
+// regressions exercise both responsive variants without needing a base checkout.
+for(const width of [390,1440]){
+  test('#2091: avisos de evento y preview sintética a '+width+' px',async({page},info)=>{
+    test.setTimeout(60000);
+    const baseSha=process.env.BRVTAL_2091_BASE_SHA;
+    const visualDir='artifacts/issue-2091';
+    const capture=async(target,stage)=>{
+      const png=await target.screenshot({fullPage:true,scale:'css'});
+      await info.attach('2091-'+stage+'-'+width+'.png',{body:png,contentType:'image/png'});
+      if(baseSha){
+        mkdirSync(visualDir,{recursive:true});
+        writeFileSync(visualDir+'/'+stage+'-'+width+'.png',png);
+      }
+    };
+    if(baseSha){
+      expect(baseSha).toMatch(/^[a-f0-9]{40}$/);
+      const baseFile=path=>execFileSync('git',['show',baseSha+':'+path],{encoding:'utf8'});
+      const baseline=await page.context().newPage();
+      await setup(baseline,{width,catalog:entries.filter(x=>!x.key.startsWith('event_')),
+        sources:{shellScript:baseFile('discadmin/ticketing.js'),
+          moduleScript:baseFile('discadmin/ticketing-mail-templates.js'),
+          moduleCss:baseFile('discadmin/ticketing-mail-templates.css')}});
+      await expect(baseline.locator('[data-mail-catalog] button')).toHaveCount(3);
+      await expect(baseline.locator('[data-mail-preview-frame]').contentFrame().locator('h1'))
+        .toHaveText('Tu compra está confirmada');
+      await capture(baseline,'before');
+      await baseline.close();
+    }
+    const state=await setup(page,{width});
+    const editor=page.locator('[data-mail-workspace]');
+    await expect(editor.locator('[data-mail-catalog] button')).toHaveCount(5);
+    await expect(editor.locator('[data-mail-preview-frame]').contentFrame().locator('h1'))
+      .toHaveText('Tu compra está confirmada');
+    await capture(page,'after');
+    for(const [key,label,title] of [
+      ['event_cancelled','Cancelación de evento','Evento cancelado'],
+      ['event_postponed','Aplazamiento de evento','Evento aplazado']
+    ]){
+      const item=editor.locator('[data-mail-catalog] button[data-mail-key="'+key+'"]');
+      await expect(item).toContainText(label);
+      expect((await item.boundingBox()).height).toBeGreaterThanOrEqual(44);
+      await item.focus();
+      await expect(item).toBeFocused();
+      await page.keyboard.press('Enter');
+      await expect(editor.getByRole('heading',{name:label,exact:true})).toBeVisible();
+      await expect(editor.locator('[data-mail-preview-frame]').contentFrame().locator('h1')).toHaveText(title);
+      await expect(editor.locator('[data-mail-preview-frame]').contentFrame().locator('body'))
+        .toContainText('Evento de prueba');
+      await expect(editor.getByRole('button',{name:'Enviar prueba'})).toBeDisabled();
+      expect(await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1);
+      await capture(page,key);
+    }
+    expect(state.requests.every(x=>x.action==='preview')).toBe(true);
+    expect(state.requests.some(x=>x.key==='event_cancelled')).toBe(true);
+    expect(state.requests.some(x=>x.key==='event_postponed')).toBe(true);
+  });
+}
 
 test('AC-02: guardar borrador no publica; publicar con confirmación, rol y CAS',async({page})=>{
   const state=await setup(page);

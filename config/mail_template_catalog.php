@@ -42,12 +42,14 @@ function brvtal_mail_template_catalog(): array
         'event_cancelled' => [
             'subject' => 'BRVTAL | Aviso de cancelación de evento',
             'title' => 'Evento cancelado',
-            'message' => 'Se ha cancelado {{event_name}}. Consulta Mi cuenta para conocer la información disponible y el estado de tus pedidos.',
+            'message' => 'Se ha cancelado {{event_name}}. Consulta Mi cuenta para conocer '
+                . 'la información disponible y el estado de tus pedidos.',
         ],
         'event_postponed' => [
             'subject' => 'BRVTAL | Aviso de aplazamiento de evento',
             'title' => 'Evento aplazado',
-            'message' => 'Se ha aplazado {{event_name}}. Consulta Mi cuenta para conocer la información confirmada y el estado de tus pedidos.',
+            'message' => 'Se ha aplazado {{event_name}}. Consulta Mi cuenta para conocer '
+                . 'la información confirmada y el estado de tus pedidos.',
         ],
     ];
     foreach ($eventNotices as $key => $notice) {
