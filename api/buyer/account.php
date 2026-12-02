@@ -27,6 +27,25 @@ try {
             if ($preferences === null) json_response(['ok'=>false,'error'=>'PREFERENCE_UNAVAILABLE'],404);
             json_response(['ok'=>true,'data'=>$preferences]);
         }
+        if (array_key_exists('recovery_policy', $_GET)) {
+            $event=$_GET['event_id'] ?? null;
+            if ($_GET['recovery_policy'] !== '1' || array_diff(array_keys($_GET),['recovery_policy','event_id'])
+                || !is_string($event) || !preg_match('/^[1-9][0-9]{0,9}$/D',$event)
+                || (int)$event > 4294967295) {
+                json_response(['ok'=>false,'error'=>'INVALID_REQUEST'],422);
+            }
+            if (!brvtalRecoveryBuyerAllowed($db,$buyer)) {
+                json_response(['ok'=>false,'error'=>'PREFERENCE_UNAVAILABLE'],404);
+            }
+            $active=BrvtalRecoveryConsentFixture::read($db,$buyer,(int)$event);
+            // Policy reads do not grant consent or guarantee event eligibility.
+            $fence=$active === null ? BrvtalRecoveryConsentFixture::inactiveGeneration($db,$buyer,(int)$event) : null;
+            json_response(['ok'=>true,'data'=>[
+                'event_id'=>(int)$event,'purpose'=>'recovery_reminders','synthetic'=>true,
+                'policy'=>BrvtalRecoveryConsentFixture::policy(),
+                'active'=>$active !== null,'after_generation'=>$fence,
+            ]]);
+        }
         $filters=brvtalBuyerAccountFilters($_GET);
         $data=brvtalBuyerAccountOrders($db,$buyer,$filters);
         if (brvtalRecoveryBuyerAllowed($db,$buyer)) $data['recovery_preferences_available']=true;
@@ -37,6 +56,30 @@ try {
     }
     $body=input_json();
     $action = $body['action'] ?? null;
+    if ($action === 'recovery_grant') {
+        $event=$body['event_id'] ?? null;
+        $fence=$body['after_generation'] ?? null;
+        if (array_diff(array_keys($body),['action','event_id','affirmative','purpose','policy_version','after_generation'])
+            || !is_int($event) || $event < 1 || $event > 4294967295
+            || ($body['affirmative'] ?? null) !== true
+            || ($body['purpose'] ?? null) !== 'recovery_reminders'
+            || !is_string($body['policy_version'] ?? null)
+            || $body['policy_version'] !== BrvtalRecoveryConsentFixture::policy()['version']
+            || !array_key_exists('after_generation',$body)
+            || ($fence !== null && (!is_int($fence) || $fence < 1))) {
+            json_response(['ok'=>false,'error'=>'INVALID_REQUEST'],422);
+        }
+        if (!brvtalRecoveryBuyerAllowed($db,$buyer)) {
+            json_response(['ok'=>false,'error'=>'PREFERENCE_UNAVAILABLE'],404);
+        }
+        try {
+            $grant=BrvtalRecoveryConsentFixture::grant($db,$buyer,$event,true,$body['policy_version'],'account',$fence);
+        } catch (DomainException) {
+            $grant=null;
+        }
+        if ($grant === null) json_response(['ok'=>false,'error'=>'PREFERENCE_UNAVAILABLE'],404);
+        json_response(['ok'=>true,'state'=>'active','generation'=>$grant]);
+    }
     if ($action === 'recovery_optout') {
         $event=$body['event_id'] ?? null;
         if (!is_int($event) || $event < 1 || $event > 4294967295

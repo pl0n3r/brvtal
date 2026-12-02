@@ -187,6 +187,26 @@ function buyerAuthMissingMailKeyHttpCheck(
             $new = $send($urlPath, 'POST',
                 ['action'=>'login','email'=>$input['email'],'password'=>$activation['password']], $headers);
             buyerAuthAssert($new['status'] === 200, 'mailbox owner can log in');
+            // The authenticated activation fixture has both recovery guards disabled.
+            $disabledHeaders=['X-CSRF-Token: '.$new['json']['csrf']];
+            foreach ($new['headers'] as $header) {
+                if (stripos($header,'Set-Cookie: BRVTAL_BUYER=')===0) {
+                    $disabledHeaders[]='Cookie: '.explode(';',substr($header,12),2)[0];
+                    break;
+                }
+            }
+            buyerAuthAssert(count($disabledHeaders)===2, 'guard-off fixture has authenticated cookie');
+            // The session validator references ticket_orders even for verified buyers.
+            $db->exec("CREATE TABLE ticket_orders (id BIGINT UNSIGNED PRIMARY KEY,
+                buyer_id BIGINT UNSIGNED,status VARCHAR(20)) ENGINE=InnoDB");
+            $disabledPath='/api/buyer/account.php';
+            $disabledGet=$send($disabledPath.'?recovery_policy=1&event_id=213301','GET',null,$disabledHeaders);
+            $disabledPost=$send($disabledPath,'POST',['action'=>'recovery_grant','event_id'=>213301,
+                    'affirmative'=>true,'purpose'=>'recovery_reminders','policy_version'=>'recovery-fixture-v1',
+                    'after_generation'=>null],$disabledHeaders);
+            buyerAuthAssert($disabledGet['status']===404 && $disabledPost['status']===404,
+                'authenticated grant and policy fail closed with fixture guards off');
+            $db->exec('DROP TABLE ticket_orders');
             $logs = (string)@file_get_contents($loggerPath) . (string)@file_get_contents($serverLog);
             buyerAuthAssert(!str_contains($logs, $activation['token'])
                 && !str_contains($logs, $activation['password']), 'no raw activation secrets in logs');
@@ -224,23 +244,61 @@ function buyerAuthMissingMailKeyHttpCheck(
             $db->exec((string)file_get_contents($sourceRoot.'/database/migration_zz_ticketing_recovery_consent_01.sql'));
             $db->exec("INSERT INTO events VALUES
                 (213301,'Fixture propio','published',DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 DAY),NULL),
-                (213302,'Fixture ajeno','published',DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 DAY),NULL)");
+                (213302,'Fixture ajeno','published',DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 DAY),NULL),
+                (213304,'Fixture borrador','draft',DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 DAY),NULL)");
             $owner=(int)$db->query("SELECT id FROM ticket_buyers WHERE email='buyer@example.test'")->fetchColumn();
             $db->exec("INSERT INTO ticket_buyers(public_id,email,status,email_verified_at) VALUES
                 (UNHEX(REPLACE(UUID(),'-','')),'foreign-2133@example.test','active',UTC_TIMESTAMP(6))");
             $foreign=(int)$db->lastInsertId();
             $policy=BrvtalRecoveryConsentFixture::policy()['version'];
-            $ownerGrant=BrvtalRecoveryConsentFixture::grant($db,$owner,213301,true,$policy,'account');
-            buyerAuthAssert($ownerGrant!==null
-                && BrvtalRecoveryConsentFixture::grant($db,$foreign,213302,true,$policy,'account')!==null,
-                'HTTP grants originate from consent service');
+            buyerAuthAssert(BrvtalRecoveryConsentFixture::grant($db,$foreign,213302,true,$policy,'account')!==null,
+                'foreign grant exists only as isolation control');
             $path='/api/buyer/account.php';
             $getPath=$path.'?recovery_preferences=1';
+            $policyPath=$path.'?recovery_policy=1&event_id=213301';
             $auth=['Cookie: '.$authenticatedCookie,'X-CSRF-Token: '.$authenticatedCsrf];
             $payload=['action'=>'recovery_optout','event_id'=>213301];
             $sessions=$db->query('SELECT * FROM ticket_buyer_sessions ORDER BY id')->fetchAll();
-            buyerAuthAssert($send($getPath)['status']===401 && $send($path,'POST',$payload)['status']===401,
-                'anonymous preferences denied');
+            $grantPayload=['action'=>'recovery_grant','event_id'=>213301,'affirmative'=>true,
+                'purpose'=>'recovery_reminders','policy_version'=>$policy,'after_generation'=>null];
+            buyerAuthAssert($send($getPath)['status']===401 && $send($path,'POST',$payload)['status']===401
+                && $send($policyPath)['status']===401 && $send($path,'POST',$grantPayload)['status']===401,
+                'anonymous preferences and grant denied');
+            $observed=$send($policyPath,'GET',null,$auth);
+            buyerAuthAssert($observed['status']===200 && $observed['json']['data']=== [
+                'event_id'=>213301,'purpose'=>'recovery_reminders','synthetic'=>true,
+                'policy'=>BrvtalRecoveryConsentFixture::policy(),'active'=>false,'after_generation'=>null],
+                'authenticated explicit synthetic policy and initial fence');
+            buyerAuthAssert($send($policyPath.'&buyer_id='.$foreign,'GET',null,$auth)['status']===422
+                && $send($path.'?recovery_policy=1&event_id[]=213301','GET',null,$auth)['status']===422,
+                'policy read rejects arbitrary fields and non-scalar event');
+            buyerAuthAssert($send($path,'POST',$grantPayload,['Cookie: '.$authenticatedCookie])['status']===403,
+                'grant requires CSRF');
+            foreach ([
+                array_replace($grantPayload,['affirmative'=>false]),
+                array_replace($grantPayload,['affirmative'=>'true']),
+                array_replace($grantPayload,['purpose'=>'terms']),
+                array_replace($grantPayload,['policy_version'=>'wrong']),
+                array_replace($grantPayload,['after_generation'=>'1']),
+                array_diff_key($grantPayload,['after_generation'=>true]),
+                $grantPayload+['buyer_id'=>$foreign],$grantPayload+['origin'=>'checkout'],
+            ] as $invalidGrant) {
+                buyerAuthAssert($send($path,'POST',$invalidGrant,$auth)['status']===422,'invalid affirmative grant denied');
+            }
+            buyerAuthAssert($send($path,'POST',array_replace($grantPayload,['event_id'=>213303]),$auth)['status']===404
+                && $send($path,'POST',array_replace($grantPayload,['event_id'=>213304]),$auth)['status']===404
+                && (int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consent_grants')->fetchColumn()===1,
+                'ineligible/missing events and rejected actions never grant');
+            $grantResponse=$send($path,'POST',$grantPayload,$auth);
+            $ownerGrant=$grantResponse['json']['generation'] ?? null;
+            buyerAuthAssert($grantResponse['status']===200 && is_int($ownerGrant)
+                && $send($path,'POST',$grantPayload,$auth)['json']===$grantResponse['json'],
+                'HTTP affirmative action creates one grant; same predecessor replays it');
+            $stored=BrvtalRecoveryConsentFixture::read($db,$owner,213301);
+            buyerAuthAssert($stored!==null && (int)$stored['id']===$ownerGrant && $stored['origin']==='account'
+                && $stored['policy_version']===$policy
+                && $send($policyPath,'GET',null,$auth)['json']['data']['active']===true,
+                'server-owned identity, purpose policy, origin and active state');
             $before=$send($getPath,'GET',null,$auth);
             buyerAuthAssert($before['status']===200 && $before['json']['data']===
                 [['event_id'=>213301,'event_title'=>'Fixture propio','state'=>'active']], 'authenticated preferences scoped to owner');
@@ -262,6 +320,29 @@ function buyerAuthMissingMailKeyHttpCheck(
                 && (int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consents')->fetchColumn()===2
                 && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$foreign")->fetchColumn()===null
                 && $db->query('SELECT * FROM ticket_buyer_sessions ORDER BY id')->fetchAll()===$sessions,'owner revoked only; sessions unchanged');
+            buyerAuthAssert($send($path,'POST',$grantPayload,$auth)['status']===404,
+                'stale affirmative replay cannot undo withdrawal');
+            $fresh=$send($policyPath,'GET',null,$auth)['json']['data'];
+            buyerAuthAssert($fresh['active']===false && $fresh['after_generation']===$ownerGrant,
+                'new consent action observes revoked predecessor');
+            $reconsent=array_replace($grantPayload,['after_generation'=>$fresh['after_generation']]);
+            $newGrant=$send($path,'POST',$reconsent,$auth);
+            $newGeneration=$newGrant['json']['generation'] ?? null;
+            buyerAuthAssert($newGrant['status']===200 && is_int($newGeneration) && $newGeneration>$ownerGrant
+                && $send($path,'POST',$reconsent,$auth)['json']===$newGrant['json']
+                && $send($path,'POST',$grantPayload,$auth)['status']===404
+                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consent_grants WHERE id=$ownerGrant")->fetchColumn()===$revoked
+                && (int)$db->query("SELECT COUNT(*) FROM ticket_recovery_consent_grants WHERE buyer_id=$owner AND active_slot=1")->fetchColumn()===1
+                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$foreign")->fetchColumn()===null
+                && $db->query('SELECT * FROM ticket_buyer_sessions ORDER BY id')->fetchAll()===$sessions,
+                'reconsent creates a new generation without modifying old/foreign evidence or sessions');
+            foreach ([['action'=>'qr','ticket_id'=>'invalid','token'=>'invalid'],
+                ['action'=>'qr_stored','ticket_id'=>'invalid']] as $qr) {
+                buyerAuthAssert($send($path,'POST',$qr,$auth)['status']===404
+                    && $send($path,'POST',$qr,['Cookie: '.$authenticatedCookie])['status']===403,
+                    'QR authorization contract unchanged after grant');
+            }
+            echo "BR2409_HTTP_GRANT_PASS: policy, explicit grant, guards, fence, replay, reconsent and isolation\n";
             $db->exec('DROP TABLE ticket_recovery_previews,ticket_recovery_consent_grants,ticket_recovery_consents,events');
             $db->exec("DELETE FROM ticket_buyers WHERE id=$foreign");
             putenv('BRVTAL_RECOVERY_CONSENT_FIXTURE');
