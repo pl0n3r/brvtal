@@ -96,7 +96,7 @@ export async function mount(panel, initialKind = 'orders', filters = {}, isCurre
     const field = form.elements.namedItem(key);
     if (field && filters[key]) field.value = filters[key];
   }
-  let cursor = null, pageCursor = null, generation = 0, applied = null;
+  let cursor = null, pageCursor = null, generation = 0, applied = null, detailGeneration = 0;
   let loading = false, exporting = false, exportAllowed = false, exportMax = 0;
   const params = () => new URLSearchParams(new FormData(form));
   const cell = (tr, value, label = '') => {
@@ -114,7 +114,7 @@ export async function mount(panel, initialKind = 'orders', filters = {}, isCurre
     }
     const headings = kind.value === 'orders'
       ? ['Pedido','Evento','Comprador','Estado','Total','Unidades','Pagos aprobados','Pago reciente','Correo','Detalle']
-      : ['Comprador','Correo','Estado','Pedidos','Pagado'];
+      : ['Comprador','Correo','Estado','Pedidos','Pagado','Detalle'];
     let table = results.querySelector('table');
     if (!table) {
       table = document.createElement('table');
@@ -157,7 +157,32 @@ export async function mount(panel, initialKind = 'orders', filters = {}, isCurre
       } else {
         [row.id,row.email,displayState(row.status),row.order_count,money(row.paid_total_cop)]
           .forEach((value,index) => cell(tr,value,headings[index]));
+        const action = document.createElement('button');
+        action.type = 'button'; action.className = 'tk-button';
+        action.textContent = 'Ficha #' + row.id;
+        action.addEventListener('click', () => void loadBuyer(row.id, action));
+        const td = tr.insertCell(); td.dataset.label = 'Detalle'; td.append(action);
       }
+    }
+  }
+
+  async function loadBuyer(id, origin) {
+    if (!active() || !applied || !Number.isSafeInteger(Number(id)) || Number(id) < 1) return;
+    const token = ++detailGeneration;
+    const current = () => active() && token === detailGeneration;
+    const scope = Object.fromEntries(new URLSearchParams(applied));
+    const back = () => {
+      if (!current()) return;
+      ++detailGeneration; detail.replaceChildren(); origin.focus();
+    };
+    detail.textContent = 'Consultando ficha…';
+    try {
+      const module = await import('./ticketing-buyers.js' + new URL(import.meta.url).search);
+      if (!current()) return;
+      await module.openBuyer({detail,buyerId:id,scope,current,back,displayState,bogotaDate,money,
+        openOrder:(orderId, restore) => void loadDetail(orderId, {current,back:restore})});
+    } catch {
+      if (current()) detail.textContent = 'No se pudo cargar la ficha. Reintenta.';
     }
   }
 
@@ -285,7 +310,7 @@ export async function mount(panel, initialKind = 'orders', filters = {}, isCurre
     return open;
   }
 
-  function renderOrderTimeline(box,info,openAction,id) {
+  function renderOrderTimeline(box,info,openAction,id,readOnly = false) {
     const issue=info.issue||{};
     const order=info.order||{};
     const paid=order.status==='paid' &&
@@ -324,15 +349,15 @@ export async function mount(panel, initialKind = 'orders', filters = {}, isCurre
       alert.className='tk-order-stalled';alert.setAttribute('role','alert');
       const p=document.createElement('p');
       if(stalled===2) {
-        p.textContent='La emisión de boletas falló. Programa un nuevo intento.';
+        p.textContent=readOnly ? 'La emisión de boletas falló.' : 'La emisión de boletas falló. Programa un nuevo intento.';
       } else if(stalled===3) {
-        p.textContent='El último correo no se entregó. Puedes solicitar acceso a Mi cuenta para recuperar las boletas vigentes.';
+        p.textContent=readOnly ? 'El último correo no se entregó.' : 'El último correo no se entregó. Puedes solicitar acceso a Mi cuenta para recuperar las boletas vigentes.';
       } else {
         p.textContent='El pago no se completó. Comprueba su estado antes de actuar.';
       }
       alert.append(p);
-      if(stalled===2) addIssueRetry(alert,id,issue);
-      if(stalled===3 && paid){
+      if(stalled===2 && !readOnly) addIssueRetry(alert,id,issue);
+      if(stalled===3 && paid && !readOnly){
         const button=document.createElement('button');
         button.type='button';button.className='tk-button is-primary';
         button.textContent='Reenviar boletas';
@@ -343,7 +368,7 @@ export async function mount(panel, initialKind = 'orders', filters = {}, isCurre
     }
     // Issuance and mail delivery are independent. Keep a visible issuance
     // receipt even when the email has failed, without enabling a retry on 'done'.
-    if(stalled!==2 && ['pending','processing','done','issued'].includes(issue.state)) {
+    if(!readOnly && stalled!==2 && ['pending','processing','done','issued'].includes(issue.state)) {
       addIssueRetry(panel,id,issue);
     }
     box.append(panel);
@@ -399,14 +424,23 @@ export async function mount(panel, initialKind = 'orders', filters = {}, isCurre
     box.append(button, feedback);
   }
 
-  async function loadDetail(id) {
+  async function loadDetail(id, context = null) {
+    const token = context ? detailGeneration : ++detailGeneration;
+    const current = () => active() && token === detailGeneration && (!context || context.current());
+    const back = context && document.createElement('button');
+    if (back) {
+      back.type='button'; back.className='tk-button'; back.textContent='Volver a ficha';
+      back.addEventListener('click', () => { if (current()) context.back(); });
+    }
     detail.textContent='Consultando el detalle…';
+    if (back) detail.prepend(back);
     try {
       const response=await fetch('/api/ticketing/admin-orders.php?kind=orders&order_id='+encodeURIComponent(id),
         {credentials:'same-origin',cache:'no-store'});
-      if(!response.ok) throw Error('DETAIL');
+      if(!response.ok) throw Error(response.status === 403 ? 'FORBIDDEN' : 'DETAIL');
       const result=await response.json();
-      if(!result.ok || !active()) throw Error('DETAIL');
+      if(!current() || (context && !back.isConnected)) return;
+      if(!result.ok) throw Error('DETAIL');
       const info=result.data.detail||{};
       const record=result.data.rows?.[0]||{};
       const order=info.order||{};
@@ -431,8 +465,8 @@ export async function mount(panel, initialKind = 'orders', filters = {}, isCurre
         const dd=document.createElement('dd');dd.textContent=String(value);
         div.append(dt,dd);facts.append(div);
       }
-      const openAction=addOrderActions(header,id,order.status||record.status);
-      header.prepend(top,facts);page.append(header);
+      const openAction=context ? null : addOrderActions(header,id,order.status||record.status);
+      header.prepend(top,facts);if(back) header.append(back);page.append(header);
       if (info.payment_evidence) {
         const proof=document.createElement('p');
         proof.dataset.ticketingPaymentEvidence='';
@@ -442,7 +476,7 @@ export async function mount(panel, initialKind = 'orders', filters = {}, isCurre
         if (info.payment_evidence.anomaly) proof.setAttribute('role','alert');
         page.append(proof);
       }
-      renderOrderTimeline(page,info,openAction,id);
+      renderOrderTimeline(page,info,openAction,id,Boolean(context));
       const sections=document.createElement('div');sections.className='tk-order-sections';
       const section=(heading,rows,format,empty)=>{
         const el=document.createElement('section');const h=document.createElement('h4');
@@ -478,17 +512,22 @@ export async function mount(panel, initialKind = 'orders', filters = {}, isCurre
       const addNote=document.createElement('button');addNote.type='button';
       addNote.className='tk-button';addNote.textContent='Agregar nota';
       addNote.addEventListener('click',()=>openAction('note'));
-      notes.append(addNote);sections.append(notes);
+      if(!context) { notes.append(addNote);sections.append(notes); }
       page.append(sections);
       detail.replaceChildren(page);
-    }catch {
-      if(active()) detail.textContent='No se pudo cargar el detalle. No se modificó el pedido.';
+      if (context) { title.tabIndex = -1; title.focus(); }
+    }catch (err) {
+      if(current() && (!context || back.isConnected)) {
+        detail.textContent=err.message === 'FORBIDDEN' ? 'Sin permiso para consultar el pedido.' :
+          'No se pudo cargar el detalle. No se modificó el pedido.';
+        if(back) detail.prepend(back);
+      }
     }
   }
   async function refresh(append = false) {
     if (append && (loading || !applied || cursor === null)) return;
     const token = ++generation;
-    if (!append) { cursor = null; pageCursor = null; applied = null; results.replaceChildren(); detail.replaceChildren(); }
+    if (!append) { ++detailGeneration; cursor = null; pageCursor = null; applied = null; results.replaceChildren(); detail.replaceChildren(); }
     loading = true;
     syncExport();
     status.textContent = 'Consultando registros…';
