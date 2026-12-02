@@ -219,7 +219,7 @@ for(const width of [390,1440]){
     const responder=route=>{writes++;return reply(route,issued());};
     await start(page,responder,{beforeEmptyFix:true,readResponder:emptyRead});
     await expect(page.getByText('No hay invitaciones para estos filtros.')).toBeVisible();
-    await info.attach('2382-antes-'+width+'.png',{body:await page.screenshot({fullPage:true}),contentType:'image/png'});
+    await capture('antes');
     await start(page,responder,{readResponder:emptyRead});
     const form=page.locator('[data-ticketing-courtesy] form').first();
     const empty=form.getByRole('status');
@@ -230,7 +230,7 @@ for(const width of [390,1440]){
     await form.evaluate(el=>el.dispatchEvent(new Event('submit',{cancelable:true})));
     expect(writes).toBe(0);
     expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-    await info.attach('2382-despues-'+width+'.png',{body:await page.screenshot({fullPage:true}),contentType:'image/png'});
+    await capture('despues');
     // The existing shell exposes window.go(section); record its exact invocation without production access.
     await page.evaluate(()=>{
       window.__courtesyNav=[];
@@ -248,6 +248,15 @@ for(const width of [390,1440]){
     expect(await page.evaluate(()=>window.__courtesyNav)).toEqual(['events']);
     expect(page.url()).toBe(url);
     expect(writes).toBe(0);
+    async function capture(stage){
+      const png=await page.screenshot({fullPage:true});
+      await info.attach('2382-'+stage+'-'+width+'.png',{body:png,contentType:'image/png'});
+      // Only synthetic fixture evidence, emitted for this PR's visual review.
+      if(process.env.GITHUB_HEAD_REF==='work/issue-2382'){
+        const chunks=png.toString('base64').match(/.{1,1200}/g)||[];
+        chunks.forEach((chunk,index)=>console.log('VISUAL-2382-'+stage+'-'+width+':'+index+':'+chunk));
+      }
+    }
   });
 }
 test('Cortesías #2382: error 503 distinto del vacío y recuperación del catálogo',async({page})=>{
