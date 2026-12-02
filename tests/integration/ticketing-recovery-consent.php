@@ -51,8 +51,8 @@ try {
         (3,'active',NULL),(4,'blocked',UTC_TIMESTAMP(6))");
     $policy = BrvtalRecoveryConsentFixture::policy();
     $version = $policy['version'];
-    $grant = static fn(int $buyer, int $event, mixed $yes = true, string $origin = 'checkout'): ?int =>
-        BrvtalRecoveryConsentFixture::grant($db, $buyer, $event, $yes, $version, $origin);
+    $grant = static fn(int $buyer, int $event, mixed $yes = true, string $origin = 'checkout', ?int $after = null): ?int =>
+        BrvtalRecoveryConsentFixture::grant($db, $buyer, $event, $yes, $version, $origin, $after);
     $ledger = static fn(): array => $db->query('SELECT * FROM ticket_recovery_consent_grants ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
     $projection = static fn(): array => $db->query('SELECT * FROM ticket_recovery_consents ORDER BY buyer_id,event_id')->fetchAll(PDO::FETCH_ASSOC);
     putenv('BRVTAL_RECOVERY_CONSENT_FIXTURE');
@@ -114,9 +114,11 @@ try {
     $withdrawn = $ledger()[0];
     recoveryConsentAssert($withdrawn['revoked_at_utc'] !== null && $withdrawn['active_slot'] === null
         && BrvtalRecoveryConsentFixture::revoke($db,1,1,$first) && $ledger()[0] === $withdrawn, 'revoke replay');
-    recoveryConsentAssert($grant(1,1,false) === null && $ledger()[0] === $withdrawn, 'no implicit reconsent');
-    $second = $grant(1,1,true,'account');
+    recoveryConsentAssert($grant(1,1,false) === null && $grant(1,1) === null && $ledger()[0] === $withdrawn, 'no implicit reconsent');
+    recoveryConsentAssert(BrvtalRecoveryConsentFixture::inactiveGeneration($db,1,1) === $first, 'withdrawn fence');
+    $second = $grant(1,1,true,'account',$first);
     recoveryConsentAssert($second > $first && $ledger()[0] === $withdrawn
+        && $grant(1,1,true,'account',$first) === $second && $grant(1,1,true,'account',$second) === null
         && !BrvtalRecoveryConsentFixture::revoke($db,1,1,$first)
         && (int)BrvtalRecoveryConsentFixture::read($db,1,1)['id'] === $second, 'new generation survives stale revoke');
 
@@ -126,12 +128,13 @@ try {
             WHERE buyer_id=1 AND event_id=2");
     }
     recoveryConsentAssert(BrvtalRecoveryConsentFixture::read($db,1,2) === null, 'expired evidence never authorizes');
-    $replacement = $grant(1,2);
+    recoveryConsentAssert($grant(1,2) === null && BrvtalRecoveryConsentFixture::inactiveGeneration($db,1,2) === $otherEvent,
+        'expired replay cannot reconsent');
+    $replacement = $grant(1,2,true,'checkout',$otherEvent);
     $expired = $ledger()[1];
     recoveryConsentAssert($replacement > $otherEvent && $expired['active_slot'] === null
         && $expired['revoked_at_utc'] === null && (int)BrvtalRecoveryConsentFixture::read($db,2,1)['id'] === $otherBuyer,
         'expiry is not revocation, other buyer unaffected');
-
     $db->exec("INSERT INTO ticket_recovery_consents VALUES
         (2,2,'marketing-legacy',UTC_TIMESTAMP(6),NULL,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 10 DAY))");
     $before = [$ledger(),$projection()];
@@ -139,7 +142,6 @@ try {
     recoveryConsentReject(static fn() => $grant(2,2), 'RECOVERY_CONSENT_DISCREPANCY');
     recoveryConsentAssert([$ledger(),$projection()] === $before, 'legacy is not backfilled or overwritten');
     $db->exec("DELETE FROM ticket_recovery_consents WHERE buyer_id=2 AND event_id=2");
-
     $db->exec("UPDATE ticket_recovery_consents SET policy_version='mismatch' WHERE buyer_id=2 AND event_id=1");
     recoveryConsentReject(static fn() => BrvtalRecoveryConsentFixture::revoke($db,2,1,$otherBuyer), 'RECOVERY_CONSENT_DISCREPANCY');
     $db->exec("UPDATE ticket_recovery_consents SET policy_version='recovery-fixture-v1' WHERE buyer_id=2 AND event_id=1");

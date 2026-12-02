@@ -32,7 +32,6 @@ final class BrvtalRecoveryConsentFixture
             && preg_match('/^' . preg_quote($base, '/') . '_recovery_consent_[0-9a-f]{8}$/D',
                 (string)$server['db_name']) === 1;
     }
-
     private static function query(PDO $db, string $sql, array $args): PDOStatement
     {
         $query = $db->prepare($sql);
@@ -92,11 +91,10 @@ final class BrvtalRecoveryConsentFixture
             throw $error;
         }
     }
-
     private static function eventEligible(array $event, string $now): bool
     {
         $zone = new DateTimeZone('America/Bogota');
-        $clock = (new DateTimeImmutable($now, new DateTimeZone('UTC')))->setTimezone($zone);
+        $clock = new DateTimeImmutable($now, new DateTimeZone('UTC'))->setTimezone($zone);
         if (strtolower(trim((string)($event['status'] ?? ''))) === 'sold_out' || empty($event['event_date'])) return false;
         // Editorial DATETIME values are Bogota wall-clock timestamps, not PHP's ambient timezone.
         foreach (['event_date', 'published_at'] as $field) {
@@ -108,7 +106,6 @@ final class BrvtalRecoveryConsentFixture
         }
         return brvtal_public_event_allows_ticketing($event, $clock);
     }
-
     private static function active(?array $grant, string $now): bool
     {
         return $grant !== null && $grant['active_slot'] !== null && $grant['revoked_at_utc'] === null
@@ -123,22 +120,27 @@ final class BrvtalRecoveryConsentFixture
     }
 
     public static function grant(
-        PDO $db, int $buyer, int $event, mixed $affirmative, string $version, string $origin
+        PDO $db, int $buyer, int $event, mixed $affirmative, string $version, string $origin, ?int $afterGeneration = null
     ): ?int {
         $policy = self::policy();
         if ($affirmative !== true || $version !== $policy['version']
-            || !in_array($origin, ['checkout', 'account'], true)) return null;
+            || !in_array($origin, ['checkout', 'account'], true) || ($afterGeneration !== null && $afterGeneration < 1)) return null;
         return self::transaction($db, $buyer, $event,
-            static function (?array $grant, string $now, array $eventRow) use ($db, $buyer, $event, $version, $origin, $policy): ?int {
+            static function (?array $grant, string $now, array $eventRow) use ($db, $buyer, $event, $version, $origin, $policy, $afterGeneration): ?int {
                 if (!self::eventEligible($eventRow, $now)) return null;
                 if (self::active($grant, $now)) {
                     if ($grant['policy_version'] !== $version || $grant['origin'] !== $origin) {
                         throw new DomainException('RECOVERY_CONSENT_ACTIVE_CONFLICT');
                     }
-                    return (int)$grant['id'];
+                    // Only replay the action fenced to the predecessor, not a future withdrawal.
+                    $prior = self::query($db, 'SELECT id FROM ticket_recovery_consent_grants
+                        WHERE buyer_id=? AND event_id=? AND id<? ORDER BY id DESC LIMIT 1 FOR UPDATE',
+                        [$buyer, $event, $grant['id']])->fetchColumn();
+                    return ($prior === false ? null : (int)$prior) === $afterGeneration ? (int)$grant['id'] : null;
                 }
+                if (($grant === null ? null : (int)$grant['id']) !== $afterGeneration) return null;
                 if ($grant !== null && $grant['active_slot'] !== null) self::retire($db, $grant);
-                $expiry = (new DateTimeImmutable($now, new DateTimeZone('UTC')))
+                $expiry = new DateTimeImmutable($now, new DateTimeZone('UTC'))
                     ->modify('+' . $policy['ttl_days'] . ' days')->format('Y-m-d H:i:s.u');
                 self::query($db, 'INSERT INTO ticket_recovery_consent_grants
                     (buyer_id,event_id,policy_version,origin,consented_at_utc,expires_at_utc)
@@ -164,6 +166,12 @@ final class BrvtalRecoveryConsentFixture
             });
     }
 
+    /** Fence for a NEW affirmative action; never itself evidence of authorization. */
+    public static function inactiveGeneration(PDO $db, int $buyer, int $event): ?int
+    {
+        return self::transaction($db, $buyer, $event, static fn(?array $grant, string $now): ?int =>
+            $grant !== null && !self::active($grant, $now) ? (int)$grant['id'] : null);
+    }
     /** Exact active evidence only, never a legacy-only projection or expired generation. */
     public static function read(PDO $db, int $buyer, int $event): ?array
     {
