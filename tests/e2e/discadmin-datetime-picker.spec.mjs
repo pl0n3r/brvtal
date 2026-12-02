@@ -182,3 +182,31 @@ test('real-stack saves the same YYYY-MM-DD HH:MM:SS API contract and reloads the
     }
   }
 });
+
+test('hidden native inputs stay inside the scrolling dialog so the overlay never steals the scroll', async ({page}) => {
+  await page.setViewportSize({width:1440, height:900});
+  await page.route('**/discadmin/datetime-picker-scroll.html', route => route.fulfill({
+    contentType:'text/html; charset=utf-8',
+    body:'<!doctype html><html lang="es"><head><style>*{box-sizing:border-box}body{margin:0}'
+      + '[data-admin-module="content-core"] .modal{position:fixed;inset:0;padding:24px;overflow:auto}'
+      + '[data-admin-module="content-core"] .modalbox{max-height:calc(100dvh - 48px);overflow:auto;padding:22px}'
+      + pickerCss + '</style></head><body><section data-admin-module="content-core">'
+      + '<div id="eventModal" class="modal"><div class="modalbox">'
+      + '<div style="height:600px">Paso Boletas</div>'
+      + '<label for="from">Desde</label><input id="from" type="datetime-local">'
+      + '<div style="height:1600px"></div>'
+      + '<label for="until">Hasta</label><input id="until" type="datetime-local">'
+      + '<p id="last">Cupo para venta en línea</p></div></div></section>'
+      + '<script>' + pickerJs + '</script>'
+      + '<script>window.BRVTALAdminDateTimePicker.mount(document.querySelector("[data-admin-module]"));</script>'
+      + '</body></html>',
+  }));
+  await page.goto('http://127.0.0.1:4173/discadmin/datetime-picker-scroll.html');
+  await expect(page.locator('#until + .adp-trigger')).toBeAttached();
+  const overlay = await page.locator('#eventModal').evaluate(el => ({scroll:el.scrollHeight, client:el.clientHeight}));
+  expect(overlay.scroll).toBe(overlay.client);
+  await page.mouse.move(720, 450);
+  for (let i = 0; i < 12; i++) await page.mouse.wheel(0, 400);
+  await expect(page.locator('#last')).toBeInViewport();
+  expect(await page.locator('#eventModal').evaluate(el => el.scrollTop)).toBe(0);
+});

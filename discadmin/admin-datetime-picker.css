@@ -8,6 +8,11 @@
   opacity: 0;
   pointer-events: none;
 }
+/* #2403: the hidden native input is absolutely positioned; anchor it inside the
+   scrolling dialog box so it cannot grow the fixed overlay and steal the scroll. */
+[data-admin-module="content-core"] .modalbox {
+  position: relative;
+}
 [data-admin-module="content-core"] .adp-trigger {
   display: block;
   width: 100%;
