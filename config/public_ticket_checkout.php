@@ -244,10 +244,6 @@ function brvtal_public_ticket_checkout_stage_quote(
 }
 
 /** Transactional UI adapter: same idempotency key => one order + one hold. */
-/**
- * #1929 cart: validate `lines` as 1..10 distinct ticket types with 1..20 units each and
- * at most 20 units in total. Returns lines sorted by ticket type id (canonical order).
- */
 function brvtal_public_ticket_checkout_cart_lines(mixed $lines): array
 {
     if (!is_array($lines) || !array_is_list($lines) || $lines === [] || count($lines) > 10) {
@@ -274,6 +270,86 @@ function brvtal_public_ticket_checkout_cart_lines(mixed $lines): array
  * idempotency key must carry exactly the same lines. Promo codes and waitlist
  * invitations stay single-type and use brvtal_public_ticket_checkout_prepare().
  */
+/** Public purchase limits are evaluated only for a new order under the Event mutex. */
+final class BrvtalCheckoutPurchaseLimit extends DomainException
+{
+    public function __construct(public readonly string $reason)
+    {
+        parent::__construct('PURCHASE_LIMIT');
+    }
+}
+
+/** Count each web purchase once: paid items OR unexpired paid holds on pending orders. */
+function brvtal_public_ticket_checkout_buyer_usage(PDO $db, int $eventId, int $buyerId): int
+{
+    $q = $db->prepare('SELECT email FROM ticket_buyers WHERE id=? FOR UPDATE');
+    $q->execute([$buyerId]);
+    $email = strtolower(trim((string)$q->fetchColumn()));
+    if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        throw new DomainException('CHECKOUT_UNAVAILABLE');
+    }
+    // A web payment is distinguishable from staff/POS orders (which never
+    // manufacture Wompi attempts). Courtesy holds do not count as web purchases.
+    $web = " AND EXISTS (SELECT 1 FROM ticket_payment_attempts p
+        WHERE p.order_id=o.id AND p.provider='wompi')";
+    $paid = brvtal_ticket_inventory_scalar($db,
+        "SELECT COALESCE(SUM(i.quantity),0) FROM ticket_order_items i
+         JOIN ticket_orders o ON o.id=i.order_id JOIN ticket_buyers b ON b.id=o.buyer_id
+         WHERE o.event_id=? AND BINARY LOWER(TRIM(b.email))=BINARY ?
+           AND o.status='paid'" . $web . " AND NOT EXISTS
+         (SELECT 1 FROM ticket_inventory_holds h WHERE h.order_id=o.id
+           AND h.ticket_type_id=i.ticket_type_id AND h.kind='courtesy')",
+        [$eventId, $email]);
+    $held = brvtal_ticket_inventory_scalar($db,
+        "SELECT COALESCE(SUM(h.quantity),0) FROM ticket_inventory_holds h
+         JOIN ticket_orders o ON o.id=h.order_id JOIN ticket_buyers b ON b.id=o.buyer_id
+         WHERE o.event_id=? AND BINARY LOWER(TRIM(b.email))=BINARY ?
+           AND o.status IN ('draft','pending') AND h.event_id=o.event_id
+           AND h.kind='paid' AND h.status='active' AND h.expires_at_utc>UTC_TIMESTAMP(6)
+           AND (o.expires_at_utc IS NULL OR o.expires_at_utc>UTC_TIMESTAMP(6))",
+        [$eventId, $email]);
+    // A full refund is excluded by order status. For a partial refund, only
+    // finalized ledger entries with refunded tickets credit the paid quantity.
+    $credited = 0;
+    try {
+        $credited = brvtal_ticket_inventory_scalar($db,
+            "SELECT COUNT(*) FROM ticket_refund_entries x
+             JOIN ticket_refunds r ON r.id=x.refund_id AND r.status='refunded'
+             JOIN ticket_entries e ON e.id=x.entry_id AND e.status='refunded'
+             JOIN ticket_order_items i ON i.id=e.order_item_id AND i.order_id=r.order_id
+             JOIN ticket_orders o ON o.id=r.order_id JOIN ticket_buyers b ON b.id=o.buyer_id
+             WHERE o.event_id=? AND BINARY LOWER(TRIM(b.email))=BINARY ?
+               AND r.event_id=o.event_id AND o.status='paid'" . $web,
+            [$eventId, $email]);
+    } catch (PDOException $error) {
+        // Additive refund schema may not yet exist; never grant guessed credits.
+        if ((int)($error->errorInfo[1] ?? 0) !== 1146) throw $error;
+    }
+    return max(0, $paid - $credited) + $held;
+}
+
+function brvtal_public_ticket_checkout_enforce_limits(
+    PDO $db, int $eventId, int $buyerId, array $event, array $types, array $lines
+): void {
+    $limits = [];
+    foreach ($types as $typeId => $type) {
+        $limits[$typeId] = [
+            'min_per_order' => isset($type['min_per_order']) ? (int)$type['min_per_order'] : null,
+            'max_per_order' => isset($type['max_per_order']) ? (int)$type['max_per_order'] : null,
+        ];
+    }
+    $max = isset($event['max_per_buyer']) ? (int)$event['max_per_buyer'] : null;
+    $usage = $max === null ? 0 : brvtal_public_ticket_checkout_buyer_usage($db, $eventId, $buyerId);
+    $result = brvtal_ticket_inventory_purchase_limits($limits, $lines, $max, $usage);
+    if (!$result['allowed']) {
+        throw new BrvtalCheckoutPurchaseLimit($result['reason']);
+    }
+}
+
+/**
+ * #1929 cart: validate `lines` as 1..10 distinct ticket types with 1..20 units each and
+ * at most 20 units in total. Returns lines sorted by ticket type id (canonical order).
+ */
 function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $buyerId, array $input): array
 {
     $key = $input['idempotency_key'] ?? null;
@@ -293,9 +369,10 @@ function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $
     $db->beginTransaction();
     try {
         // Event row FIRST: the same global mutex order as T05 holds.
-        $lock = $db->prepare('SELECT id FROM events WHERE id=? FOR UPDATE');
+        $lock = $db->prepare('SELECT * FROM events WHERE id=? FOR UPDATE');
         $lock->execute([$eventId]);
-        if (!$lock->fetchColumn()) throw new DomainException('CHECKOUT_UNAVAILABLE');
+        $event = $lock->fetch(PDO::FETCH_ASSOC);
+        if (!$event) throw new DomainException('CHECKOUT_UNAVAILABLE');
         $q = $db->prepare('SELECT id,status,event_id,buyer_id,expires_at_utc,total_cop FROM ticket_orders
             WHERE checkout_key_hash=? FOR UPDATE');
         $q->execute([$digest]);
@@ -329,14 +406,16 @@ function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $
             }
             brvtalPromoRejectUncodedReplay($db, $orderId);
         } else {
-            $typeQuery = $db->prepare('SELECT id,name,price,currency FROM event_ticket_types
+            $typeQuery = $db->prepare('SELECT * FROM event_ticket_types
                 WHERE id=? AND event_id=?');
             $items = [];
+            $types = [];
             $total = 0;
             foreach ($lines as $typeId => $quantity) {
                 $typeQuery->execute([$typeId, $eventId]);
                 $type = $typeQuery->fetch(PDO::FETCH_ASSOC);
                 if (!$type || $type['currency'] !== 'COP') throw new DomainException('CHECKOUT_UNAVAILABLE');
+                $types[$typeId] = $type;
                 // The same transactional stage quote applies to each cart line.
                 $quote = brvtal_public_ticket_checkout_stage_quote($db, $eventId, $typeId, $quantity);
                 $price = $quote['unit_price_cop'] ?? $type['price'];
@@ -344,6 +423,7 @@ function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $
                 $items[] = [$typeId, mb_substr((string)$type['name'], 0, 120), $quantity, (int)$price, $subtotal];
                 $total += $subtotal;
             }
+            brvtal_public_ticket_checkout_enforce_limits($db, $eventId, $buyerId, $event, $types, $lines);
             if ($total > 10000000) throw new DomainException('CHECKOUT_UNAVAILABLE');
             $q = $db->prepare("INSERT INTO ticket_orders
                 (public_id,buyer_id,event_id,checkout_key_hash,status,currency,total_cop,expires_at_utc)
@@ -428,9 +508,10 @@ function brvtal_public_ticket_checkout_prepare(PDO $db, int $eventId, int $buyer
     try {
         // T05/Event mutex FIRST for every checkout, before an order/idempotency
         // lock. Stage pricing and inventory holds must share the same lock order.
-        $lock = $db->prepare('SELECT id FROM events WHERE id=? FOR UPDATE');
+        $lock = $db->prepare('SELECT * FROM events WHERE id=? FOR UPDATE');
         $lock->execute([$eventId]);
-        if (!$lock->fetchColumn()) {
+        $event = $lock->fetch(PDO::FETCH_ASSOC);
+        if (!$event) {
             throw new DomainException('CHECKOUT_UNAVAILABLE');
         }
         $q = $db->prepare('SELECT id,status,event_id,buyer_id,expires_at_utc,total_cop FROM ticket_orders
@@ -446,8 +527,7 @@ function brvtal_public_ticket_checkout_prepare(PDO $db, int $eventId, int $buyer
             && (string)$prior['expires_at_utc'] <= gmdate('Y-m-d H:i:s')) {
             throw new DomainException('CHECKOUT_EXPIRED');
         }
-        $q = $db->prepare('SELECT id,name,price,currency,status,available_from,available_until
-            FROM event_ticket_types WHERE id=? AND event_id=?');
+        $q = $db->prepare('SELECT * FROM event_ticket_types WHERE id=? AND event_id=?');
         $q->execute([$typeId,$eventId]);
         $type = $q->fetch(PDO::FETCH_ASSOC);
         if (!$type || $type['currency'] !== 'COP') {
@@ -496,6 +576,8 @@ function brvtal_public_ticket_checkout_prepare(PDO $db, int $eventId, int $buyer
                 brvtalPromoRejectUncodedReplay($db,$orderId);
             }
         } else {
+            brvtal_public_ticket_checkout_enforce_limits($db, $eventId, $buyerId, $event,
+                [$typeId => $type], [$typeId => $quantity]);
             // A first checkout snapshots its configured stage price under the event lock.
             $quote = brvtal_public_ticket_checkout_stage_quote(
                 $db,$eventId,$typeId,$quantity,null,$withOffer ? 1 : 0);
@@ -1000,6 +1082,10 @@ function brvtal_public_ticket_checkout_http(PDO $db, int $eventId): void
     } catch (DomainException $error) {
         brvtal_public_ticket_checkout_log($error, $action);
         $reason = $error->getMessage();
+        if ($error instanceof BrvtalCheckoutPurchaseLimit
+            && in_array($error->reason, ['below_min','above_type_max','above_buyer_max'], true)) {
+            json_response(['ok'=>false,'error'=>'PURCHASE_LIMIT','reason'=>$error->reason],409);
+        }
         if (in_array($reason, ['CHECKOUT_RETRYABLE','CHECKOUT_EXPIRED'], true)) {
             json_response(['ok'=>false,'error'=>$reason],409);
         }
