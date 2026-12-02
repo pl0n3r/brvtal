@@ -43,6 +43,11 @@ body.cromo-page.entity-page--event .event-buy-panel ::selection{background:var(-
 .event-cart-type h3{margin:0;font:800 26px/1.05 "Barlow Condensed",sans-serif;overflow-wrap:anywhere}
 .event-cart-type p,.event-cart-type small{margin:0;font:400 13px/1.5 "Space Mono",monospace;color:#bdbdbd}
 .event-cart-type .event-cart-flag{color:#ff8a94}
+.event-cart .event-cart-limit,.event-ticket-checkout .event-cart-limit{
+  margin:0;font:400 13px/1.5 "Space Mono",monospace;color:#d6d6d6;text-wrap:pretty
+}
+.event-cart [data-cart-limit-status]{color:#ff8a94}
+.event-cart [data-cart-limit-status][hidden]{display:none}
 .event-cart-price{grid-area:price;justify-self:end;font:800 26px/1 "Barlow Condensed",sans-serif;color:var(--event-signal)}
 .event-cart-stepper{grid-area:stepper;justify-self:end;display:inline-flex;align-items:stretch;border:1px solid #6a6a6a}
 .event-cart-stepper button{

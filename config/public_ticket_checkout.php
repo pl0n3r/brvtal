@@ -123,14 +123,27 @@ function brvtal_public_ticket_checkout_offers(PDO $db, int $eventId): array
 {
     try {
         $settings = brvtal_ticket_wompi_config(); // Default disabled, NEVER live.
-        $q = $db->prepare('SELECT e.id,e.status,e.event_date,e.published_at,
+        // Optional additive columns: old schemas still expose their existing stock.
+        $columns = $db->query("SELECT CONCAT(TABLE_NAME,'.',COLUMN_NAME)
+            FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+            AND ((TABLE_NAME='events' AND COLUMN_NAME='max_per_buyer')
+            OR (TABLE_NAME='event_ticket_types' AND COLUMN_NAME IN ('min_per_order','max_per_order')))")
+            ->fetchAll(PDO::FETCH_COLUMN);
+        $eventLimit = in_array('events.max_per_buyer', $columns, true) ? ',e.max_per_buyer' : '';
+        $typeLimits = '';
+        foreach (['min_per_order','max_per_order'] as $column) {
+            if (in_array('event_ticket_types.'.$column, $columns, true)) {
+                $typeLimits .= ',t.'.$column;
+            }
+        }
+        $q = $db->prepare('SELECT e.id,e.status,e.event_date,e.published_at' . $eventLimit . ',
             c.capacity AS event_capacity FROM events e
             JOIN ticket_inventory_events c ON c.event_id=e.id WHERE e.id=?');
         $q->execute([$eventId]);
         $event = $q->fetch(PDO::FETCH_ASSOC);
         if (!$event || (int)$event['event_capacity'] < 1) return [];
         $q = $db->prepare('SELECT t.id,t.name,t.price,t.currency,t.status,
-            t.available_from,t.available_until,c.capacity
+            t.available_from,t.available_until,c.capacity' . $typeLimits . '
             FROM event_ticket_types t JOIN ticket_inventory_types c ON c.ticket_type_id=t.id
             WHERE t.event_id=? ORDER BY t.sort_order,t.id LIMIT 30');
         $q->execute([$eventId]);
@@ -182,10 +195,13 @@ function brvtal_public_ticket_checkout_offers(PDO $db, int $eventId): array
                 'id'=>(int)$type['id'], 'title'=>(string)$type['name'],
                 'price_cop'=>$price, 'available'=>max(0,min(20,$free)),
                 'invite_only'=>$free < 1,
+                'min_per_order'=>isset($type['min_per_order']) ? (int)$type['min_per_order'] : null,
+                'max_per_order'=>isset($type['max_per_order']) ? (int)$type['max_per_order'] : null,
             ];
         }
         return $offers ? ['offers'=>$offers, 'methods'=>$settings['methods'],
-            'invite_mode'=>$inviteMode] : [];
+            'invite_mode'=>$inviteMode,
+            'max_per_buyer'=>isset($event['max_per_buyer']) ? (int)$event['max_per_buyer'] : null] : [];
     } catch (Throwable) {
         return []; // Missing schema, disabled merchant, query errors: legacy stays intact.
     }

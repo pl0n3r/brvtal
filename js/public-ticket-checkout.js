@@ -109,10 +109,34 @@
     }
   }
   const TIMEOUT_MESSAGE = 'El servidor tardó demasiado en responder. Tu selección quedó guardada: vuelve a pulsar «Pagar» para reintentar.';
+  const limitValue = value => {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+  };
+  const purchaseLimitMessages = {
+    below_min: 'La cantidad no alcanza el mínimo de compra. Revisa el mínimo indicado para cada tipo.',
+    above_type_max: 'La cantidad supera el máximo por compra. Reduce las boletas de ese tipo.',
+    above_buyer_max: 'Tu selección superaría el máximo por persona de este evento. Reduce la cantidad y vuelve a intentarlo.',
+  };
   async function json(response) {
     const payload = await response.json();
-    if (!response.ok || !payload.ok) throw new Error(payload.error || 'CHECKOUT_UNAVAILABLE');
+    if (!response.ok || !payload.ok) {
+      const error = new Error(payload.error || 'CHECKOUT_UNAVAILABLE');
+      if (response.status === 409 && payload.error === 'PURCHASE_LIMIT'
+          && typeof payload.reason === 'string' && Object.hasOwn(purchaseLimitMessages, payload.reason)) {
+        error.purchaseLimitReason = payload.reason;
+      }
+      throw error;
+    }
     return payload;
+  }
+  function clearRejectedIntent(error, pending) {
+    // A known prepare rejection precedes order creation; uncertain responses keep recovery.
+    if (!error.purchaseLimitReason || !pending || record !== pending
+        || record.order_id || record.order_token) return;
+    clear();
+    intent = null;
+    updateSingle();
   }
   let statusRetries = 0;
   function retryStatus(saved, response) {
@@ -356,6 +380,7 @@
         if (offers.length && methods.length && panel) {
           const form = document.createElement('form');
           form.id = 'brvtal-ticket-checkout';
+          form.dataset.maxPerBuyer = String(limitValue(checkout.max_per_buyer));
           const field = (caption,name,tag) => {
             const label = document.createElement('label');
             label.append(document.createTextNode(caption));
@@ -373,6 +398,8 @@
             option.dataset.price = String(offer.price_cop);
             option.dataset.available = String(Math.min(20,offer.available));
             option.dataset.inviteOnly = offer.invite_only ? '1' : '0';
+            option.dataset.minPerOrder = String(limitValue(offer.min_per_order));
+            option.dataset.maxPerOrder = String(limitValue(offer.max_per_order));
             type.append(option);
           }
           const quantity = field('Cantidad','quantity','input');
@@ -390,7 +417,10 @@
           total.setAttribute('aria-live','polite');
           const button=document.createElement('button');
           button.type='submit';button.textContent='Continuar al pago';
-          form.append(total,button);
+          const limitNote = document.createElement('small');
+          limitNote.className = 'event-cart-limit checkout-total';
+          limitNote.dataset.singleLimit = '1';
+          form.append(limitNote,total,button);
           panel.querySelector('h2')?.replaceChildren(
             document.createTextNode('Escoge tus boletas'));
           panel.insertBefore(form,status);
@@ -428,15 +458,20 @@
     const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 });
     // Same "$25.000" shape the server renders (Intl inserts a space after the symbol).
     const money = { format: value => currency.format(value).replace(/\s/gu, '') };
+    const eventCap = Math.min(20, limitValue(form.dataset.maxPerBuyer) || 20);
     const rows = Array.from(form.querySelectorAll('[data-cart-type]')).map(row => ({
       row, id: Number(row.dataset.cartType), name: row.dataset.name || '',
-      price: Number(row.dataset.price), available: Math.min(20, Number(row.dataset.available) || 0),
+      price: Number(row.dataset.price),
+      min: limitValue(row.dataset.minPerOrder) || 1,
+      available: Math.max(0, Math.min(20, Number(row.dataset.available) || 0,
+        limitValue(row.dataset.maxPerOrder) || 20)),
       output: row.querySelector('[data-cart-qty]'),
       minus: row.querySelector('[data-cart-step="-1"]'), plus: row.querySelector('[data-cart-step="1"]'),
     })).filter(item => Number.isSafeInteger(item.id) && item.id > 0 && Number.isSafeInteger(item.price) && item.price > 0);
     const quantities = new Map(rows.map(item => [item.id, 0]));
     const totalEl = form.querySelector('[data-cart-total]');
     const linesEl = form.querySelector('[data-cart-lines]');
+    const limitStatus = form.querySelector('[data-cart-limit-status]');
     const pay = form.querySelector('[data-cart-pay]');
     const stickySummary = document.querySelector('[data-cart-sticky-summary]');
     const stickyChoose = document.querySelector('[data-cart-sticky-choose]');
@@ -491,6 +526,7 @@
     function update() {
       const count = units();
       let total = 0;
+      let belowMinimum = false;
       const summary = [];
       for (const item of rows) {
         const qty = quantities.get(item.id);
@@ -498,8 +534,10 @@
         item.output.textContent = String(qty);
         item.row.classList.toggle('is-selected', qty > 0);
         item.minus.disabled = submitting || qty < 1;
-        item.plus.disabled = submitting || qty >= item.available || count >= 20;
+        item.plus.disabled = submitting || qty >= item.available || count >= eventCap
+          || (qty === 0 && item.min > Math.min(item.available, eventCap));
         if (qty > 0) {
+          belowMinimum ||= qty < item.min;
           const li = document.createElement('li');
           const label = document.createElement('span');
           label.textContent = `${qty} × ${item.name}`;
@@ -511,9 +549,15 @@
       }
       linesEl?.replaceChildren(...summary);
       if (totalEl) totalEl.textContent = money.format(total);
-      const ready = count > 0 && method() !== '';
+      const ready = count > 0 && !belowMinimum && method() !== '';
+      if (limitStatus) {
+        const message = belowMinimum ? 'Completa el mínimo indicado o quita ese tipo de boleta.' : '';
+        if (limitStatus.textContent !== message) limitStatus.textContent = message;
+        limitStatus.hidden = !message;
+      }
       pay.disabled = submitting || cartRecord() || !ready;
-      pay.textContent = submitting ? 'Reservando…' : cartRecord() ? 'Consulta tu reserva' : (count > 0 ? `Pagar ${money.format(total)}` : 'Elige tus boletas');
+      pay.textContent = submitting ? 'Reservando…' : cartRecord() ? 'Consulta tu reserva'
+        : belowMinimum ? 'Completa el mínimo de compra' : (count > 0 ? `Pagar ${money.format(total)}` : 'Elige tus boletas');
       form.querySelectorAll('input[name="method"]').forEach(input => { input.disabled = submitting; });
       if (stickySummary) stickySummary.textContent = count > 0
         ? `${count} ${count === 1 ? 'boleta' : 'boletas'} · ${money.format(total)}` : stickyIdle;
@@ -530,7 +574,7 @@
       const item = rows.find(candidate => candidate.row.contains(step));
       if (!item) return;
       const next = quantities.get(item.id) + Number(step.dataset.cartStep);
-      if (next < 0 || next > item.available || (next > quantities.get(item.id) && units() >= 20)) return;
+      if (next < 0 || next > item.available || (next > quantities.get(item.id) && units() >= eventCap)) return;
       quantities.set(item.id, next);
       newPurchase();
     });
@@ -540,6 +584,10 @@
     // Keep error presentation separate from the payment/redirect flow.
     // Server responses stay authoritative; never infer a successful payment.
     function reportCheckoutError(error) {
+      if (error.purchaseLimitReason) {
+        say(purchaseLimitMessages[error.purchaseLimitReason]);
+        return;
+      }
       const guestField = {
         GUEST_EMAIL_INVALID: 'buyer_email',
         GUEST_NAME_INVALID: 'buyer_name',
@@ -620,6 +668,7 @@
       const preview = rows.reduce((sum, item) => sum + item.price * quantities.get(item.id), 0);
       submitting = true;
       recoveryBusy = true;
+      let pending = null;
       update();
       say('Verificando acceso y cupo…');
       try {
@@ -628,11 +677,12 @@
         }));
         const identity = await resolveCartBuyer(auth);
         if (!identity) return;
-        const pending = persistCartIntent(selection);
+        pending = persistCartIntent(selection);
         if (!pending) return;
         const result = await sendCartPrepare(auth, identity.buyer, selection, pending);
         await finishCartPrepare(pending, result, identity.buyer, preview);
       } catch (error) {
+        clearRejectedIntent(error, pending);
         reportCheckoutError(error);
         if (cartRecord()) recoveryControls(record);
       } finally {
@@ -700,12 +750,27 @@
       !(hasPromo && hasCode) &&
       (!record?.promo_used || hasPromo);
     const available = Math.min(20, Number(option?.dataset.available || 0));
-    const max = option?.dataset.inviteOnly === '1'
+    const stockMax = option?.dataset.inviteOnly === '1'
       ? (validCode() ? 1 : 0)
       : (hasCode ? (validCode() ? 1 : 0) : available);
+    const buyerMax = limitValue(form.dataset.maxPerBuyer);
+    const typeMax = limitValue(option?.dataset.maxPerOrder);
+    const typeMin = limitValue(option?.dataset.minPerOrder) || 1;
+    // An existing immutable intent keeps the original replay semantics.
+    const replay = record?.input && same(record.input, input());
+    const min = replay ? 1 : typeMin;
+    const max = replay ? stockMax : Math.min(stockMax, buyerMax || 20, typeMax || 20);
+    quantity.min = String(min);
     quantity.max = String(max);
+    const note = form.querySelector('[data-single-limit]');
+    if (note) {
+      const labels = ['Máximo ' + Math.min(20, typeMax || 20) + ' por compra'];
+      if (typeMin > 1) labels.push('Mínimo ' + typeMin + ' por compra');
+      if (buyerMax) labels.push('Máximo ' + buyerMax + ' por persona en este evento');
+      note.textContent = labels.join(' · ');
+    }
     const count = Number(quantity.value);
-    const valid = codeValid && Number.isInteger(count) && count >= 1 && count <= max;
+    const valid = codeValid && Number.isInteger(count) && count >= min && count <= max;
     button.disabled = submitting || cartRecord() || !valid;
     type.disabled = submitting;
     quantity.disabled = submitting;
@@ -746,6 +811,7 @@
     event.preventDefault();
     if (submitting || cartRecord() || button.disabled) return;
     const selection = input();
+    let pending = null;
     submitting = true;
     update();
     say('Verificando acceso y cupo…');
@@ -762,7 +828,7 @@
         return;
       }
       intent ||= 'T13-' + crypto.randomUUID();
-      const pending = { intent, input: selection,
+      pending = { intent, input: selection,
         ...(promoCode() ? {promo_used: true} : {}),
         ...(record?.order_id ? { order_id: record.order_id } : {}) };
       if (!save(pending)) {
@@ -797,7 +863,10 @@
       if (checkout.environment === 'mock') return; // Synthetic mode NEVER charges.
       goToWompi(checkout);
     } catch (error) {
-      if (error.message === 'CHECKOUT_TIMEOUT') {
+      if (error.purchaseLimitReason) {
+        clearRejectedIntent(error, pending);
+        say(purchaseLimitMessages[error.purchaseLimitReason]);
+      } else if (error.message === 'CHECKOUT_TIMEOUT') {
         say(TIMEOUT_MESSAGE);
       } else if (error.message === 'CHECKOUT_EXPIRED') {
         say('La reserva expiró. Cambia tu selección para iniciar una nueva compra.');

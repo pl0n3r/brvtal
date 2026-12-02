@@ -527,6 +527,12 @@ function brvtal_public_entity_page(array $page, array $seo, string $analytics = 
         . '<path d="' . $path . '" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"/></svg>';
     if ($internalEnabled) {
         $rows = '';
+        $buyerMax = max(0, (int)($page['checkout']['max_per_buyer'] ?? 0));
+        $eventLimit = 'Máximo 20 por compra.';
+        if ($buyerMax > 0) {
+            $eventLimit .= ' Máximo ' . $buyerMax . ' por persona en este evento. '
+                . 'Tu cupo restante se confirma al reservar.';
+        }
         foreach ($internal as $option) {
             $id = (int)($option['id'] ?? 0);
             $price = (int)($option['price_cop'] ?? 0);
@@ -539,11 +545,24 @@ function brvtal_public_entity_page(array $page, array $seo, string $analytics = 
                 ? '<small>Venta hasta ' . $escape(date('d/m/Y', strtotime((string)$info['available_until']))) . '</small>' : '';
             $description = !empty($info['description']) ? '<p>' . $escape($info['description']) . '</p>' : '';
             $state = $inviteOnly ? '<small class="event-cart-flag">Agotado · solo con invitación</small>' : '';
+            $min = max(0, (int)($option['min_per_order'] ?? 0));
+            $max = max(0, (int)($option['max_per_order'] ?? 0));
+            $limits = [];
+            if ($min > 1) $limits[] = 'Mínimo ' . $min . ' por compra';
+            if ($max > 0) $limits[] = 'Máximo ' . min(20, $max) . ' por compra';
+            $cap = min($available, $max ?: 20, $buyerMax ?: 20);
+            if (!$inviteOnly && $min > $cap) $limits[] = 'Cupo insuficiente para el mínimo';
+            $limitId = 'cart-limit-' . $id;
+            $limitNote = $limits ? '<small class="event-cart-limit" id="' . $limitId . '">'
+                . $escape(implode(' · ', $limits)) . '</small>' : '';
             $rows .= '<li class="event-cart-type" data-cart-type="' . $id . '" data-price="' . $price
-                . '" data-available="' . ($inviteOnly ? 0 : $available) . '" data-name="' . $name . '">'
-                . '<div class="event-cart-type-info"><h3>' . $name . '</h3>' . $description . $until . $state . '</div>'
+                . '" data-available="' . ($inviteOnly ? 0 : $available) . '" data-name="' . $name
+                . '" data-min-per-order="' . $min . '" data-max-per-order="' . $max . '">'
+                . '<div class="event-cart-type-info"><h3>' . $name . '</h3>'
+                . $description . $until . $state . $limitNote . '</div>'
                 . '<strong class="event-cart-price">' . $escape($money($price)) . '</strong>'
-                . '<div class="event-cart-stepper" role="group" aria-label="Cantidad de ' . $name . '">'
+                . '<div class="event-cart-stepper" role="group" aria-label="Cantidad de ' . $name . '"'
+                . ($limits ? ' aria-describedby="' . $limitId . '"' : '') . '>'
                 . '<button type="button" data-cart-step="-1" aria-label="Quitar una boleta ' . $name . '" disabled>' . $icon('M4 10h12') . '</button>'
                 . '<output data-cart-qty aria-live="polite">0</output>'
                 . '<button type="button" data-cart-step="1" aria-label="Añadir una boleta ' . $name . '"' . ($inviteOnly ? ' disabled' : '') . '>' . $icon('M4 10h12M10 4v12') . '</button>'
@@ -558,11 +577,14 @@ function brvtal_public_entity_page(array $page, array $seo, string $analytics = 
         }
         $internalEnabled = $rows !== '' && $methods !== '';
         if ($internalEnabled) {
-            $cartForm = '<form id="brvtal-ticket-cart" class="event-cart" novalidate>'
+            $cartForm = '<form id="brvtal-ticket-cart" class="event-cart" novalidate data-max-per-buyer="'
+                . $buyerMax . '" aria-describedby="cart-event-limit">'
+                . '<p class="event-cart-limit" id="cart-event-limit">' . $escape($eventLimit) . '</p>'
                 . '<ul class="event-cart-types">' . $rows . '</ul>'
                 . '<div class="event-cart-summary"><ul class="event-cart-lines" data-cart-lines></ul>'
                 . '<p class="event-cart-total"><span>Total</span><strong data-cart-total>' . $escape($money(0)) . '</strong></p>'
-                . '<small>Sin recargos BRVTAL. El cupo y el precio se confirman al reservar.</small></div>'
+                . '<small>Sin recargos BRVTAL. El cupo y el precio se confirman al reservar.</small>'
+                . '<p class="event-cart-limit" data-cart-limit-status role="status" hidden></p></div>'
                 . '<fieldset class="event-cart-methods"><legend>Método de pago</legend>' . $methods . '</fieldset>'
                 // #1948: no account needed; the server creates a guest buyer for this email.
                 . '<fieldset class="event-cart-buyer" data-cart-buyer><legend>Tus datos</legend>'
