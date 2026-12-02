@@ -6,7 +6,6 @@ require_once __DIR__ . '/ticketing_wompi_client.php';
 require_once __DIR__ . '/ticketing_stages.php';
 require_once __DIR__ . '/ticketing_waitlist.php';
 require_once __DIR__ . '/ticketing_promos.php';
-require_once __DIR__ . '/ticketing_promoters.php';
 require_once __DIR__ . '/public_contact.php';
 
 /** Shared fixed-window status budget; never keyed by token or buyer identity. */
@@ -347,10 +346,14 @@ function brvtal_public_ticket_checkout_enforce_limits(
     }
 }
 
-/**
- * #1929 cart: validate `lines` as 1..10 distinct ticket types with 1..20 units each and
- * at most 20 units in total. Returns lines sorted by ticket type id (canonical order).
- */
+/** Load optional T26 only when a referral is explicitly supplied. */
+function brvtal_public_ticket_checkout_referral_code(mixed $raw): ?string
+{
+    if (!is_string($raw)) return null;
+    require_once __DIR__ . '/ticketing_promoters.php';
+    return brvtalPromoterCode($raw);
+}
+
 /**
  * T26: accept an explicit public referral alias, not a tracking identity.
  * The current checkout JS posts to location.pathname; a same-origin event
@@ -360,10 +363,10 @@ function brvtal_public_ticket_checkout_enforce_limits(
 function brvtal_public_ticket_checkout_referral(array $body, array $query, array $server): ?string
 {
     if (array_key_exists('ref', $body)) {
-        return is_string($body['ref']) ? brvtalPromoterCode($body['ref']) : null;
+        return brvtal_public_ticket_checkout_referral_code($body['ref']);
     }
     if (array_key_exists('ref', $query)) {
-        return is_string($query['ref']) ? brvtalPromoterCode($query['ref']) : null;
+        return brvtal_public_ticket_checkout_referral_code($query['ref']);
     }
     $referer = $server['HTTP_REFERER'] ?? '';
     $host = $server['HTTP_HOST'] ?? '';
@@ -371,14 +374,15 @@ function brvtal_public_ticket_checkout_referral(array $body, array $query, array
     if (!is_string($referer) || strlen($referer) > 4096 || !is_string($host) || $host === ''
         || !is_string($uri) || $uri === '') return null;
     $url = parse_url($referer);
-    if (!is_array($url) || ($url['scheme'] ?? '') !== 'https' || isset($url['user']) || isset($url['pass']) || !isset($url['host'], $url['path'], $url['query'])) return null;
+    if (!is_array($url) || ($url['scheme'] ?? '') !== 'https' || isset($url['user']) || isset($url['pass'])
+        || !isset($url['host'], $url['path'], $url['query'])) return null;
     $originHost = strtolower($url['host'] . (isset($url['port']) ? ':'.$url['port'] : ''));
     if ($originHost !== strtolower($host) || $url['path'] !== parse_url($uri, PHP_URL_PATH)) return null;
     $selected = null;
     foreach (explode('&', $url['query']) as $pair) {
         [$key, $value] = array_pad(explode('=', $pair, 2), 2, '');
         if (urldecode($key) !== 'ref') continue;
-        $code = brvtalPromoterCode(urldecode($value));
+        $code = brvtal_public_ticket_checkout_referral_code(urldecode($value));
         if ($code !== null) $selected = $code;
     }
     return $selected;
@@ -391,10 +395,14 @@ function brvtal_public_ticket_checkout_attribute(PDO $db, int $orderId, mixed $r
 {
     if (($settings['mode'] ?? '') !== 'mock' || getenv('BRVTAL_INTEGRATION_TESTS') !== '1'
         || !is_string($raw)) return;
-    $code = brvtalPromoterCode($raw);
+    $code = brvtal_public_ticket_checkout_referral_code($raw);
     if ($code !== null) brvtalPromoterAttribute($db, $orderId, [$code]);
 }
 
+/**
+ * #1929 cart: validate `lines` as 1..10 distinct ticket types with 1..20 units each and
+ * at most 20 units in total. Returns lines sorted by ticket type id (canonical order).
+ */
 function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $buyerId, array $input): array
 {
     $key = $input['idempotency_key'] ?? null;

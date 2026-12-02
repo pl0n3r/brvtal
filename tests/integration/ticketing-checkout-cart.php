@@ -41,6 +41,8 @@ cartAssert(brvtal_public_ticket_checkout_cart_lines([
 // #2203: explicit aliases only; no cross-origin or cross-event URL attribution.
 $refServer = ['HTTP_HOST'=>'www.example.test','REQUEST_URI'=>'/events/demo',
     'HTTP_REFERER'=>'https://www.example.test/events/demo?ref=refcode-a&unrelated=ignored'];
+cartAssert(brvtal_public_ticket_checkout_referral([], [], array_replace($refServer,
+    ['HTTP_REFERER'=>'https://www.example.test/events/demo?other=ignored']))===null,'unrelated query ignored');
 cartAssert(brvtal_public_ticket_checkout_referral([], [], $refServer)==='REFCODE-A','same-origin link alias');
 cartAssert(brvtal_public_ticket_checkout_referral(['ref'=>'refcode-b'], ['ref'=>'REFCODE-A'], $refServer)==='REFCODE-B','explicit input precedence');
 cartAssert(brvtal_public_ticket_checkout_referral([], ['ref'=>'REFCODE-C'], $refServer)==='REFCODE-C','query alias');
