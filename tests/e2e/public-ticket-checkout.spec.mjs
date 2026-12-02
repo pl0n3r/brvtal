@@ -1,11 +1,12 @@
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { resolve } from 'node:path';
 const script = readFileSync('js/public-ticket-checkout.js', 'utf8');
 const css = readFileSync('css/public-ticket-checkout.css', 'utf8');
 const path = 'https://www.brvtal.com.co/events/t13-fixture';
-function render({ active = true, internal = true, external = true } = {}) {
-  const fixture = JSON.stringify({ active, internal, external });
+function render({ active = true, internal = true, external = true, limits = false } = {}, root = '.') {
+  const fixture = JSON.stringify({ active, internal, external, limits });
   const php = [
     "require_once 'config/public_seo.php'; require_once 'config/public_page.php';",
     '$f=json_decode($argv[1],true);',
@@ -19,21 +20,23 @@ function render({ active = true, internal = true, external = true } = {}) {
     "'checkout'=>$f['internal']?['offers'=>[['id'=>5,'title'=>'General',",
     "'price_cop'=>30000,'available'=>3],['id'=>6,'title'=>'VIP','price_cop'=>50000,'available'=>2]],",
     "'methods'=>['CARD','NEQUI']]:[]];",
+    "if($f['limits']&&$f['internal']){$page['checkout']['max_per_buyer']=3;",
+    "$page['checkout']['offers'][0]['min_per_order']=2;$page['checkout']['offers'][0]['max_per_order']=2;}",
     "$seo=['title'=>'Noche sintética','description'=>'Prueba','image'=>'',",
     "'canonical'=>'https://www.brvtal.com.co/events/t13-fixture','schema'=>[]];",
     'echo brvtal_public_entity_page($page,$seo);',
   ].join(' ');
-  return execFileSync('php', ['-r', php, fixture], { encoding: 'utf8' })
-    .replace('</head>', '<style>' + css + '</style></head>')
+  return execFileSync('php', ['-r', php, fixture], { encoding: 'utf8', cwd: root })
+    .replace('</head>', '<style>' + (root === '.' ? css : readFileSync(resolve(root, 'css/public-ticket-checkout.css'), 'utf8')) + '</style></head>')
     // The real renderer already includes this defer script. Playwright injects
     // the same local source below; leaving both creates competing form listeners.
     .replace('<script src="/js/public-ticket-checkout.js" defer></script>', '');
 }
-async function open(page, fixture, { timeoutMs } = {}) {
-  await page.route(path, route => route.fulfill({ contentType: 'text/html', body: render(fixture) }));
+async function open(page, fixture, { timeoutMs, root = '.' } = {}) {
+  await page.route(path, route => route.fulfill({ contentType: 'text/html', body: render(fixture, root) }));
   await page.goto(path);
   if (timeoutMs) await page.evaluate(ms => { window.BRVTAL_CHECKOUT_TIMEOUT_MS = ms; }, timeoutMs);
-  await page.addScriptTag({ content: script });
+  await page.addScriptTag({ content: root === '.' ? script : readFileSync(resolve(root, 'js/public-ticket-checkout.js'), 'utf8') });
 }
 const plus = (page, id) => page.locator(`[data-cart-type="${id}"] [data-cart-step="1"]`);
 const minus = (page, id) => page.locator(`[data-cart-type="${id}"] [data-cart-step="-1"]`);
@@ -231,4 +234,101 @@ test('#1940 una reserva que no responde se corta, avisa y reintenta con la misma
   await expect(page.locator('#ticket-checkout-status')).toContainText('No pudimos verificar');
   expect(keys).toHaveLength(2);
   expect(keys[1]).toBe(keys[0]);
+});
+
+
+// #2181: all requests are synthetic; same renderer and local assets at both widths.
+async function offlineCheckout(page, root = '.') {
+  const source = resolve(root);
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (url.origin === new URL(path).origin && /^\/(?:assets|css|js)\//.test(url.pathname)) {
+      const file = resolve(source, '.' + url.pathname);
+      if (file.startsWith(source + '/') && existsSync(file)) {
+        await route.fulfill({ path: file });
+        return;
+      }
+    }
+    await route.abort();
+  });
+  await page.route('**/api/buyer/auth.php', route => route.fulfill({ contentType: 'application/json',
+    body: JSON.stringify({ ok: true, authenticated: true, csrf: 'fixture' }) }));
+  await open(page, { limits: true, external: false }, { root });
+  await expect(page.locator('[data-cart-buyer]')).toBeHidden();
+}
+
+for (const width of [390, 1440]) {
+  test('#2181 configured purchase limits and explicit server rejection ' + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await offlineCheckout(page);
+    const cart = page.locator('#brvtal-ticket-cart');
+    await expect(cart.locator('#cart-event-limit')).toContainText('Máximo 3 por persona en este evento');
+    await expect(cart.locator('#cart-limit-5')).toHaveText('Mínimo 2 por compra · Máximo 2 por compra');
+    await plus(page, 5).click();
+    await expect(payButton(page)).toBeDisabled();
+    await expect(cart.locator('[data-cart-limit-status]')).toBeVisible();
+    await plus(page, 5).click();
+    await expect(payButton(page)).toBeEnabled();
+    await expect(plus(page, 5)).toBeDisabled(); // per-type max, not stock
+    await plus(page, 6).click();
+    await expect(plus(page, 6)).toBeDisabled(); // aggregate across types
+    await expect(cart.locator('[data-cart-total]')).toHaveText('$110.000');
+    await minus(page, 6).click();
+    await expect(plus(page, 6)).toBeEnabled();
+    await plus(page, 6).click();
+    const reasons = ['above_buyer_max', 'above_type_max', 'below_min'];
+    const messages = [/máximo por persona/, /máximo por compra/, /mínimo de compra/];
+    const attempts = [];
+    await page.route('**/events/t13-fixture**', async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      expect(route.request().headers()['x-brvtal-ticket-checkout']).toBe('prepare');
+      attempts.push(route.request().postDataJSON());
+      const reason = reasons[attempts.length - 1];
+      await route.fulfill({ status: reason ? 409 : 200, contentType: 'application/json',
+        body: JSON.stringify(reason ? { ok: false, error: 'PURCHASE_LIMIT', reason }
+          : { ok: true, order_id: 88, checkout: { environment: 'mock' } }) });
+    });
+    for (const message of messages) {
+      await payButton(page).click();
+      await expect(page.locator('#ticket-checkout-status')).toContainText(message);
+      await expect(payButton(page)).toBeEnabled();
+      await expect(page.locator('[data-cart-recovery]')).toHaveCount(0);
+      expect(await page.evaluate(() => sessionStorage.getItem('brvtal-checkout:' + location.pathname))).toBeNull();
+    }
+    await minus(page, 6).click();
+    await payButton(page).click();
+    await expect(page.locator('#ticket-checkout-status')).toContainText('Reserva preparada');
+    expect(new Set(attempts.map(x => x.idempotency_key)).size).toBe(4);
+    expect(attempts.at(-1).lines).toEqual([{ ticket_type_id: 5, quantity: 2 }]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width + 1);
+  });
+}
+
+test('#2181 browser-generated before/after evidence', async ({ browser }) => {
+  const baseline = process.env.BRVTAL_CHECKOUT_BASELINE;
+  const target = process.env.BRVTAL_CHECKOUT_VISUAL_DIR;
+  test.skip(!baseline || !target, 'exact baseline provided by the visual workflow');
+  test.setTimeout(60000);
+  mkdirSync(target, { recursive: true });
+  for (const width of [390, 1440]) {
+    for (const [stage, root] of [['before', baseline], ['after', '.']]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, deviceScaleFactor: 1 });
+      try {
+        await offlineCheckout(page, root);
+        await plus(page, 5).click();
+        await plus(page, 5).click();
+        await plus(page, 6).click();
+        await expect(page.locator('[data-cart-total]')).toHaveText('$110.000');
+        if (stage === 'after') {
+          await expect(page.locator('#cart-event-limit')).toContainText('Máximo 3 por persona');
+          await expect(plus(page, 5)).toBeDisabled();
+          await expect(plus(page, 6)).toBeDisabled();
+        }
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: resolve(target, stage + '-' + width + '.png'), fullPage: true, animations: 'disabled' });
+      } finally {
+        await page.close();
+      }
+    }
+  }
 });
