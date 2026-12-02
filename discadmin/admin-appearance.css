@@ -437,7 +437,9 @@ html[data-discadmin-appearance="glass"] .ssv2-hero,
 html[data-discadmin-appearance="glass"] .ssv2-panel,
 html[data-discadmin-appearance="glass"] .content-health-panel,
 html[data-discadmin-appearance="glass"] .activity-panel,
-html[data-discadmin-appearance="glass"] .brvtal-global-search-dialog{border-radius:14px;overflow:hidden}
+html[data-discadmin-appearance="glass"] .brvtal-global-search-dialog{border-radius:14px}
+/* #2406: rounding must not disable scrolling; only the search dialog clips. */
+html[data-discadmin-appearance="glass"] .brvtal-global-search-dialog{overflow:hidden}
 html[data-discadmin-appearance="glass"] .discadmin-appearance-options{padding:4px;background:var(--admin-surface-soft);border:1px solid var(--admin-border);border-radius:13px}
 html[data-discadmin-appearance="glass"] .discadmin-appearance-options button{background:transparent;border-color:transparent}
 html[data-discadmin-appearance="glass"] .discadmin-appearance-options button.active{background:rgba(255,255,255,.13);border-color:rgba(255,255,255,.14)}
