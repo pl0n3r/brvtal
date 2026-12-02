@@ -18,9 +18,18 @@ try {
     $db=new PDO($dsn.';dbname='.$name,$user,$pass,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);
     $db->exec("CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,status VARCHAR(30),event_date DATETIME,
         published_at DATETIME NULL,visibility VARCHAR(20) NOT NULL DEFAULT 'public') ENGINE=InnoDB");
-    foreach (range(1,7) as $event) $db->exec("INSERT INTO events VALUES ($event,'published',DATE_ADD(NOW(),INTERVAL 30 DAY),NULL,'public')");
+    foreach (range(1,11) as $event) $db->exec("INSERT INTO events VALUES ($event,'published',DATE_ADD(NOW(),INTERVAL 30 DAY),NULL,'public')");
     $db->exec("UPDATE events SET status='draft' WHERE id=4");
     $db->exec("UPDATE events SET visibility='private' WHERE id=6");
+    $db->exec("UPDATE events SET visibility='unlisted',published_at=DATE_SUB(NOW(),INTERVAL 1 DAY) WHERE id IN (1,2,8,9,10,11)");
+    $db->exec("UPDATE events SET published_at=DATE_ADD(NOW(),INTERVAL 1 DAY) WHERE id=8");
+    $db->exec("UPDATE events SET status='cancelled' WHERE id=9");
+    $db->exec("UPDATE events SET event_date=DATE_SUB(NOW(),INTERVAL 1 DAY) WHERE id=10");
+    $db->exec("UPDATE events SET status='archived' WHERE id=11");
+    require_once __DIR__.'/../../config/public_visibility.php';
+    $unlisted=$db->query('SELECT * FROM events WHERE id=1')->fetch(PDO::FETCH_ASSOC);
+    submitCheck(brvtal_public_event_is_visible($unlisted) && !brvtal_public_event_is_listed($unlisted),
+        'direct access does not enable discovery');
     foreach (['migration_forms_entries_01.sql','migration_forms_registry_01.sql','migration_forms_rsvp_01.sql'] as $file) {
         $sql=preg_replace('/^\h*--[^\r\n]*$/m','',(string)file_get_contents(__DIR__.'/../../database/'.$file));
         foreach(explode(';',$sql) as $stmt) if(trim($stmt)!=='') $db->exec($stmt);
@@ -96,15 +105,29 @@ try {
     submitCheck((int)$db->query('SELECT COUNT(*) FROM form_entries')->fetchColumn()===2
         && (int)$db->query('SELECT COUNT(*) FROM form_notification_intents')->fetchColumn()===2,'atomic unique entry and intent');
     $link=$db->prepare('INSERT INTO event_rsvp_forms VALUES (?,UNHEX(?),?)');
-    foreach ([1,2,3,4,6] as $event) $link->execute([$event,$id,$event===3?null:1]);
+    foreach ([1,2,3,4,6,8,9,10,11] as $event) $link->execute([$event,$id,$event===3?null:1]);
     $link->execute([5,$other,1]);
-    $rsvpKey=str_repeat('9',32); $rsvpHeaders=$challenge($rsvpKey,time()-3,1);
+    $rsvpKey=str_repeat('9',32);
     $http('GET',$id,1,$rsvpKey,409);
-    $http('GET',$id,1,$rsvpKey,200,'',[],'1');
+    $issued=$http('GET',$id,1,$rsvpKey,200,'',[],'1');
+    submitCheck($issued['ok']===true && array_diff(array_keys($issued['data']),['captcha_token','question','expires_in'])===[],
+        'unlisted challenge reveals no event or form details');
+    submitCheck(preg_match('/^(\d+) \+ (\d+) = \?$/',$issued['data']['question'],$m)===1,'issued challenge');
+    $rsvpHeaders=['X-Form-Captcha-Token'=>$issued['data']['captcha_token'],'X-Form-Captcha-Answer'=>(string)((int)$m[1]+(int)$m[2])];
+    sleep(3); // Exercise the actual issued token, including minimum fill time.
+    foreach ([4,6,8,9] as $denied) {
+        submitCheck($http('GET',$id,1,$rsvpKey,409,'',[],(string)$denied)===
+            ['ok'=>false,'error'=>'FORM_INTENT_CONFLICT'],'neutral unavailable event response');
+    }
     $http('POST',$id,1,$rsvpKey,422,$payload,$rsvpHeaders,'2');
     $http('POST',$id,1,$rsvpKey,409,$payload,$challenge($rsvpKey,time()-3));
-    $http('POST',$id,1,$rsvpKey,200,$payload,$rsvpHeaders,'1');
-    $http('POST',$id,1,$rsvpKey,200,$payload,$rsvpHeaders,'1');
+    submitCheck($http('POST',$id,1,$rsvpKey,200,$payload,$rsvpHeaders,'1')===
+        ['ok'=>true,'message'=>'FORM_RECEIVED'],'unlisted receipt has no identifiers');
+    submitCheck($http('POST',$id,1,$rsvpKey,200,$payload,$rsvpHeaders,'1')===
+        ['ok'=>true,'message'=>'FORM_RECEIVED'],'unlisted replay after full');
+    $fullKey=str_repeat('7',32);
+    submitCheck($http('POST',$id,1,$fullKey,409,$payload,$challenge($fullKey,time()-3,1),'1')===
+        ['ok'=>false,'error'=>'FORM_RSVP_FULL'],'unlisted full response');
     $http('POST',$id,1,$rsvpKey,409,'{"message":"Distinto","consent_ok":true}',$rsvpHeaders,'1');
     $http('GET',$id,1,$rsvpKey,422,'',[],'0');
     $count=static fn(string $table):int=>(int)$db->query('SELECT COUNT(*) FROM '.$table)->fetchColumn();
@@ -115,13 +138,13 @@ try {
         throw new RuntimeException('missing rejection '.$error);
     };
     $submit=static fn(?int $event,?string $key=null)=>brvtalFormsSubmit($db,$config,$id,1,$key??$rsvpKey,$payload,$event);
-    foreach ([4,5,6,7,99,null] as $event) $expect(fn()=>$submit($event),'FORM_INTENT_CONFLICT');
+    foreach ([4,5,6,7,8,9,10,11,99,null] as $event) $expect(fn()=>$submit($event),'FORM_INTENT_CONFLICT');
     $disabled=$config; $disabled['forms']['rsvp_fixture']=false;
     $expect(fn()=>brvtalFormsSubmit($db,$disabled,$id,1,$rsvpKey,$payload,1),'FORM_CAPTURE_UNAVAILABLE');
     $expect(fn()=>$submit(1,str_repeat('7',32)),'FORM_RSVP_FULL');
     submitCheck($count('event_rsvp_entries')===1&&$count('form_entries')===3&&$count('form_notification_intents')===3,'full, replay and bypass preserve counts');
     // Same form/key, separate event, separate digest and association.
-    $submit(3); $submit(3);
+    $submit(3); $submit(3); // Public event remains independently receivable.
     submitCheck($count('event_rsvp_entries')===2,'shared form isolated by event');
     $db->exec("CREATE TRIGGER rsvp_fail BEFORE INSERT ON event_rsvp_entries FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'");
     try {$submit(3,str_repeat('6',32));throw new RuntimeException('expected association rollback');} catch(PDOException) {}
@@ -148,6 +171,7 @@ try {
     $http('POST',$id,1,$intent,409,$payload,$h);
     $limited=false;for($i=0;$i<40;$i++){ $rate=brvtalFormsRate($config,$id,$root.'/burst.json',1800000000);if(!$rate['allowed']){$limited=true;submitCheck($rate['retry_after']>0,'rate retry');break;} }
     submitCheck($limited&&!brvtalFormsCaptureEnabled([]),'burst and default off');
+    echo "BRVTAL_RSVP_UNLISTED_PASS: HTTP challenge, receipt, replay, full, negatives, no discovery and concurrent last slot\n";
     echo "BRVTAL_MARKED_DATABASE_PASS: forms-public-submit.php\n";
 } finally {
     if(is_resource($proc)){proc_terminate($proc);proc_close($proc);}
