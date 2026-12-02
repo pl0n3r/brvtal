@@ -212,6 +212,13 @@ $mesaIntent = ['lines'=>[['ticket_type_id'=>11,'quantity'=>2],['ticket_type_id'=
 $db->exec("UPDATE event_ticket_types SET price=price+10000 WHERE event_id=1");
 $offers = brvtal_public_ticket_checkout_offers($db,1);
 cartAssert(!in_array(12, array_column($offers['offers'] ?? [], 'id'), true), 'last Mesa held: no public capacity');
+cartAssert(array_key_exists('max_per_buyer', $offers) && $offers['max_per_buyer'] === null,
+    'unconfigured event limit stays null');
+foreach ($offers['offers'] as $offer) {
+    cartAssert(array_key_exists('min_per_order', $offer) && $offer['min_per_order'] === null
+        && array_key_exists('max_per_order', $offer) && $offer['max_per_order'] === null,
+        'unconfigured type limits stay null');
+}
 $readRows = (static fn(): array => array_map(static fn($table) => $db->query("SELECT * FROM $table ORDER BY id")->fetchAll(),
     ['ticket_orders','ticket_inventory_holds','ticket_payment_attempts']));
 $beforeRead = $readRows();
@@ -289,6 +296,12 @@ foreach ([[30,3,'General',25000],[31,3,'VIP',60000]] as $row) {
 $db->exec("INSERT INTO ticket_inventory_events VALUES (3,20)");
 $db->exec("INSERT INTO ticket_inventory_types VALUES (30,3,10,0),(31,3,10,0)");
 $db->exec("UPDATE event_ticket_types SET min_per_order=2,max_per_order=3 WHERE id=30");
+$publicLimits = brvtal_public_ticket_checkout_offers($db,3);
+$byType = array_column($publicLimits['offers'] ?? [], null, 'id');
+cartAssert($publicLimits['max_per_buyer'] === 3 && $byType[30]['min_per_order'] === 2
+    && $byType[30]['max_per_order'] === 3 && $byType[31]['min_per_order'] === null
+    && $byType[31]['max_per_order'] === null, 'public configuration only, per event and type');
+cartAssert($byType[30]['available'] === 10, 'stock projection remains independent of buyer limits');
 $db->exec("INSERT INTO ticket_buyers(id,status,email) VALUES
     (21,'guest',' Limit@Example.test '),(22,'guest','limit@example.test'),
     (23,'guest','other@example.test')");
@@ -470,6 +483,15 @@ cartRejects(fn()=>brvtal_public_ticket_checkout_prepare($db,5,7,array_replace($s
     ['quantity'=>15,'idempotency_key'=>str_repeat('ref-fail-',3)])),'failed attributed checkout');
 cartAssert((int)$db->query('SELECT COUNT(*) FROM ticket_orders WHERE event_id=5')->fetchColumn()===$beforeRefOrders,
     'failed hold rolls back order and attribution');
+
+// Disposable schema only: an older deployment without the additive columns still sells.
+$db->exec('ALTER TABLE event_ticket_types DROP COLUMN min_per_order, DROP COLUMN max_per_order');
+$db->exec('ALTER TABLE events DROP COLUMN max_per_buyer');
+$legacy = brvtal_public_ticket_checkout_offers($db,3);
+cartAssert(!empty($legacy['offers']) && array_key_exists('max_per_buyer', $legacy)
+    && $legacy['max_per_buyer'] === null, 'legacy schema remains available');
+cartAssert(array_key_exists('max_per_order', $legacy['offers'][0])
+    && $legacy['offers'][0]['max_per_order'] === null, 'legacy type limit stays null');
 
 echo "BRVTAL_MARKED_DATABASE_PASS: ticketing-checkout-cart.php\n";
 

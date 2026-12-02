@@ -1,0 +1,73 @@
+name: BRVTAL 2181 checkout limits visual evidence
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - '.github/workflows/issue-2181-visual-evidence.yml'
+      - 'js/public-ticket-checkout.js'
+      - 'css/public-ticket-checkout.css'
+      - 'config/public_page.php'
+      - 'tests/e2e/public-ticket-checkout.spec.mjs'
+permissions:
+  contents: read
+jobs:
+  checkout-limits-visual:
+    if: github.repository == 'pl0n3r/brvtal' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'work/issue-2181'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base-source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head-source
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        with:
+          php-version: '8.5'
+          coverage: none
+      - name: Render exact revisions with synthetic checkout data
+        working-directory: head-source
+        run: |
+          set -euo pipefail
+          test "$(git -C ../base-source rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          python3 scripts/ci_self_audit.py
+          npm install --ignore-scripts --no-save --package-lock=false --no-audit --no-fund @playwright/test@1.63.0
+          npx --no-install playwright install --with-deps chromium
+          BRVTAL_CHECKOUT_BASELINE="$GITHUB_WORKSPACE/base-source" BRVTAL_CHECKOUT_VISUAL_DIR="$GITHUB_WORKSPACE/checkout-evidence" \
+            npx --no-install playwright test tests/e2e/public-ticket-checkout.spec.mjs --project=chromium --workers=1 --grep '#2181'
+      - name: Verify capture identities and dimensions
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, struct
+          from pathlib import Path
+          root = Path('checkout-evidence')
+          images = {}
+          for width in (390, 1440):
+              for stage in ('before', 'after'):
+                  name = f'{stage}-{width}.png'
+                  data = (root / name).read_bytes()
+                  assert data[:8] == b'\x89PNG\r\n\x1a\n'
+                  w, h = struct.unpack('>II', data[16:24])
+                  assert w == width and h >= 900
+                  images[name] = {'width': w, 'height': h, 'sha256': hashlib.sha256(data).hexdigest()}
+              assert images[f'before-{width}.png']['sha256'] != images[f'after-{width}.png']['sha256']
+          (root / 'manifest.json').write_text(json.dumps({'base_sha': os.environ['BASE_SHA'],
+              'head_sha': os.environ['HEAD_SHA'], 'synthetic': True, 'captures': images}, indent=2) + '\n')
+          PY
+      - name: Attach exact-source visual evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: brvtal-2181-checkout-limits-${{ github.event.pull_request.head.sha }}
+          path: checkout-evidence/
+          if-no-files-found: error
+          retention-days: 14
