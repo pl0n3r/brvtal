@@ -185,3 +185,12 @@ $courtesyReceipt='BRVTAL courtesy admin read MariaDB PASS.';
 t18Assert(is_string($courtesyOutput)
     && in_array($courtesyReceipt,preg_split('/\R/',trim($courtesyOutput))?:[],true),'courtesy MariaDB receipt required');
 echo $courtesyReceipt."\n";
+
+// #2132: require the isolated attendee fixture receipt, not a zero-exit skip.
+$attendeeProcess=proc_open([PHP_BINARY,__DIR__.'/ticketing-attendees.php'],
+    [0=>STDIN,1=>['pipe','w'],2=>STDERR],$attendeePipes);
+t18Assert(is_resource($attendeeProcess),'attendee fixture started');
+$attendeeOutput=stream_get_contents($attendeePipes[1]); fclose($attendeePipes[1]);
+t18Assert(proc_close($attendeeProcess)===0&&in_array('BRVTAL attendee read MariaDB PASS.',
+    preg_split('/\R/',trim((string)$attendeeOutput))?:[],true),'attendee MariaDB receipt required');
+echo $attendeeOutput;
