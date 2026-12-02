@@ -16,7 +16,8 @@ t29($template['marketing'] && !$template['sent'] && !$template['restore_hold'],
 if (getenv('BRVTAL_INTEGRATION_TESTS')!=='1') {echo "T29 types OK; MariaDB skipped.\n";exit(0);}
 $base=(string)getenv('BRVTAL_TEST_DB_NAME');
 t29((bool)preg_match('/^brvtal_test[a-zA-Z0-9_]*$/D',$base),'disposable namespace');
-$name=$base.'_t29_'.bin2hex(random_bytes(4));
+$name=$base.'_recovery_consent_'.bin2hex(random_bytes(4));
+putenv('BRVTAL_RECOVERY_CONSENT_FIXTURE=1');
 $dsn='mysql:host='.(getenv('BRVTAL_TEST_DB_HOST')?:'127.0.0.1')
     .';port='.(getenv('BRVTAL_TEST_DB_PORT')?:3306).';charset=utf8mb4';
 $opts=[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC,
@@ -27,7 +28,8 @@ $root->exec('CREATE DATABASE '.$name.' CHARACTER SET utf8mb4');
 try {
     $db=new PDO($dsn.';dbname='.$name,(string)(getenv('BRVTAL_TEST_DB_USER')?:'root'),
         (string)(getenv('BRVTAL_TEST_DB_PASS')?:''),$opts);
-    $db->exec('CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,title VARCHAR(160),slug VARCHAR(100))');
+    $db->exec('CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,title VARCHAR(160),slug VARCHAR(100),
+        status VARCHAR(32),event_date DATETIME,published_at DATETIME NULL) ENGINE=InnoDB');
     $db->exec('CREATE TABLE ticket_buyers (id BIGINT UNSIGNED PRIMARY KEY,
         status VARCHAR(16),email_verified_at DATETIME(6))');
     $db->exec('CREATE TABLE ticket_orders (id BIGINT UNSIGNED PRIMARY KEY,buyer_id BIGINT UNSIGNED,
@@ -39,7 +41,8 @@ try {
     $ddl=preg_replace('/^\s*--[^\n]*$/m','',
         (string)file_get_contents(__DIR__.'/../../database/migration_ticketing_recovery_01.sql'));
     foreach (array_filter(array_map(trim(...),explode(';',(string)$ddl))) as $sql) $db->exec($sql);
-    $db->exec("INSERT INTO events VALUES (6,'Rave test','prueba')");
+    $db->exec((string)file_get_contents(__DIR__.'/../../database/migration_zz_ticketing_recovery_consent_01.sql'));
+    $db->exec("INSERT INTO events VALUES (6,'Rave test','prueba','published',DATE_ADD(UTC_TIMESTAMP(),INTERVAL 30 DAY),NULL)");
     $db->exec("INSERT INTO ticket_buyers VALUES
         (3,'active','2026-11-20'),(4,'active','2026-11-20')");
     $db->exec("INSERT INTO ticket_orders VALUES
@@ -48,7 +51,11 @@ try {
         (93,3,6,'paid',DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 3 DAY))");
     $db->exec("INSERT INTO ticket_order_items VALUES (1,91,7,2),(2,92,7,1),(3,93,7,1)");
     $db->exec("INSERT INTO ticket_recovery_consents VALUES
-        (3,6,'marketing-v1',UTC_TIMESTAMP(6),NULL,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 30 DAY))");
+        (4,6,'marketing-v1',UTC_TIMESTAMP(6),NULL,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 30 DAY))");
+    $grant = static fn(?int $after=null): ?int => BrvtalRecoveryConsentFixture::grant($db,3,6,true,
+        BrvtalRecoveryConsentFixture::policy()['version'],'account',$after);
+    $firstGrant=$grant();
+    t29($firstGrant!==null,'service grant required');
     $db->exec("INSERT INTO ticket_payment_attempts VALUES (1,91,'pending'),(2,93,'approved')");
     $db->exec("INSERT INTO ticket_orders VALUES (94,3,6,'pending',DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 DAY))");
     $db->exec("INSERT INTO ticket_orders VALUES (95,3,6,'pending',DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 3 DAY))");
@@ -92,7 +99,7 @@ try {
         ['idempotency_key'=>str_repeat('b',32)]))['reason']==='frequency_limit','debounce');
     t29(brvtalRecoveryPlan($db,7,'superadmin',array_merge($input,
         ['order_id'=>92,'idempotency_key'=>str_repeat('c',32)]))['reason']==='consent_unavailable',
-        'terms alone never grant marketing');
+        'legacy projection alone never grants marketing');
     t29(brvtalRecoveryPlan($db,7,'superadmin',array_merge($input,
         ['order_id'=>93,'idempotency_key'=>str_repeat('d',32)]))['reason']==='order_terminal',
         'paid never targeted');
@@ -103,6 +110,10 @@ try {
         ['order_id'=>95,'idempotency_key'=>str_repeat('g',32)]))['reason']==='payment_confirmed',
         'server-approved payment blocks recovery even when order state is still pending');
     t29(count(brvtalRecoveryMetrics($db))===1,'aggregate eligible only');
+    $db->exec("UPDATE ticket_recovery_consents SET expires_at_utc=DATE_ADD(expires_at_utc,INTERVAL 1 DAY) WHERE buyer_id=3");
+    t29(brvtalRecoveryPlan($db,7,'superadmin',$input)['reason']==='consent_unavailable'
+        && brvtalRecoveryMetrics($db)===[],'discordant projection cannot authorize');
+    $db->exec("UPDATE ticket_recovery_consents SET expires_at_utc=DATE_SUB(expires_at_utc,INTERVAL 1 DAY) WHERE buyer_id=3");
     $ready=['mode'=>'live','ready'=>true];
     // No new marketing sends from a normal deploy: explicit opt-in gate required.
     putenv('BRVTAL_RECOVERY_ENABLED');
@@ -154,7 +165,11 @@ try {
     t29(!brvtalRecoveryBuyerWithdraw($db,3,999),'absent consent cannot be created');
     t29(brvtalRecoveryBuyerPreferences($db,4)===null,'cannot supply another buyer');
     $_SESSION=['buyer_id'=>4];
-    t29(brvtalRecoveryBuyerPreferences($db,4)===[]&&!brvtalRecoveryBuyerWithdraw($db,4,6),'foreign consent hidden');
+    t29(brvtalRecoveryBuyerPreferences($db,4)===[['event_id'=>6,'event_title'=>'Rave test','state'=>'unavailable']]
+        && !brvtalRecoveryBuyerWithdraw($db,4,999),'legacy is unavailable; foreign scope hidden');
+    t29(brvtalRecoveryBuyerWithdraw($db,4,6)&&brvtalRecoveryBuyerPreferences($db,4)[0]['state']==='revoked'
+        && !(int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consent_grants WHERE buyer_id=4')->fetchColumn(),
+        'legacy withdrawal creates no grant');
     foreach ([5,6,7] as $denied) {
         $_SESSION=['buyer_id'=>$denied];
         t29(brvtalRecoveryBuyerPreferences($db,$denied)===null
@@ -168,7 +183,9 @@ try {
     t29(brvtalRecoveryBuyerWithdraw($db,3,6)
         && $db->query('SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=3 AND event_id=6')->fetchColumn()===$revoked
         && brvtalRecoveryBuyerPreferences($db,3)[0]['state']==='revoked','idempotent replay');
-    t29((int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consents')->fetchColumn()===1,'no consent creation');
+    t29((int)$db->query('SELECT COUNT(*) FROM ticket_recovery_consents')->fetchColumn()===2
+        && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consent_grants WHERE id=$firstGrant")->fetchColumn()===$revoked,
+        'withdrawal and replay synchronize ledger, no consent creation');
     $db->exec('DELETE FROM ticket_buyers WHERE id IN (5,6,7)');
     putenv('BRVTAL_RECOVERY_PREFERENCES_FIXTURE');
     t29(brvtalRecoveryBuyerPreferences($db,3)===null,'fixture switch defaults off');
@@ -232,8 +249,11 @@ try {
     t29((string)$db->query("SELECT delivery_state FROM ticket_mail_history WHERE outbox_id=$eventId")
         ->fetchColumn()==='accepted','transactional receipt linked');
 
-    $freshOrder = static function (int $id) use ($db,$input,$ready): int {
-        $db->exec("UPDATE ticket_recovery_consents SET revoked_at_utc=NULL WHERE buyer_id=3 AND event_id=6");
+    $freshOrder = static function (int $id) use ($db,$input,$ready,$grant): int {
+        if (!BrvtalRecoveryConsentFixture::read($db,3,6)) {
+            $after=BrvtalRecoveryConsentFixture::inactiveGeneration($db,3,6);
+            t29($after!==null && $grant($after)!==null,'new affirmative generation');
+        }
         $db->exec("INSERT INTO ticket_orders (id,buyer_id,event_id,status,expires_at_utc,created_at_utc,public_id)
             VALUES ($id,3,6,'pending',DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 4 MINUTE),
                 DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 6 MINUTE),UNHEX(LPAD(HEX($id),32,'0')))");
@@ -242,7 +262,7 @@ try {
         return $result['mail_id'];
     };
     $cases = [
-        101=>['consent_unavailable',"UPDATE ticket_recovery_consents SET revoked_at_utc=UTC_TIMESTAMP(6) WHERE buyer_id=3"],
+        101=>['consent_unavailable',null],
         102=>['payment_confirmed',"INSERT INTO ticket_payment_attempts (id,order_id,status) VALUES (102,102,'approved')"],
         103=>['order_not_pending',"UPDATE ticket_orders SET status='cancelled' WHERE id=103"],
         104=>['checkout_expired',"UPDATE ticket_orders SET expires_at_utc=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 SECOND) WHERE id=104"],
@@ -255,7 +275,8 @@ try {
             brvtal_mail_history_record($db,$id,['order_id'=>101,'buyer_id'=>3,'event_id'=>6,
                 'template_key'=>'reminder','actor_kind'=>'admin']);
         }
-        $db->exec($change);
+        if ($change===null) t29(brvtalRecoveryOptOut($db,3,6),'service revocation');
+        else $db->exec($change);
         if ($orderId===101) {
             $cycle = brvtal_ticket_mail_worker_cycle(
                 static fn()=>['pdo'=>$db,'gate'=>['mail'=>'ready','issue'=>'ready']],
@@ -274,24 +295,42 @@ try {
     t29((string)$db->query("SELECT status FROM ticket_payment_attempts WHERE id=102")->fetchColumn()==='approved',
         'worker does not change Wompi attempt');
 
-    // A retry after a potentially accepted request is not proof of suppression.
-    $retryId = $freshOrder(106);
-    $retryTransport = static function () use (&$calls): array {
-        ++$calls;
-        return ['status'=>503,'body'=>'{}'];
-    };
-    t29(brvtal_ticket_mail_deliver_one($db,$retryTransport)==='retry' && $calls===2,'first attempt reached transport');
-    $db->exec("UPDATE ticket_mail_outbox SET next_attempt_at=UTC_TIMESTAMP() WHERE id=$retryId");
-    brvtalRecoveryOptOut($db,3,6);
+    // No generation envelope: even a re-consent cannot authorize an old job.
+    $oldId=$freshOrder(106);
+    t29(brvtalRecoveryOptOut($db,3,6),'withdraw generation before dispatch');
+    $after=BrvtalRecoveryConsentFixture::inactiveGeneration($db,3,6);
+    t29($grant($after)!==null,'new affirmative action');
+    t29(brvtalRecoveryMetrics($db)===[],'old preview is not current after reconsent');
+    t29(brvtal_ticket_mail_deliver_one($db,$transport)==='suppressed','old job is unbound');
+    $expectMail($oldId,'suppressed','recovery_generation_unbound');
+    t29($calls===1&&!brvtal_ticket_mail_redrive($db,$oldId),'no commercial transport or redrive');
+    // Historical prior attempt with unknown outcome must stay uncertain, not suppressed.
+    $retryId=$freshOrder(111);
+    $db->exec("UPDATE ticket_mail_outbox SET state='retry',attempts=1,first_attempt_at=UTC_TIMESTAMP(),
+        next_attempt_at=UTC_TIMESTAMP() WHERE id=$retryId");
+    t29(brvtalRecoveryOptOut($db,3,6),'withdraw before historical retry');
     t29(brvtal_ticket_mail_deliver_one($db,$transport)==='uncertain','retry after optout stays uncertain');
     $expectMail($retryId,'uncertain','receipt_unknown');
-    t29($calls===2 && !brvtal_ticket_mail_redrive($db,$retryId),'no repeat request or manual redrive');
+    t29($calls===1&&!brvtal_ticket_mail_redrive($db,$retryId),'no repeat request or manual redrive');
 
+    // Preserve real provider-boundary tests on scoped transactional reminders, not commercial mail.
+    $transactional = static function (int $id) use ($db,$event): int {
+        $db->exec("INSERT INTO ticket_orders (id,buyer_id,event_id,status,expires_at_utc,public_id)
+            VALUES ($id,3,6,'paid',DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 DAY),UNHEX(LPAD(HEX($id),32,'0')))");
+        $db->exec("INSERT INTO ticket_payment_attempts VALUES ($id,$id,'approved','wompi','fixture-$id')");
+        $db->exec("INSERT INTO ticket_payment_webhook_events VALUES ($id,'fixture-$id','APPROVED')");
+        $db->exec("INSERT INTO ticket_issue_outbox VALUES ($id,$id,'done')");
+        $db->exec("INSERT INTO ticket_order_items VALUES ($id,$id,7,1)");
+        $db->exec("INSERT INTO ticket_entries VALUES ($id,$id,'issued')");
+        $db->beginTransaction();
+        $mail=brvtal_ticket_mail_queue_order($db,$id,'reminder','fixture3@brvtal.invalid',$event);
+        $db->commit();
+        return $mail;
+    };
     // Two connections: consent revocation after authorization cannot revoke an
     // already started call. No transaction is held across the external boundary.
-    $raceId = $freshOrder(107);
-    brvtal_mail_history_record($db,$raceId,['order_id'=>107,'buyer_id'=>3,'event_id'=>6,
-        'template_key'=>'reminder','actor_kind'=>'admin']);
+    $raceId = $transactional(107);
+    t29($grant(BrvtalRecoveryConsentFixture::inactiveGeneration($db,3,6))!==null,'grant before unrelated transactional send');
     $second = new PDO($dsn.';dbname='.$name,(string)(getenv('BRVTAL_TEST_DB_USER')?:'root'),
         (string)(getenv('BRVTAL_TEST_DB_PASS')?:''),$opts);
     $second->exec('SET innodb_lock_wait_timeout=1');
@@ -306,7 +345,7 @@ try {
     t29(brvtal_ticket_mail_deliver_one($db,$raceTransport)==='accepted','in-flight receipt not mislabeled suppressed');
     t29((string)$db->query("SELECT delivery_state FROM ticket_mail_history WHERE outbox_id=$raceId")
         ->fetchColumn()==='delivered','early webhook reconciled after receipt');
-    t29(brvtal_ticket_mail_deliver_one($second,$transport)==='idle' && $calls===2,'no second transport');
+    t29(brvtal_ticket_mail_deliver_one($second,$transport)==='idle' && $calls===1,'no second transport');
 
     // Existing provider evidence is never overridden, even if consent is valid.
     $receiptId = $freshOrder(108);
@@ -317,10 +356,10 @@ try {
     t29(brvtal_ticket_mail_deliver_one($db,$transport)==='uncertain','contradictory receipt prevents transport');
     $expectMail($receiptId,'uncertain','receipt_unknown');
     t29((string)$db->query("SELECT delivery_state FROM ticket_mail_history WHERE outbox_id=$receiptId")
-        ->fetchColumn()==='delivered' && $calls===2,'prior receipt preserved, no duplicate transport');
+        ->fetchColumn()==='delivered' && $calls===1,'prior receipt preserved, no duplicate transport');
 
     // A 4xx after a retryable 5xx does not erase the first unknown outcome.
-    $rejectedId = $freshOrder(109);
+    $rejectedId = $transactional(109);
     $rejectCalls = 0;
     $retryThenReject = static function () use (&$rejectCalls): array {
         return ['status'=>++$rejectCalls===1 ? 503 : 400,'body'=>'{}'];
@@ -343,6 +382,8 @@ try {
         ->fetchColumn()===2,'legacy fencing generation retained');
 
     putenv('BRVTAL_INTEGRATION_TESTS=0');
+    t29(brvtalRecoverySend($db,7,'superadmin',$input,$ready)['reason']==='recovery_disabled',
+        'legacy enable flag cannot activate commercial producer outside fixture');
     try {brvtalRecoveryPlan($db,7,'superadmin',$input);throw new RuntimeException('real mode');}
     catch (DomainException $e) {t29($e->getMessage()==='SYNTHETIC_ONLY','real mode blocked');}
     putenv('BRVTAL_RECOVERY_ENABLED');

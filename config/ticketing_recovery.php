@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/ticketing_staff_permissions.php';
 require_once __DIR__ . '/ticketing_mail_mode.php';
+require_once __DIR__ . '/ticketing_recovery_consent.php';
 
 /** Share one verified, read-only staff-role lookup across view and JSON controller. */
 function brvtalRecoveryAdminIdentity(PDO $db): array
@@ -19,9 +20,7 @@ function brvtalRecoveryAdminIdentity(PDO $db): array
 
 /** T29: explicit marketing opt-in, separate from terms/transactional mail. */
 function brvtalRecoverySynthetic(PDO $db): bool {
-    if (getenv('BRVTAL_INTEGRATION_TESTS') !== '1') return false;
-    return preg_match('/^brvtal_test[a-zA-Z0-9_]*$/D',
-        (string)$db->query('SELECT DATABASE()')->fetchColumn()) === 1;
+    return BrvtalRecoveryConsentFixture::allowed($db);
 }
 function brvtalRecoveryInput(array $value): array {
     if (array_diff(array_keys($value), ['order_id','campaign','idempotency_key'])
@@ -54,32 +53,17 @@ function brvtalRecoveryPlan(PDO $db, int $actor, string $role, array $input): ar
     if (!brvtalRecoverySynthetic($db)) throw new DomainException('SYNTHETIC_ONLY');
     $db->beginTransaction();
     try {
-        $nowUtc = new DateTimeImmutable('now', new DateTimeZone('UTC'))->format('Y-m-d H:i:s.u');
         $db->exec('DELETE FROM ticket_recovery_previews WHERE retention_until_utc<=UTC_TIMESTAMP(6)');
-        $q = $db->prepare('SELECT o.id,o.buyer_id,o.event_id,o.status,o.expires_at_utc,
-            b.status AS buyer_status,b.email_verified_at,
-            c.policy_version,c.consented_at_utc,c.revoked_at_utc,c.expires_at_utc AS consent_expires,
-            e.title AS event_title,e.slug AS event_slug
-            FROM ticket_orders o JOIN ticket_buyers b ON b.id=o.buyer_id
-            JOIN events e ON e.id=o.event_id
-            LEFT JOIN ticket_recovery_consents c ON c.buyer_id=o.buyer_id AND c.event_id=o.event_id
-            WHERE o.id=? FOR UPDATE');
-        $q->execute([$input['order_id']]);
-        $row = $q->fetch(PDO::FETCH_ASSOC);
+        $row = brvtalRecoveryLockedOrder($db, $input['order_id']);
         $suppressed = static function (string $reason) use ($db): array {
             $db->commit();
             return ['state'=>'suppressed','reason'=>$reason,'queued'=>false,'sent'=>false];
         };
         if (!$row || !in_array($row['status'], ['draft','pending'], true)) return $suppressed('order_terminal');
-        if ($row['buyer_status'] !== 'active' || empty($row['email_verified_at'])
-            || !is_string($row['policy_version'])
-            || !preg_match('/^marketing-[a-z0-9._-]{1,30}$/D', $row['policy_version'])
-            || empty($row['consented_at_utc'])
-            || (string)$row['consented_at_utc'] > $nowUtc
-            || !empty($row['revoked_at_utc'])
-            || (string)$row['consent_expires'] <= $nowUtc) {
+        if ($row['grant'] === null) {
             return $suppressed('consent_unavailable');
         }
+        $nowUtc = (string)$db->query('SELECT UTC_TIMESTAMP(6)')->fetchColumn();
         if (empty($row['expires_at_utc'])
             || (string)$row['expires_at_utc'] <= $nowUtc) return $suppressed('checkout_expired');
         $payment = $db->prepare("SELECT status FROM ticket_payment_attempts
@@ -95,7 +79,7 @@ function brvtalRecoveryPlan(PDO $db, int $actor, string $role, array $input): ar
         $selection = $items->fetchAll(PDO::FETCH_ASSOC);
         if ($selection === []) return $suppressed('selection_unavailable');
         $idempotency = hash('sha256', $actor . ':' . $input['idempotency_key']);
-        $lookup = $db->prepare('SELECT order_id,campaign_key,stage FROM ticket_recovery_previews
+        $lookup = $db->prepare('SELECT order_id,campaign_key,stage,created_at_utc FROM ticket_recovery_previews
             WHERE request_hash=? FOR UPDATE');
         $lookup->execute([$idempotency]);
         $previous = $lookup->fetch(PDO::FETCH_ASSOC);
@@ -103,6 +87,9 @@ function brvtalRecoveryPlan(PDO $db, int $actor, string $role, array $input): ar
             if ((int)$previous['order_id'] !== $input['order_id']
                 || $previous['campaign_key'] !== $input['campaign'])
                 throw new DomainException('RECOVERY_KEY_CONFLICT');
+            if ($previous['created_at_utc'] < $row['grant']['consented_at_utc']) {
+                return $suppressed('consent_unavailable');
+            }
             $db->commit();
             return ['state'=>'planned','replayed'=>true,'queued'=>false,'sent'=>false,
                 'stage'=>$previous['stage'],'restore_hold'=>false];
@@ -129,33 +116,73 @@ function brvtalRecoveryPlan(PDO $db, int $actor, string $role, array $input): ar
         throw $e;
     }
 }
-/** Aggregate only eligible *current* attempts, never paid, refunded, opted-out. */
+/** Service reads own their transaction; a legacy/discrepant projection never authorizes. */
+function brvtalRecoveryReadGrant(PDO $db, int $buyer, int $event): ?array
+{
+    try {
+        return BrvtalRecoveryConsentFixture::read($db, $buyer, $event);
+    } catch (DomainException) {
+        return null;
+    }
+}
+
+/** Aggregate only current generation previews, not historical or unrelated orders. */
 function brvtalRecoveryMetrics(PDO $db): array {
     if (!brvtalRecoverySynthetic($db)) return brvtalRecoveryLiveMetrics($db);
-    $sql = "SELECT p.event_id,p.campaign_key,p.stage,COUNT(*) AS previews
+    $sql = "SELECT p.event_id,p.buyer_id,g.id AS grant_id,p.campaign_key,p.stage,COUNT(*) AS previews
         FROM ticket_recovery_previews p
-        JOIN ticket_orders o ON o.id=p.order_id AND o.status IN ('draft','pending')
-            AND o.expires_at_utc>UTC_TIMESTAMP(6)
-        JOIN ticket_recovery_consents c ON c.buyer_id=p.buyer_id AND c.event_id=p.event_id
-            AND c.revoked_at_utc IS NULL AND c.expires_at_utc>UTC_TIMESTAMP(6)
-            AND c.consented_at_utc<=UTC_TIMESTAMP(6) AND c.policy_version LIKE 'marketing-%'
-        JOIN ticket_buyers b ON b.id=p.buyer_id AND b.status='active'
-            AND b.email_verified_at IS NOT NULL
+        JOIN ticket_orders o ON o.id=p.order_id AND o.buyer_id=p.buyer_id AND o.event_id=p.event_id
+            AND o.status IN ('draft','pending') AND o.expires_at_utc>UTC_TIMESTAMP(6)
+        JOIN ticket_recovery_consent_grants g ON g.buyer_id=p.buyer_id AND g.event_id=p.event_id
+            AND g.active_slot=1 AND p.created_at_utc>=g.consented_at_utc
         WHERE p.retention_until_utc>UTC_TIMESTAMP(6)
           AND NOT EXISTS (SELECT 1 FROM ticket_payment_attempts a
               WHERE a.order_id=o.id AND a.status='approved')
-        GROUP BY p.event_id,p.campaign_key,p.stage ORDER BY p.event_id,p.campaign_key";
-    return $db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
-}
-/** Future authenticated buyer action may call this. Never exposed to staff. */
-function brvtalRecoveryOptOut(PDO $db, int $buyerId, int $eventId): bool {
-    if ($buyerId<1 || $eventId<1) return false;
-    $q=$db->prepare('UPDATE ticket_recovery_consents SET revoked_at_utc=UTC_TIMESTAMP(6)
-        WHERE buyer_id=? AND event_id=? AND revoked_at_utc IS NULL');
-    $q->execute([$buyerId,$eventId]);
-    return $q->rowCount()===1;
+        GROUP BY p.event_id,p.buyer_id,g.id,p.campaign_key,p.stage ORDER BY p.event_id,p.campaign_key,p.stage";
+    $rows = $db->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+    $totals = [];
+    foreach ($rows as $row) {
+        $grant = brvtalRecoveryReadGrant($db,(int)$row['buyer_id'],(int)$row['event_id']);
+        if (!$grant || (int)$grant['id'] !== (int)$row['grant_id']) continue;
+        unset($row['buyer_id'],$row['grant_id']);
+        $key = json_encode([$row['event_id'],$row['campaign_key'],$row['stage']]);
+        if (isset($totals[$key])) $totals[$key]['previews'] += $row['previews'];
+        else $totals[$key] = $row;
+    }
+    return array_values($totals);
 }
 
+/** Revoke the observed generation via the service; legacy-only opt-out never grants. */
+function brvtalRecoveryOptOut(PDO $db, int $buyerId, int $eventId): bool {
+    if ($buyerId<1 || $eventId<1 || !brvtalRecoverySynthetic($db) || $db->inTransaction()) return false;
+    $q=$db->prepare('SELECT id FROM ticket_recovery_consent_grants
+        WHERE buyer_id=? AND event_id=? ORDER BY id DESC LIMIT 1');
+    $q->execute([$buyerId,$eventId]);
+    $id=$q->fetchColumn();
+    if ($id!==false) {
+        return BrvtalRecoveryConsentFixture::revoke($db,$buyerId,$eventId,(int)$id);
+    }
+    $db->beginTransaction();
+    try {
+        $buyer=$db->prepare("SELECT id FROM ticket_buyers WHERE id=? AND status='active'
+            AND email_verified_at IS NOT NULL FOR UPDATE");
+        $buyer->execute([$buyerId]);
+        $locked=$buyer->fetchColumn();
+        $q->execute([$buyerId,$eventId]);
+        if (!$locked || $q->fetchColumn()!==false) { $db->rollBack(); return false; }
+        $legacy=$db->prepare("SELECT event_id FROM ticket_recovery_consents
+            WHERE buyer_id=? AND event_id=? AND BINARY policy_version LIKE 'marketing-%' FOR UPDATE");
+        $legacy->execute([$buyerId,$eventId]);
+        if (!$legacy->fetchColumn()) { $db->rollBack(); return false; }
+        $db->prepare('UPDATE ticket_recovery_consents SET revoked_at_utc=UTC_TIMESTAMP(6)
+            WHERE buyer_id=? AND event_id=? AND revoked_at_utc IS NULL')->execute([$buyerId,$eventId]);
+        $db->commit();
+        return true;
+    } catch (Throwable $error) {
+        if ($db->inTransaction()) $db->rollBack();
+        throw $error;
+    }
+}
 
 /** #2133: build-ahead only; legal approval and a separate activation change are required. */
 function brvtalRecoveryBuyerAllowed(PDO $db, int $buyerId, bool $lock = false): bool
@@ -173,50 +200,33 @@ function brvtalRecoveryBuyerAllowed(PDO $db, int $buyerId, bool $lock = false): 
 function brvtalRecoveryBuyerPreferences(PDO $db, int $buyerId): ?array
 {
     if (!brvtalRecoveryBuyerAllowed($db,$buyerId)) return null;
-    $q = $db->prepare("SELECT c.event_id,e.title AS event_title,
-        CASE WHEN c.revoked_at_utc IS NOT NULL THEN 'revoked'
-             WHEN c.consented_at_utc<=UTC_TIMESTAMP(6) AND c.expires_at_utc>UTC_TIMESTAMP(6)
-             THEN 'active' ELSE 'unavailable' END AS state
+    $q = $db->prepare("SELECT c.event_id,e.title AS event_title,c.revoked_at_utc
         FROM ticket_recovery_consents c JOIN events e ON e.id=c.event_id
         JOIN ticket_buyers b ON b.id=c.buyer_id AND b.status='active' AND b.email_verified_at IS NOT NULL
-        WHERE c.buyer_id=? AND BINARY c.policy_version LIKE 'marketing-%' ORDER BY c.event_id");
-    $q->execute([$buyerId]);
+        WHERE c.buyer_id=? AND (BINARY c.policy_version LIKE 'marketing-%'
+            OR BINARY c.policy_version=?) ORDER BY c.event_id");
+    $q->execute([$buyerId,BrvtalRecoveryConsentFixture::policy()['version']]);
     return array_map(static fn(array $row): array => [
-        'event_id'=>(int)$row['event_id'],'event_title'=>(string)$row['event_title'],'state'=>$row['state'],
+        'event_id'=>(int)$row['event_id'],'event_title'=>(string)$row['event_title'],
+        'state'=>$row['revoked_at_utc']!==null?'revoked':
+            (brvtalRecoveryReadGrant($db,$buyerId,(int)$row['event_id'])?'active':'unavailable'),
     ],$q->fetchAll(PDO::FETCH_ASSOC));
 }
 
-/** Existing consent only, same result on replay; lock identity before changing the consent. */
+/** Session scope is checked here; the service revalidates and locks active identity. */
 function brvtalRecoveryBuyerWithdraw(PDO $db, int $buyerId, int $eventId): bool
 {
-    if ($eventId < 1 || !brvtalRecoveryBuyerAllowed($db,$buyerId)) return false;
-    $db->beginTransaction();
-    try {
-        if (!brvtalRecoveryBuyerAllowed($db,$buyerId,true)) {
-            $db->rollBack();
-            return false;
-        }
-        $q=$db->prepare("SELECT event_id FROM ticket_recovery_consents
-            WHERE buyer_id=? AND event_id=? AND BINARY policy_version LIKE 'marketing-%' FOR UPDATE");
-        $q->execute([$buyerId,$eventId]);
-        if ($q->fetchColumn() === false) {
-            $db->rollBack();
-            return false;
-        }
-        brvtalRecoveryOptOut($db,$buyerId,$eventId);
-        $db->commit();
-        return true;
-    } catch (Throwable $error) {
-        if ($db->inTransaction()) $db->rollBack();
-        throw $error;
-    }
+    return $eventId>0 && brvtalRecoveryBuyerAllowed($db,$buyerId)
+        && brvtalRecoveryOptOut($db,$buyerId,$eventId);
 }
 
 /** #1983: one marketing reminder per order, queued only by authorized staff. */
 /** New commercial flow stays disabled after source deploy until deliberately enabled. */
 function brvtalRecoveryEnabled(): bool
 {
-    return getenv('BRVTAL_RECOVERY_ENABLED') === '1';
+    return getenv('BRVTAL_RECOVERY_ENABLED') === '1'
+        && getenv('BRVTAL_INTEGRATION_TESTS') === '1'
+        && getenv('BRVTAL_RECOVERY_CONSENT_FIXTURE') === '1';
 }
 
 function brvtalRecoveryWindow(): array
@@ -267,19 +277,64 @@ function brvtalRecoveryReminder(string $event, string $token): array
 }
 
 
-/** The producer and pre-transport gate use the same locked order/consent snapshot. */
+/**
+ * Locked snapshot for callers already in a transaction (including the mail worker).
+ * The service owns standalone transactions; never nest it or infer a grant from a projection.
+ */
+function brvtalRecoveryLockedGrant(PDO $db, array $order): ?array
+{
+    if ($order['buyer_status'] !== 'active' || !$order['email_verified_at']) return null;
+    $q=$db->prepare('SELECT g.* FROM ticket_recovery_consent_grants g
+        WHERE g.buyer_id=? AND g.event_id=? ORDER BY g.id DESC LIMIT 1 FOR UPDATE');
+    $scope=[$order['buyer_id'],$order['event_id']];
+    $q->execute($scope);
+    $grant=$q->fetch(PDO::FETCH_ASSOC);
+    if (!$grant || (int)$grant['active_slot']!==1
+        || $grant['policy_version']!==BrvtalRecoveryConsentFixture::policy()['version']
+        || !in_array($grant['origin'],['checkout','account'],true)
+        || $grant['revoked_at_utc']!==null) return null;
+    $q=$db->prepare('SELECT policy_version,consented_at_utc,expires_at_utc,revoked_at_utc
+        FROM ticket_recovery_consents WHERE buyer_id=? AND event_id=? FOR UPDATE');
+    $q->execute($scope);
+    $projection=$q->fetch(PDO::FETCH_ASSOC);
+    if (!$projection) return null;
+    foreach ($projection as $field=>$value) if ($grant[$field]!==$value) return null;
+    $now=(string)$db->query('SELECT UTC_TIMESTAMP(6)')->fetchColumn();
+    if ($grant['consented_at_utc']>$now || $grant['expires_at_utc']<=$now
+        || $grant['expires_at_utc']<=$grant['consented_at_utc']) return null;
+    $clock=new DateTimeImmutable($now,new DateTimeZone('UTC'));
+    $zone=new DateTimeZone('America/Bogota');
+    $event=['status'=>$order['event_status'],'event_date'=>$order['event_date'],'published_at'=>$order['published_at']];
+    if (strtolower(trim((string)$event['status']))==='sold_out' || empty($event['event_date'])) return null;
+    foreach (['event_date','published_at'] as $field) {
+        if ($field==='published_at' && $event[$field]===null) continue;
+        $date=DateTimeImmutable::createFromFormat('!Y-m-d H:i:s',(string)$event[$field],$zone);
+        if (!$date || $date->format('Y-m-d H:i:s')!==$event[$field]
+            || ($field==='event_date' && $date<=$clock)) return null;
+        $event[$field]=$date->format(DateTimeInterface::ATOM);
+    }
+    return brvtal_public_event_allows_ticketing($event,$clock->setTimezone($zone))?$grant:null;
+}
+
+/** Keep the existing order/identity lock before consent and outbox. */
 function brvtalRecoveryLockedOrder(PDO $db, int|string $orderId): array|false
 {
-    $q = $db->prepare('SELECT o.id,o.buyer_id,o.event_id,o.status,o.created_at_utc,o.expires_at_utc,
-        LOWER(HEX(o.public_id)) AS public_token,b.email,b.status AS buyer_status,
-        b.email_verified_at,c.policy_version,c.consented_at_utc,c.revoked_at_utc,
-        c.expires_at_utc AS consent_expires,e.title AS event_title
-        FROM ticket_orders o JOIN ticket_buyers b ON b.id=o.buyer_id
-        JOIN events e ON e.id=o.event_id
-        LEFT JOIN ticket_recovery_consents c ON c.buyer_id=o.buyer_id AND c.event_id=o.event_id
-        WHERE o.id=? FOR UPDATE');
+    $q=$db->prepare('SELECT o.id,o.buyer_id,o.event_id,o.status,o.created_at_utc,o.expires_at_utc,
+        LOWER(HEX(o.public_id)) AS public_token FROM ticket_orders o WHERE o.id=? FOR UPDATE');
     $q->execute([$orderId]);
-    return $q->fetch(PDO::FETCH_ASSOC);
+    $order=$q->fetch(PDO::FETCH_ASSOC);
+    if (!$order) return false;
+    $q=$db->prepare('SELECT email,status AS buyer_status,email_verified_at FROM ticket_buyers WHERE id=? FOR UPDATE');
+    $q->execute([$order['buyer_id']]);
+    $buyer=$q->fetch(PDO::FETCH_ASSOC);
+    $q=$db->prepare('SELECT title AS event_title,slug AS event_slug,status AS event_status,event_date,published_at
+        FROM events WHERE id=?');
+    $q->execute([$order['event_id']]);
+    $event=$q->fetch(PDO::FETCH_ASSOC);
+    if (!$buyer || !$event) return false;
+    $order+=$buyer+$event;
+    $order['grant']=brvtalRecoveryLockedGrant($db,$order);
+    return $order;
 }
 
 function brvtalRecoveryEligibilityReason(PDO $db, array|false $order, int $minAge, int $maxAge): ?string
@@ -296,14 +351,7 @@ function brvtalRecoveryEligibilityReason(PDO $db, array|false $order, int $minAg
         || $created < $now->modify("-{$maxAge} minutes")) {
         return 'outside_window';
     }
-    $nowText = $now->format('Y-m-d H:i:s.u');
-    if ($order['buyer_status'] !== 'active' || !$order['email_verified_at']
-        || !filter_var($order['email'], FILTER_VALIDATE_EMAIL)
-        || !is_string($order['policy_version'])
-        || !preg_match('/^marketing-[a-z0-9._-]{1,30}$/D', $order['policy_version'])
-        || !$order['consented_at_utc'] || (string)$order['consented_at_utc'] > $nowText
-        || $order['revoked_at_utc'] !== null
-        || !$order['consent_expires'] || (string)$order['consent_expires'] <= $nowText) {
+    if ($order['grant'] === null || !filter_var($order['email'], FILTER_VALIDATE_EMAIL)) {
         return 'consent_unavailable';
     }
     $payment = $db->prepare("SELECT id FROM ticket_payment_attempts
@@ -330,15 +378,18 @@ function brvtalRecoveryDispatchReason(PDO $db, array $job, bool $historyReady): 
         $proof->execute([$job['id'], $job['message_key'], $match[1]]);
         return $proof->fetchColumn() ? null : 'legacy_reminder_undetermined';
     }
-    if (!brvtalRecoveryEnabled()) return 'recovery_disabled';
+    if (!brvtalRecoveryEnabled() || !brvtalRecoverySynthetic($db)) return 'recovery_disabled';
     [$minAge, $maxAge] = brvtalRecoveryWindow();
     if ($minAge === 0) return 'window_unavailable';
     $order = brvtalRecoveryLockedOrder($db, $match[1]);
     $reason = brvtalRecoveryEligibilityReason($db, $order, $minAge, $maxAge);
     if ($reason !== null) return $reason;
     // Never send to a stale queued address after the current buyer email changes.
-    return strcasecmp((string)$order['email'], (string)$job['recipient_email']) === 0
-        ? null : 'recovery_recipient_changed';
+    if (strcasecmp((string)$order['email'], (string)$job['recipient_email']) !== 0) {
+        return 'recovery_recipient_changed';
+    }
+    // No immutable generation envelope yet. A new grant cannot rehabilitate an old job.
+    return 'recovery_generation_unbound';
 }
 
 /** Only queue. The CLI mail worker performs delivery under existing transport gates. */
@@ -347,7 +398,7 @@ function brvtalRecoverySend(PDO $db, int $actor, string $role, array $input, ?ar
     $input = brvtalRecoveryInput($input);
     if ($actor < 1 || !brvtalTicketingCan($role, 'mail')
         || !brvtalTicketingCan($role, 'buyers')) throw new DomainException('FORBIDDEN');
-    if (!brvtalRecoveryEnabled()) {
+    if (!brvtalRecoveryEnabled() || !brvtalRecoverySynthetic($db)) {
         return ['state'=>'suppressed','reason'=>'recovery_disabled','queued'=>false];
     }
     $mode = $mailState ?? brvtal_ticket_mail_status();
