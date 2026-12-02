@@ -1,0 +1,30 @@
+<?php
+declare(strict_types=1);
+
+return [
+    "table:ticket_recovery_consent_grants",
+    "column:ticket_recovery_consent_grants.id",
+    "column:ticket_recovery_consent_grants.buyer_id",
+    "column:ticket_recovery_consent_grants.event_id",
+    "column:ticket_recovery_consent_grants.policy_version",
+    "column:ticket_recovery_consent_grants.origin",
+    "column:ticket_recovery_consent_grants.consented_at_utc",
+    "column:ticket_recovery_consent_grants.expires_at_utc",
+    "column:ticket_recovery_consent_grants.revoked_at_utc",
+    "column:ticket_recovery_consent_grants.active_slot",
+    "column-type:ticket_recovery_consent_grants.policy_version=varchar(40)",
+    "column-type:ticket_recovery_consent_grants.origin=enum('checkout','account')",
+    "column-type:ticket_recovery_consent_grants.consented_at_utc=datetime(6)",
+    "column-type:ticket_recovery_consent_grants.expires_at_utc=datetime(6)",
+    "column-type:ticket_recovery_consent_grants.revoked_at_utc=datetime(6)",
+    "column-nullable:ticket_recovery_consent_grants.revoked_at_utc",
+    "column-nullable:ticket_recovery_consent_grants.active_slot",
+    "unique-index:ticket_recovery_consent_grants.PRIMARY=id",
+    "unique-index:ticket_recovery_consent_grants.uq_recovery_grant_current=buyer_id,event_id,active_slot",
+    "index:ticket_recovery_consent_grants.idx_recovery_grant_event",
+    "fk-reference:ticket_recovery_consent_grants.fk_recovery_grant_buyer=buyer_id:ticket_buyers.id",
+    "fk-reference:ticket_recovery_consent_grants.fk_recovery_grant_event=event_id:events.id",
+    "check-constraint:ticket_recovery_consent_grants.ck_recovery_grant_slot",
+    "check-constraint:ticket_recovery_consent_grants.ck_recovery_grant_time",
+    "check-constraint:ticket_recovery_consent_grants.ck_recovery_grant_policy",
+];

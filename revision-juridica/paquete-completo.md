@@ -55,6 +55,8 @@ Estado: `documented_not_legally_approved` (sin aprobación jurídica).
 | ticket_buyer_authentication | authentication | password_hash, security_epoch, token_hash, purpose, expires_at_utc, consumed_at_utc, revoked_at_utc, session_hash, issued_epoch | ticket_buyer_authentication | review_required | review_required | ninguno_declarado | review_required |
 | ticket_mail_delivery | contact | message_key, payload_hash, related_ref, recipient_email, subject, body_text, state, attempts, first_attempt_at, next_attempt_at, locked_until, provider_message_id, last_error_code, accepted_at, created_at, updated_at | ticket_transactional_email_delivery | review_required | review_required | resend | review_required |
 | ticket_order_payment | financial | buyer_id, event_id, public_id, checkout_key_hash, status, total_cop, ticket_type_id, ticket_name_snapshot, quantity, unit_price_cop, subtotal_cop, provider, provider_reference, provider_transaction_id, gross_amount_cop, fee_amount_cop, fee_vat_cop, withheld_amount_cop, net_amount_cop, created_at_utc, updated_at_utc, payment_reference, note_text | ticket_order_payment_reconciliation | review_required | review_required | ninguno_declarado | review_required |
+| ticket_recovery_consent_grant | contact | id, buyer_id, event_id, policy_version, origin, consented_at_utc, expires_at_utc, revoked_at_utc, active_slot | event_scoped_recovery_consent_generation_history | review_required | review_required | ninguno_declarado | review_required |
+| ticket_recovery_consent_projection | contact | buyer_id, event_id, policy_version, consented_at_utc, revoked_at_utc, expires_at_utc | legacy_event_scoped_recovery_consent_projection | review_required | review_required | ninguno_declarado | review_required |
 | ticket_waitlist | contact | buyer_id, event_id, ticket_type_id, consent_version, consent_at_utc, status, unsubscribe_hash, offer_hash, offer_expires_at_utc, created_at_utc, updated_at_utc | verified_opt_in_event_ticket_waitlist_and_expiring_offers | review_required | review_required | resend | review_required |
 
 ## Autorización técnica pendiente
@@ -143,6 +145,8 @@ El canal debe contemplar solicitudes de acceso, rectificación/corrección, actu
 | ticket_buyer_authentication | authentication | password_hash, security_epoch, token_hash, purpose, expires_at_utc, consumed_at_utc, revoked_at_utc, session_hash, issued_epoch | ticket_buyer_authentication | review_required | review_required | ninguno_declarado | review_required |
 | ticket_mail_delivery | contact | message_key, payload_hash, related_ref, recipient_email, subject, body_text, state, attempts, first_attempt_at, next_attempt_at, locked_until, provider_message_id, last_error_code, accepted_at, created_at, updated_at | ticket_transactional_email_delivery | review_required | review_required | resend | review_required |
 | ticket_order_payment | financial | buyer_id, event_id, public_id, checkout_key_hash, status, total_cop, ticket_type_id, ticket_name_snapshot, quantity, unit_price_cop, subtotal_cop, provider, provider_reference, provider_transaction_id, gross_amount_cop, fee_amount_cop, fee_vat_cop, withheld_amount_cop, net_amount_cop, created_at_utc, updated_at_utc, payment_reference, note_text | ticket_order_payment_reconciliation | review_required | review_required | ninguno_declarado | review_required |
+| ticket_recovery_consent_grant | contact | id, buyer_id, event_id, policy_version, origin, consented_at_utc, expires_at_utc, revoked_at_utc, active_slot | event_scoped_recovery_consent_generation_history | review_required | review_required | ninguno_declarado | review_required |
+| ticket_recovery_consent_projection | contact | buyer_id, event_id, policy_version, consented_at_utc, revoked_at_utc, expires_at_utc | legacy_event_scoped_recovery_consent_projection | review_required | review_required | ninguno_declarado | review_required |
 | ticket_waitlist | contact | buyer_id, event_id, ticket_type_id, consent_version, consent_at_utc, status, unsubscribe_hash, offer_hash, offer_expires_at_utc, created_at_utc, updated_at_utc | verified_opt_in_event_ticket_waitlist_and_expiring_offers | review_required | review_required | resend | review_required |
 
 ## Derechos y revisión
@@ -460,6 +464,26 @@ Producto: `pl0n3r/brvtal`
 - Proveedores: ninguno_declarado
 - Retención: `review_required`
 
+## ticket_recovery_consent_grant
+
+- Categoría: `contact`
+- Campos de software: `id`, `buyer_id`, `event_id`, `policy_version`, `origin`, `consented_at_utc`, `expires_at_utc`, `revoked_at_utc`, `active_slot`
+- Finalidad: `event_scoped_recovery_consent_generation_history`
+- Base documentada: `review_required` (revisión jurídica requerida)
+- Consentimiento: `review_required`
+- Proveedores: ninguno_declarado
+- Retención: `review_required`
+
+## ticket_recovery_consent_projection
+
+- Categoría: `contact`
+- Campos de software: `buyer_id`, `event_id`, `policy_version`, `consented_at_utc`, `revoked_at_utc`, `expires_at_utc`
+- Finalidad: `legacy_event_scoped_recovery_consent_projection`
+- Base documentada: `review_required` (revisión jurídica requerida)
+- Consentimiento: `review_required`
+- Proveedores: ninguno_declarado
+- Retención: `review_required`
+
 ## ticket_waitlist
 
 - Categoría: `contact`
@@ -513,6 +537,8 @@ Producto: `pl0n3r/brvtal`
 | ticket_buyer_authentication | authentication | review_required | review_required |
 | ticket_mail_delivery | contact | review_required | review_required |
 | ticket_order_payment | financial | review_required | review_required |
+| ticket_recovery_consent_grant | contact | review_required | review_required |
+| ticket_recovery_consent_projection | contact | review_required | review_required |
 | ticket_waitlist | contact | review_required | review_required |
 
 

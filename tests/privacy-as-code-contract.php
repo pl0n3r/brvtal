@@ -87,6 +87,8 @@ $expectedIds = [
     'ticket_buyer_authentication',
     'ticket_mail_delivery',
     'ticket_order_payment',
+    'ticket_recovery_consent_grant',
+    'ticket_recovery_consent_projection',
     'ticket_waitlist',
 ];
 $actualIds = array_map(static fn(array $row): string => (string)$row['id'], $data['treatments']);
@@ -104,6 +106,18 @@ privacy_expect($marketing['category'] === 'contact'
     && $marketing['fields'] === ['id','email','consent_version','origin','granted_at_utc','revoked_at_utc','unsubscribe_hash','active_slot']
     && $marketing['providers'] === [] && $marketing['retention'] === 'review_required',
     'marketing consent is distinct, hash-only and legally unapproved');
+$recoveryGrant = privacy_treatment($data, 'ticket_recovery_consent_grant');
+privacy_expect($recoveryGrant['fields'] === ['id','buyer_id','event_id','policy_version','origin','consented_at_utc','expires_at_utc','revoked_at_utc','active_slot']
+    && $recoveryGrant['purpose'] === 'event_scoped_recovery_consent_generation_history'
+    && $recoveryGrant['providers'] === []
+    && $recoveryGrant['retention'] === 'review_required',
+    'recovery consent remains distinct and legally unapproved');
+$recoveryProjection = privacy_treatment($data, 'ticket_recovery_consent_projection');
+privacy_expect($recoveryProjection['fields'] === ['buyer_id','event_id','policy_version','consented_at_utc','revoked_at_utc','expires_at_utc']
+    && $recoveryProjection['purpose'] === 'legacy_event_scoped_recovery_consent_projection'
+    && $recoveryProjection['providers'] === []
+    && $recoveryProjection['retention'] === 'review_required',
+    'recovery consent remains distinct and legally unapproved');
 $controllerPhone = privacy_treatment($data, 'privacy_controller_contact');
 privacy_expect($controllerPhone['category'] === 'contact' && $controllerPhone['fields'] === ['phone'], 'controller phone must be mapped to its actual contact treatment');
 privacy_expect($controllerPhone['purpose'] === 'privacy_rights_contact_publication' && $controllerPhone['retention'] === 'review_required' && $controllerPhone['providers'] === [], 'public legal contact cannot inherit staff/mail delivery treatment or presume approved retention');
