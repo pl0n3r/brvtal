@@ -7,7 +7,22 @@ require_once __DIR__ . '/ticketing_stages.php';
 require_once __DIR__ . '/ticketing_waitlist.php';
 require_once __DIR__ . '/ticketing_promos.php';
 require_once __DIR__ . '/public_contact.php';
-require_once __DIR__ . '/marketing_consent.php';
+/** Optional fixture-only module: legacy and ordinary checkouts never load it. */
+function brvtal_public_ticket_checkout_marketing_load(): bool
+{
+    if (getenv('BRVTAL_INTEGRATION_TESTS') !== '1'
+        || getenv('BRVTAL_TICKET_WOMPI_TESTING') !== '1'
+        || getenv('BRVTAL_TICKET_WOMPI_MODE') !== 'mock'
+        || !is_file(__DIR__ . '/marketing_consent.php')) {
+        return false;
+    }
+    try {
+        require_once __DIR__ . '/marketing_consent.php';
+        return true;
+    } catch (Throwable) {
+        return false;
+    }
+}
 
 /** Shared fixed-window status budget; never keyed by token or buyer identity. */
 function brvtalTicketStatusBudget(array $config, string $scope, ?string $path = null, ?int $now = null): array
@@ -521,7 +536,9 @@ function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $
         }
         $checkout = brvtal_ticket_wompi_prepare($db, $buyerId, $orderId, $key, $method, $settings);
         $db->commit();
-        if (!$prior && $marketingOptIn) brvtalMarketingCheckoutAfterOrder($db, $buyerId, $settings['mode']);
+        if (!$prior && $marketingOptIn && brvtal_public_ticket_checkout_marketing_load()) {
+            brvtalMarketingCheckoutAfterOrder($db, $buyerId, $settings['mode']);
+        }
         return ['order_id'=>$orderId, 'checkout'=>$checkout];
     } catch (PDOException $e) {
         if ($db->inTransaction()) $db->rollBack();
@@ -696,7 +713,9 @@ function brvtal_public_ticket_checkout_prepare(PDO $db, int $eventId, int $buyer
         // T23 still fails closed outside disposable test DBs (D-063).
         $checkout = brvtal_ticket_wompi_prepare($db, $buyerId, $orderId, $key, $method, $settings);
         $db->commit();
-        if (!$prior && $marketingOptIn) brvtalMarketingCheckoutAfterOrder($db, $buyerId, $settings['mode']);
+        if (!$prior && $marketingOptIn && brvtal_public_ticket_checkout_marketing_load()) {
+            brvtalMarketingCheckoutAfterOrder($db, $buyerId, $settings['mode']);
+        }
         $response=['order_id'=>$orderId,'checkout'=>$checkout];
         if ($withPromo) {
             if (!is_array($promoBreakdown)) {
@@ -1124,7 +1143,10 @@ function brvtal_public_ticket_checkout_http(PDO $db, int $eventId): void
             json_response(['ok'=>false,'error'=>'CSRF_OR_METHOD'],403);
         }
         $body = input_json();
-        $marketingOptIn = brvtalMarketingCheckoutIntent($body, $buyerId > 0 && $csrfValid);
+        $marketingOptIn = $buyerId > 0 && $csrfValid
+            && ($body['marketing_opt_in'] ?? null) === true
+            && brvtal_public_ticket_checkout_marketing_load()
+            && brvtalMarketingCheckoutIntent($body, true);
         unset($body['marketing_opt_in'], $body['marketing_consent_version']);
         if ($buyerId < 1) {
             // #1943: checkout without an account; the buyer is identified by email.

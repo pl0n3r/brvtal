@@ -485,6 +485,7 @@ cartAssert((int)$db->query('SELECT COUNT(*) FROM ticket_orders WHERE event_id=5'
     'failed hold rolls back order and attribution');
 
 // #2207: use the real dormant marketing ledger, not a mocked consent write.
+cartAssert(brvtal_public_ticket_checkout_marketing_load(),'optional module loads for synthetic checkout');
 $db->exec((string)file_get_contents(__DIR__.'/../../database/migration_marketing_consent_01.sql'));
 $db->prepare("INSERT INTO events(id,status,event_date,published_at) VALUES (6,'published',?,?)")
     ->execute([$eventAt,$from]);
