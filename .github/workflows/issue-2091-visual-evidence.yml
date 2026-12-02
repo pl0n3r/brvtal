@@ -1,0 +1,75 @@
+name: Event notice 2091 visual evidence
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    branches: [main]
+    paths:
+      - '.github/workflows/issue-2091-visual-evidence.yml'
+      - 'tests/e2e/discadmin-mail-templates.spec.mjs'
+      - 'discadmin/ticketing-mail-templates.js'
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    name: event-notice-2091-evidence
+    if: >-
+      github.repository == 'pl0n3r/brvtal' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'work/issue-2091'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BRVTAL_2091_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      BRVTAL_2091_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact sources and workflow safety
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BRVTAL_2091_HEAD_SHA"
+          [[ "$BRVTAL_2091_BASE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "$BRVTAL_2091_BASE_SHA" HEAD
+          python3 scripts/ci_self_audit.py
+      - name: Install browser dependencies
+        run: |
+          npm install --prefer-offline --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Capture actual BASE and HEAD in Chromium
+        run: npx playwright test tests/e2e/discadmin-mail-templates.spec.mjs --project=chromium --grep '#2091:' --workers=1
+      - name: Verify synthetic visual evidence and bind source identities
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, struct
+          from pathlib import Path
+          root = Path("artifacts/issue-2091")
+          captures = {}
+          for width in (390, 1440):
+              for stage in ("before", "after", "event_cancelled", "event_postponed"):
+                  name = f"{stage}-{width}.png"
+                  data = (root / name).read_bytes()
+                  assert data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 24
+                  actual_width, height = struct.unpack(">II", data[16:24])
+                  assert actual_width == width and height > 0, name
+                  captures[name] = hashlib.sha256(data).hexdigest()
+              assert captures[f"before-{width}.png"] != captures[f"after-{width}.png"]
+          (root / "manifest.json").write_text(json.dumps({
+              "head_sha": os.environ["BRVTAL_2091_HEAD_SHA"],
+              "base_sha": os.environ["BRVTAL_2091_BASE_SHA"],
+              "source": "synthetic editor fixture, real Chromium, exact source",
+              "captures": captures,
+              "production_validation": "NOT_PERFORMED"
+          }, indent=2) + "\n")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: event-notice-2091-visual-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}
+          path: artifacts/issue-2091/
+          if-no-files-found: error
+          retention-days: 14
