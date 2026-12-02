@@ -451,6 +451,33 @@
 
   // #1929 cart: several ticket types in one order. Prices shown here are a preview;
   // the server recomputes prices and capacity, and only the signed webhook confirms payment.
+  // The server advertises this notice only to verified buyers in synthetic fixtures.
+  const marketingVersion = 'checkout-fixture-v1';
+  const marketingSessions = new WeakMap();
+  function mountMarketingOptIn(form, pay, auth, locked) {
+    if (auth?.authenticated !== true || auth.marketing_checkout_version !== marketingVersion
+        || typeof auth.csrf !== 'string' || !auth.csrf || form.elements.namedItem('marketing_opt_in')) return;
+    const label = document.createElement('label');
+    label.className = 'event-cart-consent';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.name = 'marketing_opt_in';
+    input.autocomplete = 'off';
+    input.checked = false;
+    input.disabled = locked;
+    marketingSessions.set(form, auth.csrf);
+    const text = document.createElement('span');
+    text.textContent = 'Quiero recibir novedades de BRVTAL (opcional).';
+    label.append(input, text);
+    pay.before(label);
+  }
+  function marketingFields(form, auth) {
+    return auth?.authenticated === true && auth.marketing_checkout_version === marketingVersion
+      && marketingSessions.get(form) === auth.csrf
+      && form.elements.namedItem('marketing_opt_in')?.checked === true
+      ? { marketing_opt_in: true, marketing_consent_version: marketingVersion } : {};
+  }
+
   const initCart = () => {
     const form = document.getElementById('brvtal-ticket-cart');
     if (!form || form.dataset.cartInitialized === '1') return;
@@ -517,7 +544,10 @@
       if (accountNote) accountNote.hidden = authenticated;
     };
     fetch('/api/buyer/auth.php', { credentials: 'same-origin', cache: 'no-store' })
-      .then(response => response.json()).then(auth => signedIn(auth?.authenticated === true))
+      .then(response => response.json()).then(auth => {
+        signedIn(auth?.authenticated === true);
+        mountMarketingOptIn(form, pay, auth, submitting || Boolean(cartRecord()));
+      })
       .catch(() => { /* Unknown session: keep the guest fields visible. */ });
     const method = () => form.querySelector('input[name="method"]:checked')?.value || '';
     const lines = () => rows.filter(item => quantities.get(item.id) > 0)
@@ -559,6 +589,8 @@
       pay.textContent = submitting ? 'Reservando…' : cartRecord() ? 'Consulta tu reserva'
         : belowMinimum ? 'Completa el mínimo de compra' : (count > 0 ? `Pagar ${money.format(total)}` : 'Elige tus boletas');
       form.querySelectorAll('input[name="method"]').forEach(input => { input.disabled = submitting; });
+      const marketing = field('marketing_opt_in');
+      if (marketing) marketing.disabled = submitting || Boolean(cartRecord());
       if (stickySummary) stickySummary.textContent = count > 0
         ? `${count} ${count === 1 ? 'boleta' : 'boletas'} · ${money.format(total)}` : stickyIdle;
       if (stickyChoose) stickyChoose.hidden = count > 0;
@@ -641,7 +673,7 @@
         headers: { 'Content-Type': 'application/json', 'X-BRVTAL-TICKET-CHECKOUT': 'prepare',
           ...(buyer ? {} : { 'X-CSRF-TOKEN': auth.csrf }) },
         body: JSON.stringify({ lines: selection.lines, method: selection.method,
-          idempotency_key: pending.intent, ...(buyer ? { buyer } : {}) }),
+          idempotency_key: pending.intent, ...(buyer ? { buyer } : marketingFields(form, auth)) }),
       }));
     }
     function finishCartPrepare(pending, result, buyer, preview) {
@@ -722,6 +754,10 @@
     maximumFractionDigits: 0 });
   let submitting = false;
   let confirmedPromo = null;
+  fetch('/api/buyer/auth.php', { credentials: 'same-origin', cache: 'no-store' })
+    .then(response => response.json())
+    .then(auth => mountMarketingOptIn(form, button, auth, submitting || Boolean(cartRecord())))
+    .catch(() => { /* Optional feature remains absent. */ });
   const selected = () => type.selectedOptions[0];
   const code = () => typeof invitation?.value === 'string' ? invitation.value.trim() : '';
   const validCode = () => /^[A-Za-z0-9_-]{43}$/.test(code());
@@ -777,6 +813,8 @@
     method.disabled = submitting;
     if (invitation) invitation.disabled = submitting;
     if (promo) promo.disabled = submitting;
+    const marketing = form.elements.namedItem('marketing_opt_in');
+    if (marketing) marketing.disabled = submitting || Boolean(cartRecord());
     if (confirmedPromo) {
       total.textContent = 'Subtotal ' + money.format(confirmedPromo.subtotal_cop) +
         ' · Descuento ' + money.format(confirmedPromo.discount_cop) +
@@ -841,7 +879,8 @@
           'X-BRVTAL-TICKET-CHECKOUT': 'prepare' },
         body: JSON.stringify({ ...selection, idempotency_key: intent,
           ...(code() ? { waitlist_token: code() } : {}),
-          ...(promoCode() ? { promo_code: promoCode() } : {}) }),
+          ...(promoCode() ? { promo_code: promoCode() } : {}),
+          ...marketingFields(form, auth) }),
       });
       const result = await json(response);
       const checkout = result.checkout;

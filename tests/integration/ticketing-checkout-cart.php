@@ -484,6 +484,69 @@ cartRejects(fn()=>brvtal_public_ticket_checkout_prepare($db,5,7,array_replace($s
 cartAssert((int)$db->query('SELECT COUNT(*) FROM ticket_orders WHERE event_id=5')->fetchColumn()===$beforeRefOrders,
     'failed hold rolls back order and attribution');
 
+// #2207: use the real dormant marketing ledger, not a mocked consent write.
+cartAssert(brvtal_public_ticket_checkout_marketing_load(),'optional module loads for synthetic checkout');
+$db->exec((string)file_get_contents(__DIR__.'/../../database/migration_marketing_consent_01.sql'));
+$db->prepare("INSERT INTO events(id,status,event_date,published_at) VALUES (6,'published',?,?)")
+    ->execute([$eventAt,$from]);
+$types->execute([60,6,'General',20000,$from,$until]);
+$db->exec('INSERT INTO ticket_inventory_events VALUES (6,30)');
+$db->exec('INSERT INTO ticket_inventory_types VALUES (60,6,30,0)');
+$db->exec("INSERT INTO ticket_buyers(id,status,email_verified_at,email) VALUES
+    (70,'active',UTC_TIMESTAMP(6),'verified@example.test'),
+    (71,'guest',NULL,'guest@example.test'),(72,'active',NULL,'unverified@example.test'),
+    (73,'blocked',UTC_TIMESTAMP(6),'blocked@example.test')");
+$version = BRVTAL_MARKETING_CHECKOUT_VERSION;
+$yes = ['marketing_opt_in'=>true,'marketing_consent_version'=>$version];
+foreach ([[], ['marketing_opt_in'=>true], array_replace($yes,['marketing_opt_in'=>1]),
+    array_replace($yes,['marketing_opt_in'=>'true']), array_replace($yes,['marketing_opt_in'=>false]),
+    array_replace($yes,['marketing_consent_version'=>'stale']), array_replace($yes,['marketing_consent_version'=>[$version]])] as $no) {
+    cartAssert(!brvtalMarketingCheckoutIntent($no,true),'absent, malformed or stale consent rejected');
+}
+cartAssert(brvtalMarketingCheckoutIntent($yes,true) && !brvtalMarketingCheckoutIntent($yes,false),
+    'explicit exact-version consent requires authenticated session');
+$make = static fn(string $key): array => ['lines'=>[['ticket_type_id'=>60,'quantity'=>1]],
+    'method'=>'CARD','idempotency_key'=>str_repeat($key,3)];
+$count = static fn(): int => (int)$db->query('SELECT COUNT(*) FROM marketing_consents')->fetchColumn();
+$purchase = static fn(int $buyer, string $key, bool $optIn): array =>
+    brvtal_public_ticket_checkout_prepare($db,6,$buyer,$make($key),$optIn);
+cartAssert($purchase(70,'no-optin-',false)['order_id']>0 && $count()===0,'unchecked purchase creates no grant');
+cartAssert($purchase(71,'guest-optin-',true)['order_id']>0 && $count()===0,'guest email cannot authorize');
+cartAssert($purchase(72,'unverified-',true)['order_id']>0 && $count()===0,'unverified account cannot authorize');
+cartAssert(brvtalMarketingCheckoutEmail($db,73)===null,'blocked identity is ineligible');
+$granted = $purchase(70,'yes-optin-',true);
+$grant = $db->query('SELECT * FROM marketing_consents')->fetch();
+cartAssert($granted['order_id']>0 && $count()===1 && $grant['email']==='verified@example.test'
+    && $grant['consent_version']===$version && $grant['origin']==='checkout'
+    && $grant['granted_at_utc']!==null && preg_match('/^[a-f0-9]{64}$/D',$grant['unsubscribe_hash']),
+    'checked purchase records a versioned independent grant');
+cartAssert(!array_key_exists('unsubscribe_hash',$granted) && !array_key_exists('marketing_opt_in',$granted),
+    'no consent token or metadata in checkout response');
+cartAssert($purchase(70,'dup-optin-',true)['order_id']>0 && $count()===1,'active duplicate does not block another order');
+$db->exec("UPDATE marketing_consents SET revoked_at_utc=UTC_TIMESTAMP(6),active_slot=NULL");
+cartAssert($purchase(70,'yes-optin-',true)===$granted && $count()===1
+    && !brvtalMarketingConsentContactable($db,'verified@example.test'),'old order replay cannot undo withdrawal');
+$singleOptIn = brvtal_public_ticket_checkout_prepare($db,6,70,
+    ['ticket_type_id'=>60,'quantity'=>1,'method'=>'CARD','idempotency_key'=>str_repeat('single-optin-',2)],true);
+cartAssert($singleOptIn['order_id']>0 && $count()===2
+    && brvtalMarketingConsentContactable($db,'verified@example.test'),'new explicit purchase can regrant');
+$db->exec("UPDATE marketing_consents SET revoked_at_utc=UTC_TIMESTAMP(6),active_slot=NULL WHERE active_slot=1");
+$db->exec("CREATE TRIGGER marketing_checkout_fail BEFORE INSERT ON marketing_consents FOR EACH ROW
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'");
+$failedGrant = $purchase(70,'failed-optin-',true);
+cartAssert($failedGrant['order_id']>0 && $count()===2 && !$db->inTransaction()
+    && (int)$db->query('SELECT COUNT(*) FROM ticket_payment_attempts WHERE order_id='.(int)$failedGrant['order_id'])->fetchColumn()===1,
+    'marketing failure preserves committed order and payment preparation');
+$db->exec('DROP TRIGGER marketing_checkout_fail');
+putenv('BRVTAL_INTEGRATION_TESTS=0');
+try {
+    cartAssert(!brvtalMarketingCheckoutEnabled($db),'disabled by default');
+    brvtalMarketingCheckoutAfterOrder($db,70,'mock');
+    cartAssert($count()===2,'outside integration mode never writes marketing ledger');
+} finally { putenv('BRVTAL_INTEGRATION_TESTS=1'); }
+brvtalMarketingCheckoutAfterOrder($db,70,'production');
+cartAssert($count()===2,'non-mock payment never writes marketing ledger');
+
 // Disposable schema only: an older deployment without the additive columns still sells.
 $db->exec('ALTER TABLE event_ticket_types DROP COLUMN min_per_order, DROP COLUMN max_per_order');
 $db->exec('ALTER TABLE events DROP COLUMN max_per_buyer');

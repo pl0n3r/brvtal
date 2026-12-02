@@ -7,6 +7,22 @@ require_once __DIR__ . '/ticketing_stages.php';
 require_once __DIR__ . '/ticketing_waitlist.php';
 require_once __DIR__ . '/ticketing_promos.php';
 require_once __DIR__ . '/public_contact.php';
+/** Optional fixture-only module: legacy and ordinary checkouts never load it. */
+function brvtal_public_ticket_checkout_marketing_load(): bool
+{
+    if (getenv('BRVTAL_INTEGRATION_TESTS') !== '1'
+        || getenv('BRVTAL_TICKET_WOMPI_TESTING') !== '1'
+        || getenv('BRVTAL_TICKET_WOMPI_MODE') !== 'mock'
+        || !is_file(__DIR__ . '/marketing_consent.php')) {
+        return false;
+    }
+    try {
+        require_once __DIR__ . '/marketing_consent.php';
+        return true;
+    } catch (Throwable) {
+        return false;
+    }
+}
 
 /** Shared fixed-window status budget; never keyed by token or buyer identity. */
 function brvtalTicketStatusBudget(array $config, string $scope, ?string $path = null, ?int $now = null): array
@@ -419,7 +435,7 @@ function brvtal_public_ticket_checkout_attribute(PDO $db, int $orderId, mixed $r
  * #1929 cart: validate `lines` as 1..10 distinct ticket types with 1..20 units each and
  * at most 20 units in total. Returns lines sorted by ticket type id (canonical order).
  */
-function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $buyerId, array $input): array
+function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $buyerId, array $input, bool $marketingOptIn = false): array
 {
     $key = $input['idempotency_key'] ?? null;
     $method = $input['method'] ?? null;
@@ -520,6 +536,9 @@ function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $
         }
         $checkout = brvtal_ticket_wompi_prepare($db, $buyerId, $orderId, $key, $method, $settings);
         $db->commit();
+        if (!$prior && $marketingOptIn && brvtal_public_ticket_checkout_marketing_load()) {
+            brvtalMarketingCheckoutAfterOrder($db, $buyerId, $settings['mode']);
+        }
         return ['order_id'=>$orderId, 'checkout'=>$checkout];
     } catch (PDOException $e) {
         if ($db->inTransaction()) $db->rollBack();
@@ -534,10 +553,10 @@ function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $
     }
 }
 
-function brvtal_public_ticket_checkout_prepare(PDO $db, int $eventId, int $buyerId, array $input): array
+function brvtal_public_ticket_checkout_prepare(PDO $db, int $eventId, int $buyerId, array $input, bool $marketingOptIn = false): array
 {
     if (array_key_exists('lines', $input)) {
-        return brvtal_public_ticket_checkout_prepare_cart($db, $eventId, $buyerId, $input);
+        return brvtal_public_ticket_checkout_prepare_cart($db, $eventId, $buyerId, $input, $marketingOptIn);
     }
     $typeId = $input['ticket_type_id'] ?? null;
     $quantity = $input['quantity'] ?? null;
@@ -694,6 +713,9 @@ function brvtal_public_ticket_checkout_prepare(PDO $db, int $eventId, int $buyer
         // T23 still fails closed outside disposable test DBs (D-063).
         $checkout = brvtal_ticket_wompi_prepare($db, $buyerId, $orderId, $key, $method, $settings);
         $db->commit();
+        if (!$prior && $marketingOptIn && brvtal_public_ticket_checkout_marketing_load()) {
+            brvtalMarketingCheckoutAfterOrder($db, $buyerId, $settings['mode']);
+        }
         $response=['order_id'=>$orderId,'checkout'=>$checkout];
         if ($withPromo) {
             if (!is_array($promoBreakdown)) {
@@ -1121,6 +1143,11 @@ function brvtal_public_ticket_checkout_http(PDO $db, int $eventId): void
             json_response(['ok'=>false,'error'=>'CSRF_OR_METHOD'],403);
         }
         $body = input_json();
+        $marketingOptIn = $buyerId > 0 && $csrfValid
+            && ($body['marketing_opt_in'] ?? null) === true
+            && brvtal_public_ticket_checkout_marketing_load()
+            && brvtalMarketingCheckoutIntent($body, true);
+        unset($body['marketing_opt_in'], $body['marketing_consent_version']);
         if ($buyerId < 1) {
             // #1943: checkout without an account; the buyer is identified by email.
             if (!array_key_exists('buyer', $body)) json_response(['ok'=>false,'error'=>'AUTH_REQUIRED'],401);
@@ -1140,7 +1167,7 @@ function brvtal_public_ticket_checkout_http(PDO $db, int $eventId): void
             $ref = brvtal_public_ticket_checkout_referral($body, $_GET, $_SERVER);
             if ($ref !== null) $body['ref'] = $ref;
         }
-        $result = brvtal_public_ticket_checkout_prepare($db,$eventId,$buyerId,$body);
+        $result = brvtal_public_ticket_checkout_prepare($db,$eventId,$buyerId,$body,$marketingOptIn);
         $result['order_token'] = brvtal_public_ticket_checkout_order_token($db, (int)$result['order_id']);
         // #1958: Wompi returns the buyer to this order's confirmation page (no login needed),
         // on the same HTTPS origin the operator pinned as the return URL.

@@ -45,9 +45,22 @@ if ($method === 'GET') {
         brvtalBuyerAuthLogFailure('BUYER_CHALLENGE_FAILED', $error);
         json_response(['ok' => false, 'error' => 'CAPTCHA_UNAVAILABLE'], 503);
     }
+    $buyerId = (int)($_SESSION['buyer_id'] ?? 0);
+    $marketing = [];
+    // #1671: never advertise the synthetic notice to a real buyer.
+    if ($buyerId > 0 && getenv('BRVTAL_INTEGRATION_TESTS') === '1') {
+        try {
+            require_once __DIR__ . '/../../config/marketing_consent.php';
+            if (brvtalMarketingCheckoutEmail(db(), $buyerId) !== null) {
+                $marketing['marketing_checkout_version'] = BRVTAL_MARKETING_CHECKOUT_VERSION;
+            }
+        } catch (Throwable) {
+            // An unavailable optional marketing feature must not break authentication.
+        }
+    }
     json_response(['ok' => true, 'csrf' => $_SESSION['buyer_csrf'],
-        'authenticated' => (int)($_SESSION['buyer_id'] ?? 0) > 0,
-        'challenges' => $challenge]);
+        'authenticated' => $buyerId > 0,
+        'challenges' => $challenge] + $marketing);
 }
 if ($method !== 'POST') {
     json_response(['ok' => false, 'error' => 'METHOD_NOT_ALLOWED'], 405, ['Allow' => 'GET, POST']);
