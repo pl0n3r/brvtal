@@ -244,10 +244,6 @@ function brvtal_public_ticket_checkout_stage_quote(
 }
 
 /** Transactional UI adapter: same idempotency key => one order + one hold. */
-/**
- * #1929 cart: validate `lines` as 1..10 distinct ticket types with 1..20 units each and
- * at most 20 units in total. Returns lines sorted by ticket type id (canonical order).
- */
 function brvtal_public_ticket_checkout_cart_lines(mixed $lines): array
 {
     if (!is_array($lines) || !array_is_list($lines) || $lines === [] || count($lines) > 10) {
@@ -350,6 +346,10 @@ function brvtal_public_ticket_checkout_enforce_limits(
     }
 }
 
+/**
+ * #1929 cart: validate `lines` as 1..10 distinct ticket types with 1..20 units each and
+ * at most 20 units in total. Returns lines sorted by ticket type id (canonical order).
+ */
 function brvtal_public_ticket_checkout_prepare_cart(PDO $db, int $eventId, int $buyerId, array $input): array
 {
     $key = $input['idempotency_key'] ?? null;

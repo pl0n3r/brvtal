@@ -69,7 +69,7 @@ foreach ([
     "CREATE TABLE ticket_orders (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,event_id INT UNSIGNED,
         buyer_id BIGINT UNSIGNED,status VARCHAR(20),public_id BINARY(16),checkout_key_hash CHAR(64) UNIQUE,
         currency CHAR(3),total_cop BIGINT UNSIGNED,expires_at_utc DATETIME(6),updated_at_utc DATETIME(6))",
-    "CREATE TABLE ticket_order_items (order_id BIGINT UNSIGNED,ticket_type_id INT UNSIGNED,
+    "CREATE TABLE ticket_order_items (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,order_id BIGINT UNSIGNED,ticket_type_id INT UNSIGNED,
         quantity INT,event_id INT UNSIGNED,ticket_name_snapshot VARCHAR(120),
         unit_price_cop BIGINT UNSIGNED,subtotal_cop BIGINT UNSIGNED,currency CHAR(3))",
     "CREATE TABLE ticket_inventory_holds (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,order_id BIGINT UNSIGNED,
@@ -272,10 +272,8 @@ $db->exec("UPDATE event_ticket_types SET min_per_order=2,max_per_order=3 WHERE i
 $db->exec("INSERT INTO ticket_buyers(id,status,email) VALUES
     (21,'guest',' Limit@Example.test '),(22,'guest','limit@example.test'),
     (23,'guest','other@example.test')");
-$buy = static function (PDO $conn,int $buyer,int $type,int $qty,string $key): array {
-    return brvtal_public_ticket_checkout_prepare($conn,3,$buyer,
-        ['ticket_type_id'=>$type,'quantity'=>$qty,'idempotency_key'=>str_repeat($key,24),'method'=>'CARD']);
-};
+$buy = (static fn(PDO $conn, int $buyer, int $type, int $qty, string $key): array => brvtal_public_ticket_checkout_prepare($conn,3,$buyer,
+    ['ticket_type_id'=>$type,'quantity'=>$qty,'idempotency_key'=>str_repeat($key,24),'method'=>'CARD']));
 $rejectLimit = static function (callable $call,string $reason): void {
     try {
         $call();
@@ -303,6 +301,21 @@ $db->exec("UPDATE ticket_orders SET status='paid' WHERE id=$limitedId");
 $last = $buy($second,22,31,1,'f');
 $lastId = (int)$last['order_id'];
 $rejectLimit(fn()=>$buy($db,21,31,1,'g'),'above_buyer_max');
+// Finalized partial refunds credit only the units actually refunded.
+$db->exec("CREATE TABLE ticket_entries (id BIGINT UNSIGNED PRIMARY KEY,order_item_id BIGINT UNSIGNED,status VARCHAR(20))");
+$db->exec("CREATE TABLE ticket_refunds (id BIGINT UNSIGNED PRIMARY KEY,order_id BIGINT UNSIGNED,event_id INT UNSIGNED,status VARCHAR(20))");
+$db->exec("CREATE TABLE ticket_refund_entries (refund_id BIGINT UNSIGNED,entry_id BIGINT UNSIGNED,PRIMARY KEY(refund_id,entry_id))");
+$lineId = (int)$db->query("SELECT id FROM ticket_order_items WHERE order_id=$limitedId")->fetchColumn();
+$db->exec("INSERT INTO ticket_entries VALUES (1,$lineId,'refunded')");
+$db->exec("INSERT INTO ticket_refunds VALUES (1,$limitedId,3,'requested')");
+$db->exec("INSERT INTO ticket_refund_entries VALUES (1,1)");
+$rejectLimit(fn()=>$buy($db,21,31,1,'g'),'above_buyer_max');
+$db->exec("UPDATE ticket_refunds SET status='refunded' WHERE id=1");
+$partial = $buy($db,21,31,1,'k');
+$partialId = (int)$partial['order_id'];
+$db->exec("UPDATE ticket_orders SET status='cancelled' WHERE id=$partialId");
+$db->exec("UPDATE ticket_inventory_holds SET status='released' WHERE order_id=$partialId");
+
 $db->exec("UPDATE ticket_inventory_holds SET expires_at_utc=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND
     WHERE order_id=$lastId");
 $replacement = $buy($db,22,31,1,'h');
@@ -314,6 +327,63 @@ cartAssert(brvtal_public_ticket_checkout_prepare($db,3,22,$limitCart)===$cartPur
     'multitype replay remains one order');
 $rejectLimit(fn()=>$buy($db,21,31,1,'i'),'above_buyer_max');
 cartAssert((int)$buy($second,23,31,1,'j')['order_id']>0,'different email has separate limit');
+
+// Two independent processes, separate connections, same normalized email.
+$db->prepare("INSERT INTO events(id,status,event_date,published_at,max_per_buyer)
+    VALUES (4,'published',?,?,2)")->execute([$eventAt,$from]);
+$types->execute([40,4,'Concurrent',25000,$from,$until]);
+$db->exec("INSERT INTO ticket_inventory_events VALUES (4,4)");
+$db->exec("INSERT INTO ticket_inventory_types VALUES (40,4,4,0)");
+$db->exec("INSERT INTO ticket_buyers(id,status,email) VALUES (24,'guest','Race@Example.test'),(25,'guest','race@example.test')");
+$worker = <<<'PHP'
+require $argv[1];
+$host = (string)(getenv('BRVTAL_TEST_DB_HOST') ?: '127.0.0.1');
+$port = (int)(getenv('BRVTAL_TEST_DB_PORT') ?: 3306);
+$conn = new PDO("mysql:host=$host;port=$port;dbname={$argv[2]};charset=utf8mb4",
+    (string)(getenv('BRVTAL_TEST_DB_USER') ?: 'root'), (string)(getenv('BRVTAL_TEST_DB_PASS') ?: ''),
+    [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);
+echo "ready\n";
+fflush(STDOUT);
+try {
+    brvtal_public_ticket_checkout_prepare($conn,4,(int)$argv[3],[
+        'ticket_type_id'=>40,'quantity'=>2,'idempotency_key'=>str_repeat($argv[4],24),'method'=>'CARD']);
+    echo "ok\n";
+} catch (BrvtalCheckoutPurchaseLimit $error) {
+    echo $error->reason . "\n";
+}
+PHP;
+$workers = [];
+$db->beginTransaction();
+try {
+    $db->query('SELECT id FROM events WHERE id=4 FOR UPDATE')->fetchAll();
+    foreach ([[24,'l'],[25,'m']] as [$buyer,$key]) {
+        $proc = proc_open([PHP_BINARY,'-r',$worker,__DIR__.'/../../config/public_ticket_checkout.php',$name,(string)$buyer,$key],
+            [0=>['pipe','r'],1=>['pipe','w'],2=>['pipe','w']],$pipes);
+        if (!is_resource($proc)) throw new RuntimeException('CART: concurrent worker failed to start');
+        fclose($pipes[0]);
+        $workers[] = [$proc,$pipes[1],$pipes[2]];
+    }
+    foreach ($workers as [, $stdout]) {
+        stream_set_timeout($stdout,10);
+        cartAssert(trim((string)fgets($stdout))==='ready','worker reached checkout barrier');
+    }
+} finally {
+    $db->rollBack();
+}
+$outcomes = [];
+foreach ($workers as [$proc,$stdout,$stderr]) {
+    $outcomes[] = trim((string)stream_get_contents($stdout));
+    $error = trim((string)stream_get_contents($stderr));
+    fclose($stdout);
+    fclose($stderr);
+    cartAssert(proc_close($proc)===0 && $error==='','worker exited without errors');
+}
+sort($outcomes);
+cartAssert($outcomes===['above_buyer_max','ok'],'only one concurrent checkout wins the buyer limit');
+cartAssert((int)$db->query('SELECT COUNT(*) FROM ticket_orders WHERE event_id=4')->fetchColumn()===1,
+    'rejected concurrent checkout leaves no order');
+cartAssert((int)$db->query("SELECT SUM(quantity) FROM ticket_inventory_holds WHERE event_id=4 AND status='active'")->fetchColumn()===2,
+    'concurrent checkout leaves only the winning hold');
 
 echo "BRVTAL_MARKED_DATABASE_PASS: ticketing-checkout-cart.php\n";
 
