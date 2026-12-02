@@ -1,4 +1,4 @@
-name: BRVTAL 2181 checkout limits visual evidence
+name: BRVTAL checkout visual evidence
 on:
   pull_request:
     branches: [main]
@@ -12,11 +12,12 @@ on:
 permissions:
   contents: read
 jobs:
-  checkout-limits-visual:
-    if: github.repository == 'pl0n3r/brvtal' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'work/issue-2181'
+  checkout-visual:
+    if: github.repository == 'pl0n3r/brvtal' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'work/issue-2181' || github.head_ref == 'work/issue-2207')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
+      ISSUE_TAG: ${{ github.head_ref == 'work/issue-2207' && '#2207' || '#2181' }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
@@ -44,7 +45,7 @@ jobs:
           npm install --ignore-scripts --no-save --package-lock=false --no-audit --no-fund @playwright/test@1.63.0
           npx --no-install playwright install --with-deps chromium
           BRVTAL_CHECKOUT_BASELINE="$GITHUB_WORKSPACE/base-source" BRVTAL_CHECKOUT_VISUAL_DIR="$GITHUB_WORKSPACE/checkout-evidence" \
-            npx --no-install playwright test tests/e2e/public-ticket-checkout.spec.mjs --project=chromium --workers=1 --grep '#2181'
+            npx --no-install playwright test tests/e2e/public-ticket-checkout.spec.mjs --project=chromium --workers=1 --grep "$ISSUE_TAG"
       - name: Verify capture identities and dimensions
         run: |
           python3 - <<'PY'
@@ -67,7 +68,7 @@ jobs:
       - name: Attach exact-source visual evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: brvtal-2181-checkout-limits-${{ github.event.pull_request.head.sha }}
+          name: brvtal-checkout-visual-${{ github.event.pull_request.head.sha }}
           path: checkout-evidence/
           if-no-files-found: error
           retention-days: 14

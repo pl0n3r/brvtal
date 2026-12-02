@@ -238,7 +238,7 @@ test('#1940 una reserva que no responde se corta, avisa y reintenta con la misma
 
 
 // #2181: all requests are synthetic; same renderer and local assets at both widths.
-async function offlineCheckout(page, root = '.') {
+async function offlineCheckout(page, root = '.', marketing = false) {
   const source = resolve(root);
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
@@ -252,7 +252,8 @@ async function offlineCheckout(page, root = '.') {
     await route.abort();
   });
   await page.route('**/api/buyer/auth.php', route => route.fulfill({ contentType: 'application/json',
-    body: JSON.stringify({ ok: true, authenticated: true, csrf: 'fixture' }) }));
+    body: JSON.stringify({ ok: true, authenticated: true, csrf: 'fixture',
+      ...(marketing ? { marketing_checkout_version: 'checkout-fixture-v1' } : {}) }) }));
   await open(page, { limits: true, external: false }, { root });
   await expect(page.locator('[data-cart-buyer]')).toBeHidden();
 }
@@ -324,6 +325,100 @@ test('#2181 browser-generated before/after evidence', async ({ browser }) => {
           await expect(plus(page, 5)).toBeDisabled();
           await expect(plus(page, 6)).toBeDisabled();
         }
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: resolve(target, stage + '-' + width + '.png'), fullPage: true, animations: 'disabled' });
+      } finally {
+        await page.close();
+      }
+    }
+  }
+});
+
+const marketingCheckbox = page => page.getByRole('checkbox', { name: /Quiero recibir novedades de BRVTAL/ });
+for (const width of [390, 1440]) {
+  for (const optIn of [false, true]) {
+    test('#2207 optional versioned opt-in ' + width + ' checked=' + optIn, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await offlineCheckout(page, '.', true);
+      const box = marketingCheckbox(page);
+      await expect(box).toBeVisible();
+      await expect(box).not.toBeChecked();
+      await expect(box).not.toHaveAttribute('required', '');
+      await expect(payButton(page)).toBeDisabled();
+      await plus(page, 5).click();
+      await plus(page, 5).click();
+      await expect(payButton(page)).toBeEnabled();
+      if (optIn) {
+        await box.focus();
+        await page.keyboard.press('Space');
+        await expect(box).toBeChecked();
+      }
+      await payButton(page).scrollIntoViewIfNeeded();
+      await expect(payButton(page)).toBeInViewport({ ratio: 0.9 });
+      let submitted;
+      await page.route('**/events/t13-fixture**', async route => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        submitted = route.request().postDataJSON();
+        await route.fulfill({ status: 200, contentType: 'application/json',
+          body: JSON.stringify({ ok: true, order_id: 88, checkout: { environment: 'mock' } }) });
+      });
+      await payButton(page).click();
+      await expect(page.locator('#ticket-checkout-status')).toContainText('Reserva preparada');
+      expect(submitted.lines).toEqual([{ ticket_type_id: 5, quantity: 2 }]);
+      expect(submitted.marketing_opt_in).toBe(optIn ? true : undefined);
+      expect(submitted.marketing_consent_version).toBe(optIn ? 'checkout-fixture-v1' : undefined);
+      const stored = await page.evaluate(() => sessionStorage.getItem('brvtal-checkout:' + location.pathname));
+      expect(stored).not.toContain('marketing');
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width + 1);
+    });
+  }
+}
+
+test('#2207 no fixture flag or changed session never authorizes marketing', async ({ page }) => {
+  await offlineCheckout(page);
+  await expect(marketingCheckbox(page)).toHaveCount(0);
+  await offlineCheckout(page, '.', true);
+  await marketingCheckbox(page).check();
+  await plus(page, 5).click();
+  await plus(page, 5).click();
+  await page.route('**/api/buyer/auth.php', route => route.fulfill({ contentType: 'application/json',
+    body: JSON.stringify({ ok: true, authenticated: true, csrf: 'different-session',
+      marketing_checkout_version: 'checkout-fixture-v1' }) }));
+  let submitted;
+  await page.route('**/events/t13-fixture**', route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    submitted = route.request().postDataJSON();
+    return route.fulfill({ status: 200, contentType: 'application/json',
+      body: JSON.stringify({ ok: true, order_id: 89, checkout: { environment: 'mock' } }) });
+  });
+  await payButton(page).click();
+  await expect(page.locator('#ticket-checkout-status')).toContainText('Reserva preparada');
+  expect(submitted).not.toHaveProperty('marketing_opt_in');
+  expect(submitted).not.toHaveProperty('marketing_consent_version');
+});
+
+test('#2207 browser-generated before/after evidence', async ({ browser }) => {
+  const baseline = process.env.BRVTAL_CHECKOUT_BASELINE;
+  const target = process.env.BRVTAL_CHECKOUT_VISUAL_DIR;
+  test.skip(!baseline || !target, 'exact baseline provided by the visual workflow');
+  test.setTimeout(60000);
+  mkdirSync(target, { recursive: true });
+  for (const width of [390, 1440]) {
+    for (const [stage, root] of [['before', baseline], ['after', '.']]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, deviceScaleFactor: 1 });
+      try {
+        await offlineCheckout(page, root, true);
+        await plus(page, 5).click();
+        await plus(page, 5).click();
+        await expect(payButton(page)).toBeEnabled();
+        if (stage === 'after') {
+          await expect(marketingCheckbox(page)).toBeVisible();
+          await expect(marketingCheckbox(page)).not.toBeChecked();
+        } else await expect(marketingCheckbox(page)).toHaveCount(0);
+        // The desktop checkout is deliberately scrollable; capture the actionable
+        // portion of the panel, including the CTA, rather than its clipped edge.
+        await payButton(page).scrollIntoViewIfNeeded();
+        await expect(payButton(page)).toBeInViewport({ ratio: 0.9 });
         await page.evaluate(() => document.fonts.ready);
         await page.screenshot({ path: resolve(target, stage + '-' + width + '.png'), fullPage: true, animations: 'disabled' });
       } finally {

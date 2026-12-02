@@ -11,6 +11,58 @@ function brvtalMarketingConsentFixture(PDO $db): bool
     return is_string($name) && preg_match('/^brvtal_test[A-Za-z0-9_]*$/D', $name) === 1;
 }
 
+const BRVTAL_MARKETING_CHECKOUT_VERSION = 'checkout-fixture-v1';
+
+/** No checkout opt-in surface or write outside explicit synthetic Wompi/MariaDB fixtures. */
+function brvtalMarketingCheckoutEnabled(PDO $db): bool
+{
+    return getenv('BRVTAL_TICKET_WOMPI_MODE') === 'mock'
+        && getenv('BRVTAL_TICKET_WOMPI_TESTING') === '1'
+        && brvtalMarketingConsentFixture($db);
+}
+
+/** A signed-in caller must own this verified active account, not just know its email. */
+function brvtalMarketingCheckoutEmail(PDO $db, int $buyerId, bool $lock = false): ?string
+{
+    if ($buyerId < 1 || !brvtalMarketingCheckoutEnabled($db)) return null;
+    $stmt = $db->prepare("SELECT email FROM ticket_buyers
+        WHERE id=? AND status='active' AND email_verified_at IS NOT NULL"
+        . ($lock ? ' FOR UPDATE' : ''));
+    $stmt->execute([$buyerId]);
+    $email = $stmt->fetchColumn();
+    return is_string($email) ? brvtalMarketingConsentEmail($email) : null;
+}
+
+function brvtalMarketingCheckoutIntent(array $input, bool $authenticated): bool
+{
+    return $authenticated && ($input['marketing_opt_in'] ?? null) === true
+        && ($input['marketing_consent_version'] ?? null) === BRVTAL_MARKETING_CHECKOUT_VERSION;
+}
+
+/** Only called after a NEW order commits; a marketing failure never changes that order. */
+function brvtalMarketingCheckoutAfterOrder(PDO $db, int $buyerId, string $mode): void
+{
+    if ($mode !== 'mock') return;
+    $ownsTransaction = false;
+    try {
+        if ($db->inTransaction() || !brvtalMarketingCheckoutEnabled($db)) return;
+        $db->beginTransaction();
+        $ownsTransaction = true;
+        $email = brvtalMarketingCheckoutEmail($db, $buyerId, true);
+        if ($email !== null) {
+            brvtalMarketingConsentGrant($db, $email, BRVTAL_MARKETING_CHECKOUT_VERSION, 'checkout', true);
+        }
+        $db->commit();
+    } catch (Throwable) {
+        // Duplicate grants, unavailable schema and other marketing-only failures are best effort.
+        try {
+            if ($ownsTransaction && $db->inTransaction()) $db->rollBack();
+        } catch (Throwable) {
+            // No exception or email/token may escape into the checkout response.
+        }
+    }
+}
+
 function brvtalMarketingConsentEmail(string $email): string
 {
     $email = strtolower(trim($email));
