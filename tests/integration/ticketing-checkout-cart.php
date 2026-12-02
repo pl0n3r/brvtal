@@ -37,6 +37,26 @@ cartAssert(brvtal_public_ticket_checkout_cart_lines([
     ['ticket_type_id'=>31,'quantity'=>2], ['ticket_type_id'=>30,'quantity'=>3],
 ]) === [30=>3, 31=>2], 'lines are canonicalised by type id');
 
+
+// #2203: explicit aliases only; no cross-origin or cross-event URL attribution.
+$refServer = ['HTTP_HOST'=>'www.example.test','REQUEST_URI'=>'/events/demo',
+    'HTTP_REFERER'=>'https://www.example.test/events/demo?ref=refcode-a&unrelated=ignored'];
+cartAssert(brvtal_public_ticket_checkout_referral([], [], array_replace($refServer,
+    ['HTTP_REFERER'=>'https://www.example.test/events/demo?other=ignored']))===null,'unrelated query ignored');
+cartAssert(brvtal_public_ticket_checkout_referral([], [], $refServer)==='REFCODE-A','same-origin link alias');
+cartAssert(brvtal_public_ticket_checkout_referral(['ref'=>'refcode-b'], ['ref'=>'REFCODE-A'], $refServer)==='REFCODE-B','explicit input precedence');
+cartAssert(brvtal_public_ticket_checkout_referral([], ['ref'=>'REFCODE-C'], $refServer)==='REFCODE-C','query alias');
+cartAssert(brvtal_public_ticket_checkout_referral(['ref'=>['REFCODE-A']], [], $refServer)===null,'array ignored');
+cartAssert(brvtal_public_ticket_checkout_referral([], ['ref'=>str_repeat('A',65)], $refServer)===null,'oversized query ignored');
+foreach (['https://evil.example.test/events/demo?ref=REFCODE-A',
+    'https://www.example.test/events/other?ref=REFCODE-A',
+    'http://www.example.test/events/demo?ref=REFCODE-A',
+    'https://user@www.example.test/events/demo?ref=REFCODE-A'] as $badRef) {
+    cartAssert(brvtal_public_ticket_checkout_referral([], [], array_replace($refServer,
+        ['HTTP_REFERER'=>$badRef]))===null,'foreign referral ignored');
+}
+cartAssert(brvtal_public_ticket_checkout_referral([], [], [])===null,'absent referral ignored');
+
 if (getenv('BRVTAL_INTEGRATION_TESTS') !== '1') {
     echo "BRVTAL cart line validation passed; MariaDB checks run in disposable CI database.\n";
     exit(0);
@@ -384,6 +404,72 @@ cartAssert((int)$db->query('SELECT COUNT(*) FROM ticket_orders WHERE event_id=4'
     'rejected concurrent checkout leaves no order');
 cartAssert((int)$db->query("SELECT SUM(quantity) FROM ticket_inventory_holds WHERE event_id=4 AND status='active'")->fetchColumn()===2,
     'concurrent checkout leaves only the winning hold');
+
+
+// #2203: the actual T26 migration and service, on a disposable checkout DB.
+// Hold association is via order_id, not a second referral field or mutable alias.
+$db->exec((string)file_get_contents(__DIR__.'/../../database/migration_ticketing_promoters_01.sql'));
+$promoterA = brvtalPromoterCreate($db,'PROMOTER-A');
+$promoterB = brvtalPromoterCreate($db,'PROMOTER-B');
+$refA = brvtalPromoterCreateCode($db,$promoterA,'REFCODE-A');
+$refB = brvtalPromoterCreateCode($db,$promoterB,'REFCODE-B');
+$pausedRef = brvtalPromoterCreateCode($db,$promoterB,'REFCODE-X');
+brvtalPromoterDeactivateCode($db,$promoterB,$pausedRef);
+$disabledPromoter = brvtalPromoterCreate($db,'PROMOTER-X');
+brvtalPromoterCreateCode($db,$disabledPromoter,'REFCODE-Y');
+brvtalPromoterDeactivate($db,$disabledPromoter);
+$db->prepare("INSERT INTO events(id,status,event_date,published_at)
+    VALUES (5,'published',?,?)")->execute([$eventAt,$from]);
+foreach ([[50,5,'General',25000],[51,5,'VIP',60000]] as $row) $types->execute([...$row,$from,$until]);
+$db->exec('INSERT INTO ticket_inventory_events VALUES (5,30)');
+$db->exec('INSERT INTO ticket_inventory_types VALUES (50,5,15,0),(51,5,15,0)');
+$refCart = ['lines'=>[['ticket_type_id'=>50,'quantity'=>1],['ticket_type_id'=>51,'quantity'=>1]],
+    'method'=>'CARD','idempotency_key'=>str_repeat('refcart-',3),'ref'=>' refcode-a '];
+$attributed = brvtal_public_ticket_checkout_prepare($db,5,7,$refCart);
+$attributedId = (int)$attributed['order_id'];
+$attribution = static function (int $id) use ($db): ?int {
+    $q=$db->prepare('SELECT promoter_code_id FROM ticket_orders WHERE id=?');
+    $q->execute([$id]);
+    $value=$q->fetchColumn();
+    cartAssert($value!==false,'order exists for attribution');
+    return $value===null ? null : (int)$value;
+};
+cartAssert($attribution($attributedId)===$refA,'valid cart referral stored');
+$q=$db->prepare('SELECT COUNT(*) FROM ticket_inventory_holds h JOIN ticket_orders o ON o.id=h.order_id
+    WHERE h.order_id=? AND h.status="active" AND o.promoter_code_id=?');
+$q->execute([$attributedId,$refA]);
+cartAssert((int)$q->fetchColumn()===2,'both holds resolve to attributed order');
+cartAssert((int)$db->query("SELECT total_cop FROM ticket_orders WHERE id=$attributedId")->fetchColumn()===85000,
+    'referral never changes price');
+brvtalPromoterDeactivateCode($db,$promoterA,$refA);
+foreach (['REFCODE-B','REFCODE-X',null] as $changed) {
+    cartAssert(brvtal_public_ticket_checkout_prepare($db,5,7,array_replace($refCart,['ref'=>$changed]))===$attributed,
+        'replay returns same checkout despite changed or disabled reference');
+    cartAssert($attribution($attributedId)===$refA,'attribution remains frozen');
+}
+$singleRef = ['ticket_type_id'=>50,'quantity'=>1,'method'=>'CARD',
+    'idempotency_key'=>str_repeat('refsingle-',3),'ref'=>'REFCODE-B'];
+$singleResult = brvtal_public_ticket_checkout_prepare($db,5,7,$singleRef);
+cartAssert($attribution((int)$singleResult['order_id'])===$refB,'single ticket referral stored');
+cartAssert(!array_key_exists('promoter_code_id',$singleResult) && !array_key_exists('ref',$singleResult),'no attribution exposed in checkout payload');
+foreach (['REFCODE-X','REFCODE-Y','UNKNOWN-REF','!', ['REFCODE-B'], str_repeat('A',65)] as $i=>$invalidRef) {
+    $invalidInput=array_replace($singleRef,['idempotency_key'=>str_repeat('ref-invalid-'.$i.'-',2),'ref'=>$invalidRef]);
+    $unattributed=brvtal_public_ticket_checkout_prepare($db,5,7,$invalidInput);
+    cartAssert($attribution((int)$unattributed['order_id'])===null,'invalid or inactive referral ignored');
+    cartAssert(brvtal_public_ticket_checkout_prepare($db,5,7,array_replace($invalidInput,['ref'=>'REFCODE-B']))===$unattributed
+        && $attribution((int)$unattributed['order_id'])===null,'late referral cannot rewrite replay');
+}
+putenv('BRVTAL_INTEGRATION_TESTS=0');
+try {
+    $dormant=brvtal_public_ticket_checkout_prepare($db,5,7,array_replace($singleRef,
+        ['idempotency_key'=>str_repeat('ref-dormant-',2)]));
+    cartAssert($attribution((int)$dormant['order_id'])===null,'non-integration checkout does not collect attribution');
+} finally { putenv('BRVTAL_INTEGRATION_TESTS=1'); }
+$beforeRefOrders=(int)$db->query('SELECT COUNT(*) FROM ticket_orders WHERE event_id=5')->fetchColumn();
+cartRejects(fn()=>brvtal_public_ticket_checkout_prepare($db,5,7,array_replace($singleRef,
+    ['quantity'=>15,'idempotency_key'=>str_repeat('ref-fail-',3)])),'failed attributed checkout');
+cartAssert((int)$db->query('SELECT COUNT(*) FROM ticket_orders WHERE event_id=5')->fetchColumn()===$beforeRefOrders,
+    'failed hold rolls back order and attribution');
 
 echo "BRVTAL_MARKED_DATABASE_PASS: ticketing-checkout-cart.php\n";
 
