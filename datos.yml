@@ -495,6 +495,43 @@
       "providers": []
     },
     {
+      "id": "ticket_recovery_consent_grant",
+      "category": "contact",
+      "fields": [
+        "id",
+        "buyer_id",
+        "event_id",
+        "policy_version",
+        "origin",
+        "consented_at_utc",
+        "expires_at_utc",
+        "revoked_at_utc",
+        "active_slot"
+      ],
+      "purpose": "event_scoped_recovery_consent_generation_history",
+      "basis": "review_required",
+      "retention": "review_required",
+      "consent": "review_required",
+      "providers": []
+    },
+    {
+      "id": "ticket_recovery_consent_projection",
+      "category": "contact",
+      "fields": [
+        "buyer_id",
+        "event_id",
+        "policy_version",
+        "consented_at_utc",
+        "revoked_at_utc",
+        "expires_at_utc"
+      ],
+      "purpose": "legacy_event_scoped_recovery_consent_projection",
+      "basis": "review_required",
+      "retention": "review_required",
+      "consent": "review_required",
+      "providers": []
+    },
+    {
       "id": "ticket_waitlist",
       "category": "contact",
       "fields": [
