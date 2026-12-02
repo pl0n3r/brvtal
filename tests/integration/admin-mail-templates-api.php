@@ -104,7 +104,19 @@ admin_mail_check($active['source']==='catalog' && $active['revision']===0,
 admin_mail_reject(static fn()=>brvtalMailAdminDispatch($pdo,'admin',7,'POST',$draft,$audit),
     'read-only admin cannot mutate',DomainException::class);
 $catalogResponse=brvtalMailAdminDispatch($pdo,'admin',7,'GET',['view'=>'catalog'],$audit);
-admin_mail_check(count($catalogResponse['items'])===15,'catalog includes independent recovery and forms templates');
+admin_mail_check(count($catalogResponse['items'])===17,'catalog includes recovery, forms and independent event notices');
+foreach (['event_cancelled','event_postponed'] as $noticeKey) {
+    $noticeItem = array_values(array_filter($catalogResponse['items'],
+        static fn(array $item): bool => $item['key'] === $noticeKey));
+    admin_mail_check(count($noticeItem)===1 && $noticeItem[0]['scope']==='ticketing'
+        && $noticeItem[0]['allowed_variables']===['event_name'],'event notice discoverable');
+    $noticePreview=brvtalMailAdminParsePost(['action'=>'preview','key'=>$noticeKey,
+        'scope'=>'ticketing','template_copy'=>$noticeItem[0]['defaults']]);
+    $noticeResult=brvtalMailAdminDispatch($pdo,'admin',7,'POST',$noticePreview,$audit);
+    admin_mail_check($noticeResult['synthetic']===true && $noticeResult['mail_sent']===false
+        && str_contains($noticeResult['template_copy']['message'],'Evento de prueba')
+        && count($events)===0,'event notice preview without send or audit write');
+}
 $recoveryItem = array_values(array_filter($catalogResponse['items'],
     static fn(array $item): bool => $item['key'] === 'ticket_recovery'));
 admin_mail_check(count($recoveryItem)===1 && $recoveryItem[0]['scope']==='ticketing',
