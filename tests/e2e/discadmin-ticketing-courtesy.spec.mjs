@@ -10,12 +10,12 @@ const invite=(id=5,status='issued',mail_state='queued')=>({id,event_id:1,event_t
 const issued=(id=5,replayed=false)=>({ok:true,data:{invite_id:id,replayed,queued:true,sent:false,qr:null}});
 const action=(id=5,status='queued')=>({ok:true,data:{invite_id:id,status,queued:status==='queued',sent:false}});
 
-async function start(page,responder,{rows=[invite()],legacy=false,readResponder=null}={}) {
+async function start(page,responder,{rows=[invite()],legacy=false,readResponder=null,beforeEmptyFix=false}={}) {
   await page.route('**/discadmin/t25-fixture.html',route=>route.fulfill({
     contentType:'text/html',body:'<!doctype html><html lang="es"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:16px;background:#050505;color:#f4f5f6;font:14px system-ui"><main class="ticketing"><div id="panel" data-ticketing-panel><section data-ticketing-records data-ticketing-csrf="synthetic-csrf"></section></div></main></body></html>'
   }));
   await page.route('**/discadmin/ticketing-courtesy.js',route=>route.fulfill({
-    contentType:'text/javascript',body:legacy?execFileSync('git',['show','d4970015449c59661369f4a8b17f5bcf1b4a8ba0:discadmin/ticketing-courtesy.js'],{encoding:'utf8'}):source
+    contentType:'text/javascript',body:legacy?execFileSync('git',['show','d4970015449c59661369f4a8b17f5bcf1b4a8ba0:discadmin/ticketing-courtesy.js'],{encoding:'utf8'}):beforeEmptyFix?execFileSync('git',['show','b6b6965d34a2daa8456a190aada756db71cba0af:discadmin/ticketing-courtesy.js'],{encoding:'utf8'}):source
   }));
   await page.route('**/api/ticketing/admin-courtesy.php',responder);
   await page.route('**/api/ticketing/admin-promos.php?catalog=1',route=>route.fulfill({
@@ -210,3 +210,80 @@ for(const width of [390,1440]) {
     }
   });
 }
+
+const emptyRead=route=>reply(route,{ok:true,data:{rows:[],catalog:[],totals:{},has_more:false,next_cursor:null}});
+for(const width of [390,1440]){
+  test('Cortesías #2382: catálogo vacío y navegación por teclado a Eventos a '+width+'px',async({page},info)=>{
+    await page.setViewportSize({width,height:900});
+    let writes=0;
+    const responder=route=>{writes++;return reply(route,issued());};
+    await start(page,responder,{beforeEmptyFix:true,readResponder:emptyRead});
+    await expect(page.getByText('No hay invitaciones para estos filtros.')).toBeVisible();
+    await capture('antes');
+    await start(page,responder,{readResponder:emptyRead});
+    const form=page.locator('[data-ticketing-courtesy] form').first();
+    const empty=form.getByRole('status');
+    await expect(empty).toHaveText('Ningún evento tiene cupo de cortesías. Asígnalo en Eventos, dentro de las boletas del evento.');
+    await expect(page.getByLabel('Evento',{exact:true})).toBeDisabled();
+    await expect(page.getByLabel('Boleta',{exact:true})).toBeDisabled();
+    await expect(page.getByRole('button',{name:'Emitir cortesía'})).toBeDisabled();
+    await form.evaluate(el=>el.dispatchEvent(new Event('submit',{cancelable:true})));
+    expect(writes).toBe(0);
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await capture('despues');
+    // The existing shell exposes window.go(section); record its exact invocation without production access.
+    await page.evaluate(()=>{
+      window.__courtesyNav=[];
+      window.go=async section=>{
+        window.__courtesyNav.push(section);
+        document.querySelector('#panel').textContent='Eventos';
+      };
+    });
+    const destination=form.getByRole('button',{name:'Ir a Eventos'});
+    await page.keyboard.press('Tab');
+    await expect(destination).toBeFocused();
+    const url=page.url();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#panel')).toHaveText('Eventos');
+    expect(await page.evaluate(()=>window.__courtesyNav)).toEqual(['events']);
+    expect(page.url()).toBe(url);
+    expect(writes).toBe(0);
+    async function capture(stage){
+      const png=await page.screenshot({fullPage:true});
+      await info.attach('2382-'+stage+'-'+width+'.png',{body:png,contentType:'image/png'});
+      // Only synthetic fixture evidence, emitted for this PR's visual review.
+      if(process.env.GITHUB_HEAD_REF==='work/issue-2382'){
+        const chunks=png.toString('base64').match(/.{1,1200}/g)||[];
+        chunks.forEach((chunk,index)=>console.log('VISUAL-2382-'+stage+'-'+width+':'+index+':'+chunk));
+      }
+    }
+  });
+}
+test('Cortesías #2382: error 503 distinto del vacío y recuperación del catálogo',async({page})=>{
+  let response='empty';
+  await start(page,route=>reply(route,issued()),{readResponder:route=>{
+    if(response==='error')return reply(route,{ok:false,error:'UNAVAILABLE'},503);
+    if(response==='empty')return emptyRead(route);
+    return reply(route,{ok:true,data:{rows:[],catalog,totals:{},has_more:false,next_cursor:null}});
+  }});
+  const form=page.locator('[data-ticketing-courtesy] form').first();
+  await expect(form.getByRole('status')).toContainText('Ningún evento');
+  response='error';
+  await page.getByRole('button',{name:'Consultar invitaciones'}).click();
+  await expect(form.getByRole('status')).toContainText('No se pudo cargar el catálogo');
+  await expect(form.getByRole('status')).not.toContainText('Ningún evento');
+  await expect(form.getByRole('button',{name:'Ir a Eventos'})).toBeHidden();
+  await expect(page.getByRole('button',{name:'Emitir cortesía'})).toBeDisabled();
+  response='valid';
+  await page.getByRole('button',{name:'Consultar invitaciones'}).click();
+  await expect(page.getByLabel('Evento',{exact:true})).toHaveValue('1');
+  await expect(page.getByLabel('Boleta',{exact:true}).locator('option')).toHaveCount(2);
+  await expect(form.getByRole('status')).toBeHidden();
+  await expect(page.getByRole('button',{name:'Emitir cortesía'})).toBeEnabled();
+});
+test('Cortesías #2382: el servidor confirma que la boleta no tiene cupo',async({page})=>{
+  await start(page,route=>reply(route,{ok:false,error:'COURTESY_CAPACITY'},409));
+  await fill(page);
+  await page.getByRole('button',{name:'Emitir cortesía'}).click();
+  await expect(page.locator('[data-courtesy-status]')).toContainText('Sin cupo de cortesías disponible para esta boleta');
+});
