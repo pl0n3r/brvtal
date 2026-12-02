@@ -17,7 +17,8 @@ return [
     'column-not-null-default:ticket_waitlist_offer_attempts.status=offered',
     'column-type:ticket_waitlist_offer_attempts.resolved_at_utc=datetime(6)',
     'column-nullable:ticket_waitlist_offer_attempts.resolved_at_utc',
-    "column-type:ticket_waitlist_offer_attempts.delivery_status=enum('pending','accepted','failed','unknown','suppressed')",
+    "column-type:ticket_waitlist_offer_attempts.delivery_status=" .
+        "enum('pending','accepted','failed','unknown','suppressed')",
     'column-not-null-default:ticket_waitlist_offer_attempts.delivery_status=pending',
     'column-type:ticket_waitlist_offer_attempts.delivery_recorded_at_utc=datetime(6)',
     'column-nullable:ticket_waitlist_offer_attempts.delivery_recorded_at_utc',

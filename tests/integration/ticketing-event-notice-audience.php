@@ -15,6 +15,12 @@ $sample=['id'=>1,'buyer_id'=>1,'event_id'=>7,'email'=>'a@example.test','buyer_st
     'status'=>'paid','terminal_entries'=>0,'channel'=>'wompi','verified'=>true,'issued'=>1,'used'=>0,'units'=>1,'pending_evidence'=>false];
 $other=['id'=>2,'email'=>' A@EXAMPLE.TEST ','channel'=>'pos']+$sample;
 noticeAssert(brvtalNoticeCounts([$sample,$other],7,'cancelled')['counts']['candidate_recipients']===1,'dedupe normalized identity across channels');
+$selection=brvtalNoticeClassify([$other,$sample],7,'cancelled');
+noticeAssert($selection===brvtalNoticeClassify([$sample,$other],7,'cancelled')
+    && $selection['candidates']===[['buyer_id'=>1,'witness_order_id'=>1,'mailbox'=>'a@example.test','groups'=>['issued']]],
+    'deterministic internal witness and normalized mailbox');
+noticeAssert(brvtalNoticeClassify([$sample,['email'=>'different@example.test','id'=>3]+$sample],7,'cancelled')
+    ===brvtalNoticeSnapshotUnknown(),'inconsistent mailbox for one buyer fails closed');
 $other['buyer_id']=2;
 noticeAssert(brvtalNoticeCounts([$sample,$other],7,'cancelled')['counts']['groups']['ambiguous_review']===1,'no inferred account merge');
 $other=['id'=>2,'buyer_status'=>'blocked']+$sample;
@@ -97,6 +103,19 @@ try {
     noticeAssert($g['issued']===2&&$g['used']===1&&$g['courtesy']===1&&$g['approved_without_issuance']===1,'verified Wompi/POS, draft courtesy and no issuance');
     noticeAssert($g['pending_review']===1&&$g['blocked_review']===1&&$g['terminal_review']===2&&$g['ambiguous_review']===1&&$g['unverified_review']===2,'negative proof/status groups');
     noticeAssert($p['send_authorized']===false&&!str_contains(json_encode($p),'@')&&$p===brvtalNoticePreview($db,7,'owner'),'repeatable aggregate only');
+    noticeAssert(brvtalNoticeSnapshot($db,7,'owner')===brvtalNoticeSnapshotUnknown(),'no caller transaction');
+    $db->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+    $db->beginTransaction();
+    $internal=brvtalNoticeSnapshot($db,7,'owner');
+    noticeAssert($internal['preview']===$p && array_column($internal['candidates'],'buyer_id')===[1,2,3,4]
+        && array_column($internal['candidates'],'witness_order_id')===[1,3,4,5]
+        && $internal['candidates'][0]['groups']===['issued','used'],'same canonical candidates and deterministic witnesses');
+    noticeAssert(brvtalNoticeSnapshot($db,99,'owner')===brvtalNoticeSnapshotUnknown()
+        && brvtalNoticePreview($db,7,'owner')===brvtalNoticeUnknown() && $db->inTransaction(),
+        'unknown/no nested preview preserves caller transaction');
+    try {brvtalNoticeSnapshot($db,7,'door');throw new RuntimeException('snapshot role bypass');}
+    catch (DomainException $e) {noticeAssert($e->getMessage()==='FORBIDDEN'&&$db->inTransaction(),'snapshot role gate');}
+    $db->rollBack();
     noticeAssert(brvtalNoticePreview($db,8,'owner')['counts']['candidate_recipients']===1,'other event independent');
     noticeAssert(brvtalNoticePreview($db,9,'owner')['counts']['candidate_recipients']===0,'known empty scope');
     noticeAssert(brvtalNoticePreview($db,99,'owner')['counts']===null,'absent incident unknown');
@@ -108,6 +127,10 @@ try {
     try {brvtalNoticePreview($db,7,'owner');throw new RuntimeException('sandbox bypass');}
     catch (DomainException $e) {noticeAssert($e->getMessage()==='NOTICE_SANDBOX_ONLY','production disabled');}
     finally {putenv('BRVTAL_INTEGRATION_TESTS=1');}
+    $db->beginTransaction(); putenv('BRVTAL_INTEGRATION_TESTS=0');
+    try {brvtalNoticeSnapshot($db,7,'owner');throw new RuntimeException('snapshot sandbox bypass');}
+    catch (DomainException $e) {noticeAssert($e->getMessage()==='NOTICE_SANDBOX_ONLY'&&$db->inTransaction(),'snapshot fixture gate');}
+    finally {putenv('BRVTAL_INTEGRATION_TESTS=1');$db->rollBack();}
     noticeAssert($fingerprint()===$before&&!$db->inTransaction(),'no persisted change or transaction leak');
     // #2131: a discounted Wompi order has a gross line and a lower collected total.
     $db->exec('UPDATE ticket_order_items SET subtotal_cop=120,unit_price_cop=120 WHERE order_id=14');
@@ -133,6 +156,10 @@ try {
     $db->exec('DELETE FROM ticket_promo_redemptions');
     for ($id=1000;$id<=1200;$id++) $db->exec("INSERT INTO ticket_orders VALUES($id,9,1,'pending','COP',100)");
     noticeAssert(brvtalNoticePreview($db,9,'owner')['counts']===null,'over-limit unknown, never truncated');
+    $db->beginTransaction();
+    noticeAssert(brvtalNoticeSnapshot($db,9,'owner')===brvtalNoticeSnapshotUnknown()&&$db->inTransaction(),
+        'over-limit snapshot has no partial candidates');
+    $db->rollBack();
     $db->exec("INSERT INTO ticket_payment_webhook_events VALUES(1,'tx-1','VOIDED')");
     noticeAssert(brvtalNoticePreview($db,7,'owner')['counts']['groups']['mixed_review']===1,'contradictory signed status needs review across same identity');
     $db->exec('RENAME TABLE ticket_promo_redemptions TO promo_unavailable');
