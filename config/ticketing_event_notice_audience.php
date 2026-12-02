@@ -43,20 +43,47 @@ function brvtalNoticeWithinBudget(PDO $db,int $event): bool
     return true;
 }
 
-/** Read a coherent snapshot. No production enable switch, writes or delivery. */
-function brvtalNoticePreview(PDO $db,int $event,string $role): array
+function brvtalNoticeRequireFixture(PDO $db,string $role): void
 {
     if (!brvtalTicketingCan($role,'refund')) throw new DomainException('FORBIDDEN');
     if (getenv('BRVTAL_INTEGRATION_TESTS')!=='1' || !preg_match('/^brvtal_test[a-zA-Z0-9_]*$/D',
         (string)$db->query('SELECT DATABASE()')->fetchColumn())) throw new DomainException('NOTICE_SANDBOX_ONLY');
+}
+
+/** Public aggregate only. This wrapper owns its read-only transaction. */
+function brvtalNoticePreview(PDO $db,int $event,string $role): array
+{
+    brvtalNoticeRequireFixture($db,$role);
     if ($event<1 || $db->inTransaction()) return brvtalNoticeUnknown();
     try {
         $db->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
         $db->beginTransaction();
+        return brvtalNoticeSnapshot($db,$event,$role)['preview'];
+    } catch (Throwable) {
+        return brvtalNoticeUnknown();
+    } finally {
+        if ($db->inTransaction()) $db->rollBack();
+    }
+}
+
+function brvtalNoticeSnapshotUnknown(): array
+{
+    return ['preview'=>brvtalNoticeUnknown(),'candidates'=>[]];
+}
+
+/** Internal only: mailbox/order witnesses must never leave the trusted caller.
+ * A snapshot is not authorization. Caller owns isolation, locks and lifecycle;
+ * confirmation must obtain current evidence under its own locks before writing.
+ */
+function brvtalNoticeSnapshot(PDO $db,int $event,string $role): array
+{
+    brvtalNoticeRequireFixture($db,$role);
+    if ($event<1 || !$db->inTransaction()) return brvtalNoticeSnapshotUnknown();
+    try {
         $q=$db->prepare('SELECT d.cause FROM events e JOIN ticket_refund_event_decisions d ON d.event_id=e.id WHERE e.id=?');
         $q->execute([$event]); $cause=$q->fetchColumn();
         if (!in_array($cause,['cancelled','postponed'],true) || in_array(false,brvtalTicketAdminPaymentSchema($db),true)
-            || !brvtalNoticeWithinBudget($db,$event)) return brvtalNoticeUnknown();
+            || !brvtalNoticeWithinBudget($db,$event)) return brvtalNoticeSnapshotUnknown();
         $q=$db->prepare(<<<'SQL'
 WITH target AS (
  SELECT o.id,o.event_id,o.buyer_id,o.status,o.currency,o.total_cop,b.email,b.status AS buyer_status
@@ -124,14 +151,14 @@ SELECT t.*,COALESCE(i.item_count,0) AS item_count,COALESCE(i.units,0) AS units,C
  LEFT JOIN attempts a ON a.order_id=t.id LEFT JOIN courtesy c ON c.order_id=t.id ORDER BY t.id
 SQL);
         $q->execute([$event]); $rows=$q->fetchAll(PDO::FETCH_ASSOC);
-        if (count($rows)>BRVTAL_NOTICE_ORDER_LIMIT) return brvtalNoticeUnknown();
+        if (count($rows)>BRVTAL_NOTICE_ORDER_LIMIT) return brvtalNoticeSnapshotUnknown();
         $units=0;
         foreach ($rows as &$r) {
             foreach (['item_count','units','amount','bad_items','entry_count','issued','used','terminal_entries','bad_entries',
                 'attempt_count','approval_count','verified_approvals','pending_attempts','courtesy_count','courtesy_verified',
                 'pos_count','pending_holds','promo_count','promo_verified'] as $key) $r[$key]=(int)$r[$key];
             $units+=$r['units'];
-            if ($units>BRVTAL_NOTICE_ROW_LIMIT) return brvtalNoticeUnknown();
+            if ($units>BRVTAL_NOTICE_ROW_LIMIT) return brvtalNoticeSnapshotUnknown();
             // Discounted orders require one exact redemption and verified Wompi evidence.
             $amountConsistent=($r['promo_count']===0 && $r['amount']===(int)$r['total_cop'])
                 || ($r['promo_count']===1 && $r['promo_verified']===1 && $r['verified_approvals']===1
@@ -152,11 +179,9 @@ SQL);
             $r['pending_evidence']=$r['pending_attempts']>0 || $r['pending_holds']>0;
         }
         unset($r);
-        return brvtalNoticeCounts($rows,$event,$cause);
+        return brvtalNoticeClassify($rows,$event,$cause);
     } catch (Throwable) {
-        return brvtalNoticeUnknown();
-    } finally {
-        if ($db->inTransaction()) $db->rollBack();
+        return brvtalNoticeSnapshotUnknown();
     }
 }
 
@@ -164,10 +189,16 @@ SQL);
  * No group is a final legal inclusion or consent decision. */
 function brvtalNoticeCounts(array $rows, int $eventId, ?string $cause, int $limit=BRVTAL_NOTICE_ORDER_LIMIT): array
 {
-    $unknown = brvtalNoticeUnknown();
+    return brvtalNoticeClassify($rows,$eventId,$cause,$limit)['preview'];
+}
+
+/** Internal classification; candidates are evidence, never a legal inclusion decision. */
+function brvtalNoticeClassify(array $rows,int $eventId,?string $cause,int $limit=BRVTAL_NOTICE_ORDER_LIMIT): array
+{
+    $unknown = brvtalNoticeSnapshotUnknown();
     if ($eventId < 1 || !in_array($cause,['cancelled','postponed'],true) || count($rows)>$limit) return $unknown;
     $counts = array_fill_keys(['issued','used','courtesy','approved_without_issuance','pending_review','terminal_review','blocked_review','ambiguous_review','mixed_review','unverified_review'],0);
-    $recipients=[]; $missing=0; $seen=[];
+    $recipients=[]; $missing=0; $seen=[]; $buyerMailboxes=[];
     foreach ($rows as $row) {
         if ((int)$row['event_id']!==$eventId) return $unknown;
         $order=(int)$row['id'];
@@ -177,13 +208,17 @@ function brvtalNoticeCounts(array $rows, int $eventId, ?string $cause, int $limi
         if (strlen($email)>190 || !filter_var($email,FILTER_VALIDATE_EMAIL) || (int)($row['buyer_id']??0)<1) {
             ++$missing; continue;
         }
+        $buyer=(int)$row['buyer_id'];
+        if (isset($buyerMailboxes[$buyer]) && $buyerMailboxes[$buyer]!==$email) return $unknown;
+        $buyerMailboxes[$buyer]=$email;
         $groups=brvtalNoticeOrderGroups($row);
-        $recipients[$email]??=['buyer_ids'=>[],'groups'=>[]];
-        $recipients[$email]['buyer_ids'][(int)$row['buyer_id']]=true;
+        $recipients[$email]??=['buyer_ids'=>[],'groups'=>[],'witness_order_id'=>$order];
+        $recipients[$email]['buyer_ids'][$buyer]=true;
+        $recipients[$email]['witness_order_id']=min($recipients[$email]['witness_order_id'],$order);
         foreach ($groups as $group) $recipients[$email]['groups'][$group]=true;
     }
-    $candidates=0; $review=0;
-    foreach ($recipients as $recipient) {
+    $candidates=[]; $review=0;
+    foreach ($recipients as $email=>$recipient) {
         $groups=array_keys($recipient['groups']);
         $candidateGroups=array_intersect($groups,['issued','used','courtesy','approved_without_issuance']);
         $reviewGroups=array_diff($groups,$candidateGroups);
@@ -192,11 +227,18 @@ function brvtalNoticeCounts(array $rows, int $eventId, ?string $cause, int $limi
         elseif ($candidateGroups && $reviewGroups) $groups=['mixed_review'];
         elseif ($reviewGroups) $groups=count($reviewGroups)===1?array_values($reviewGroups):['mixed_review'];
         if (!array_intersect($groups,['issued','used','courtesy','approved_without_issuance'])) ++$review;
-        else ++$candidates;
+        else {
+            sort($groups,SORT_STRING);
+            $buyer=array_key_first($recipient['buyer_ids']);
+            $candidates[$buyer]=['buyer_id'=>$buyer,'witness_order_id'=>$recipient['witness_order_id'],
+                'mailbox'=>$email,'groups'=>$groups];
+        }
         foreach ($groups as $group) ++$counts[$group];
     }
-    return ['state'=>'known','cause'=>$cause,'counts'=>['candidate_recipients'=>$candidates,'review_recipients'=>$review,
+    ksort($candidates,SORT_NUMERIC);
+    $preview=['state'=>'known','cause'=>$cause,'counts'=>['candidate_recipients'=>count($candidates),'review_recipients'=>$review,
         'orders_without_identity'=>$missing,'orders_examined'=>count($rows),'groups'=>$counts], 'send_authorized'=>false];
+    return ['preview'=>$preview,'candidates'=>array_values($candidates)];
 }
 
 function brvtalNoticeOrderGroups(array $r): array
