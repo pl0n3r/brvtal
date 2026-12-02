@@ -158,3 +158,26 @@ test('admin session uses rolling long-lived cookie without weakening core protec
   expect(auth).toContain('session_regenerate_id(true)');
   expect(auth).toContain('hash_equals($expected, $token)');
 });
+test('Glass keeps rounded dialogs and panels scrollable', async ({ page }) => {
+  await page.setViewportSize({width:1440, height:900});
+  await routeHarness(page, harness, `
+    <style>.modal{position:fixed;inset:0;padding:24px;overflow:auto}.modalbox{max-height:calc(100dvh - 48px);overflow:auto;padding:22px}</style>
+    <div class="shell"><main class="main">
+      <div class="modal">
+        <div class="modalbox">
+          <div style="height:2400px">Boletas</div><p id="last">Cupo para venta en línea</p>
+        </div>
+      </div>
+      <div class="brvtal-global-search-dialog">SEARCH</div>
+    </main></div>`);
+  await page.goto(harness);
+  await page.evaluate(() => { document.documentElement.dataset.discadminAppearance = 'glass'; });
+  const box = page.locator('.modalbox');
+  const style = await box.evaluate(el => ({overflow:getComputedStyle(el).overflowY, radius:getComputedStyle(el).borderTopLeftRadius}));
+  expect(style).toEqual({overflow:'auto', radius:'14px'});
+  await page.mouse.move(720, 450);
+  for (let i = 0; i < 12; i++) await page.mouse.wheel(0, 400);
+  await expect(page.locator('#last')).toBeInViewport();
+  expect(await box.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  expect(await page.locator('.brvtal-global-search-dialog').evaluate(el => getComputedStyle(el).overflowY)).toBe('hidden');
+});
