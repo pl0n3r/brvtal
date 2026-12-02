@@ -20,6 +20,7 @@ function issueMessage(result) {
 }
 
 function errorMessage(code) {
+  if(code==='COURTESY_CAPACITY'||code==='CAPACITY_NOT_CONFIGURED')return 'Sin cupo de cortesías disponible para esta boleta. Revisa el cupo en Eventos.';
   if(code==='MAIL_NOT_READY')return 'El correo aún no está configurado para este destinatario. No se emitió la cortesía.';
   if(code==='COURTESY_SCHEMA_MISSING')return 'La base de datos de cortesías no está preparada. No se emitió la cortesía.';
   return 'No autorizada o cupo no disponible. No se presume emisión.';
@@ -44,6 +45,12 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   const note=document.createElement('p');
   note.textContent='Las cortesías no generan cobros. El QR se envía al correo del invitado cuando el servicio está habilitado.';
   const form=document.createElement('form');form.className='tk-form';
+  const guidance=document.createElement('div');guidance.className='tk-footer';
+  const guidanceText=document.createElement('p');guidanceText.className='tk-summary';guidanceText.setAttribute('role','status');
+  const openEvents=document.createElement('button');openEvents.type='button';openEvents.className='tk-button';
+  openEvents.textContent='Ir a Eventos';openEvents.hidden=true;
+  guidance.append(guidanceText,openEvents);form.append(guidance);
+  guidanceText.textContent='Consultando eventos…';
   const make=(name,label,type='text')=>{
     const wrap=document.createElement('div');wrap.className='tk-field';
     const title=document.createElement('label');title.htmlFor='tk-courtesy-'+name;title.textContent=label;
@@ -94,13 +101,25 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   const more=button('Cargar más',()=>void load(true));more.hidden=true;
   let catalog=[],cursor=null,request=0,query='',pendingIssue=null,busy=false,ready=false;
   const alive=()=>active()&&section.isConnected;
+  openEvents.addEventListener('click',async()=>{
+    if(!alive()||busy||!ready||catalog.length)return;
+    try{
+      if(typeof window.go!=='function')throw new Error('NO_NAVIGATION');
+      await window.go('events');
+    }catch{if(alive())guidanceText.textContent='No se pudo abrir Eventos. Usa el menú Eventos para asignar el cupo de cortesías.';}
+  });
+  function showGuidance(message,empty=false){
+    guidanceText.textContent=message;openEvents.hidden=!empty;
+    guidance.classList.toggle('tk-footer',Boolean(message));guidance.hidden=!message;
+  }
   const labelFor=(pairs,value)=>pairs.find(([v])=>v===value)?.[1]||'Desconocido';
   const summary=row=>['Cortesía #'+row.id,row.event_title,row.ticket_type_name,labelFor(categories,row.category),
     row.created_at_utc+' UTC',labelFor(states,row.status),mail[row.mail_state]||mail.unknown,
     'Reenvíos: '+row.resend_requests,row.incident?'Incidencia de estado':''].filter(Boolean).join(' · ');
   const sync=()=>{
     for(const el of section.querySelectorAll('button'))el.disabled=busy;
-    submit.disabled=busy||!ready||!catalog.length;event.disabled=busy||!ready;ticket.disabled=busy||!ready;
+    submit.disabled=busy||!ready||!catalog.length;event.disabled=busy||!ready||!catalog.length;
+    ticket.disabled=busy||!ready||!event.value||!typeChoices(event.value).length;
   };
   function setOptions(select,items,placeholder) {
     const value=select.value;
@@ -110,12 +129,18 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   const eventChoices=()=>[...new Map(catalog.map(row=>[row.event_id,row.event_title]))];
   const typeChoices=id=>catalog.filter(row=>!id||String(row.event_id)===id)
     .map(row=>[row.ticket_type_id,row.ticket_type_name]);
-  function fillTickets(){setOptions(ticket,event.value?typeChoices(event.value):[],'Elige una boleta');}
+  function fillTickets(){
+    const choices=event.value?typeChoices(event.value):[];
+    setOptions(ticket,choices,event.value&&!choices.length?'Sin cupo de cortesías en este evento':'Elige una boleta');
+    sync();
+  }
   function fillFilters(){setOptions(filterType,typeChoices(filterEvent.value),'Todas');}
   function setCatalog(rows){
     catalog=rows;setOptions(event,eventChoices(),'Elige un evento');
     if(!event.value&&eventChoices().length===1)event.value=String(eventChoices()[0][0]);
-    fillTickets();setOptions(filterEvent,eventChoices(),'Todos');fillFilters();ready=true;sync();
+    fillTickets();setOptions(filterEvent,eventChoices(),'Todos');fillFilters();ready=true;
+    showGuidance(catalog.length?'':'Ningún evento tiene cupo de cortesías. Asígnalo en Eventos, dentro de las boletas del evento.',!catalog.length);
+    sync();
   }
   event.addEventListener('change',fillTickets);filterEvent.addEventListener('change',fillFilters);
   const eligible=row=>row?.status==='issued'&&row.invite_status==='issued'&&row.incident===false;
@@ -181,7 +206,8 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
       listStatus.textContent=states.map(([v,t])=>t+': '+(data.totals?.[v]??0)).join(' · ');
     }catch{
       if(!alive()||token!==request)return;
-      ready=false;results.replaceChildren();sync();
+      ready=false;results.replaceChildren();
+      showGuidance('No se pudo cargar el catálogo de eventos. Vuelve a consultar las invitaciones.');sync();
       listStatus.textContent='No se pudieron consultar las invitaciones. Vuelve a consultar.';
     }
   }
@@ -230,7 +256,7 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   // The fingerprint is compared on submit: editing back to the same values preserves retries.
   form.addEventListener('submit',e=>{
     e.preventDefault();
-    if (busy || !ready) return;
+    if (busy || !ready || !catalog.length) return;
     const values=Object.fromEntries(new FormData(form));
     const eventId=Number(values.event_id),typeId=Number(values.ticket_type_id);
     if(!Number.isSafeInteger(eventId)||eventId<1||!Number.isSafeInteger(typeId)||typeId<1)return;
