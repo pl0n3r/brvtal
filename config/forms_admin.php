@@ -30,6 +30,34 @@ function brvtalFormsAdminDate(string $value, bool $exclusiveEnd = false): string
         ->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s.u');
 }
 
+/** Immutable identity scope; state/date may change while a cursor is in use. */
+function brvtalFormsAdminScope(array $input): array
+{
+    $where = [];
+    $args = [];
+    if (isset($input['form_key'])) {
+        $form = $input['form_key'];
+        if (!preg_match('/\A[a-z][a-z0-9_]{0,63}\z/', $form)) {
+            throw new InvalidArgumentException('INVALID_FILTER');
+        }
+        $where[] = 'e.form_key=?';
+        $args[] = $form;
+    }
+    if (isset($input['event_id'])) {
+        $event = $input['event_id'];
+        if (!preg_match('/\A[1-9][0-9]{0,9}\z/', $event)
+            || (strlen($event) === 10 && strcmp($event, '4294967295') > 0)) {
+            throw new InvalidArgumentException('INVALID_FILTER');
+        }
+        $where[] = 'EXISTS (SELECT 1 FROM event_rsvp_entries r WHERE r.entry_id=e.entry_id AND r.event_id=?)';
+        $args[] = $event;
+    }
+    if (!$where) {
+        throw new InvalidArgumentException('INVALID_FILTER');
+    }
+    return [$where, $args];
+}
+
 /** Build only allowlisted predicates; all user values are bound parameters. */
 function brvtalFormsAdminFilters(array $input): array
 {
@@ -41,7 +69,7 @@ function brvtalFormsAdminFilters(array $input): array
     $view = $input['view'] ?? 'catalog';
     $allowed = match ($view) {
         'catalog' => ['view'],
-        'list' => ['view', 'form_key', 'state', 'management_state', 'from', 'to', 'limit', 'cursor'],
+        'list' => ['view', 'form_key', 'event_id', 'state', 'management_state', 'from', 'to', 'limit', 'cursor'],
         'detail' => ['view', 'form_key', 'entry_id'],
         default => throw new InvalidArgumentException('INVALID_FILTER'),
     };
@@ -49,12 +77,7 @@ function brvtalFormsAdminFilters(array $input): array
         throw new InvalidArgumentException('INVALID_FILTER');
     }
     if ($view === 'catalog') return [$view, [], [], 50];
-    $form = $input['form_key'] ?? '';
-    if (!preg_match('/\A[a-z][a-z0-9_]{0,63}\z/', $form)) {
-        throw new InvalidArgumentException('INVALID_FILTER');
-    }
-    $where = ['e.form_key=?'];
-    $args = [$form];
+    [$where, $args] = brvtalFormsAdminScope($input);
     if ($view === 'detail') {
         if (!preg_match('/\A[a-f0-9]{32}\z/', $input['entry_id'] ?? '')) {
             throw new InvalidArgumentException('INVALID_FILTER');
@@ -178,8 +201,10 @@ function brvtalFormsAdminReadSnapshot(PDO $pdo, array $input): array
     $q->execute($args);
     $total=(int)$q->fetchColumn();
     if (isset($input['cursor'])) {
-        $q=$pdo->prepare('SELECT created_at_utc FROM form_entries WHERE form_key=? AND entry_id=UNHEX(?)');
-        $q->execute([$input['form_key'], $input['cursor']]);
+        [$scope, $scopeArgs] = brvtalFormsAdminScope($input);
+        $scopePredicate = implode(' AND ', $scope);
+        $q=$pdo->prepare("SELECT e.created_at_utc FROM form_entries e WHERE $scopePredicate AND e.entry_id=UNHEX(?)");
+        $q->execute([...$scopeArgs, $input['cursor']]);
         $date=$q->fetchColumn();
         if (!is_string($date)) {
             throw new InvalidArgumentException('INVALID_FILTER');
@@ -317,7 +342,7 @@ function brvtalFormsAdminAction(PDO $pdo, int $actor, array $input): array
 /** POST export uses exactly the list filter vocabulary, never pagination. */
 function brvtalFormsAdminExportFilters(array $input): array
 {
-    if (array_diff(array_keys($input), ['form_key','state','management_state','from','to'])) {
+    if (array_diff(array_keys($input), ['form_key','event_id','state','management_state','from','to'])) {
         throw new InvalidArgumentException('INVALID_FILTER');
     }
     [, $where, $args] = brvtalFormsAdminFilters(['view'=>'list'] + $input);

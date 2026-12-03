@@ -66,9 +66,28 @@ try {
             'fixture','fixture-v1','fixture-only','2099-12-01 00:00:00',$state,$state==='redacted'?'2026-11-12 00:00:00':null]);
         $intent->execute([$id,$i===3?'suppressed':($i%2===0?'enqueued':'pending'),$date]);
     }
+    // Real RSVP migration; associations survive unlinking and may span old form keys.
+    $pdo->exec('CREATE TABLE events (id INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB');
+    $pdo->exec('INSERT INTO events VALUES (1),(2),(3)');
+    foreach (['migration_forms_registry_01.sql','migration_forms_rsvp_01.sql'] as $file) {
+        $sql=preg_replace('/^\h*--[^\r\n]*$/m','',(string)file_get_contents(__DIR__.'/../../database/'.$file));
+        foreach (explode(';',$sql) as $stmt) if (trim($stmt)!=='') $pdo->exec($stmt);
+    }
+    $pdo->exec("INSERT INTO form_publication_policies
+        SELECT form_key,version_number,definition_sha256,'fixture-v1','{}','{}',UTC_TIMESTAMP(6)
+        FROM form_definition_versions WHERE (form_key='contact' AND version_number=2) OR form_key='feedback'");
+    $pdo->exec("INSERT INTO form_definition_registry(form_key,public_id,slug,draft_json,state,published_version_number,created_at_utc,updated_at_utc)
+        VALUES ('contact',UNHEX(REPEAT('a',32)),'contact','{}','active',2,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+        ('feedback',UNHEX(REPEAT('b',32)),'feedback','{}','active',1,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+    $pdo->exec("INSERT INTO event_rsvp_forms VALUES (1,UNHEX(REPEAT('b',32)),10),(2,UNHEX(REPEAT('a',32)),10)");
+    $association=$pdo->prepare('INSERT INTO event_rsvp_entries (entry_id,event_id) VALUES (UNHEX(?),?)');
+    foreach ([1=>[2,3,4,32,61],2=>[5,62]] as $event=>$entries) {
+        foreach ($entries as $number) $association->execute([sprintf('%032x',$number),$event]);
+    }
     $snapshot=static fn()=>[
         $pdo->query('SELECT * FROM form_entries ORDER BY entry_id')->fetchAll(PDO::FETCH_ASSOC),
         $pdo->query('SELECT * FROM form_notification_intents ORDER BY entry_id,action_key')->fetchAll(PDO::FETCH_ASSOC),
+        $pdo->query('SELECT * FROM event_rsvp_entries ORDER BY entry_id')->fetchAll(PDO::FETCH_ASSOC),
     ];
     $before=$snapshot();
     formsAdminCheck(!brvtalFormsAdminEnabled([])&&!brvtalFormsAdminEnabled(['forms'=>['admin_read_enabled'=>true]]),'privacy default closed');
@@ -132,6 +151,35 @@ try {
         $query['cursor']=$page['next_cursor'];
     } while($page['has_more']);
     formsAdminCheck(count($seen)===60,'stable cursor with tied timestamps');
+    $eventScope=['view'=>'list','event_id'=>'1','limit'=>'2'];
+    $get($eventScope,401,0); $get($eventScope,401,6);
+    foreach ([3,4,5] as $role) $get($eventScope,403,$role);
+    $eventSeen=[]; $eventCursor=null;
+    do {
+        $eventPage=$get($eventScope+($eventCursor===null?[]:['cursor'=>$eventCursor]))['data'];
+        formsAdminCheck($eventPage['total']===5 && count($eventPage['items'])<=2,'event-only total and page size');
+        foreach ($eventPage['items'] as $item) {
+            formsAdminCheck(!array_key_exists('payload_json',$item) && !in_array($item['entry_id'],$eventSeen,true),'minimal unique RSVP row');
+            $eventSeen[]=$item['entry_id'];
+        }
+        $eventCursor=$eventPage['next_cursor'];
+    } while ($eventPage['has_more']);
+    sort($eventSeen);
+    formsAdminCheck($eventSeen===array_map($id,[2,3,4,32,61]),'historical event scope across forms and versions');
+    $get($eventScope+['cursor'=>$id(5)],422);
+    $get($eventScope+['cursor'=>$id(6)],422);
+    $get($eventScope+['form_key'=>'feedback','cursor'=>$id(2)],422);
+    $combined=$get($eventScope+['form_key'=>'contact','state'=>'reviewed','from'=>'2026-11-10','to'=>'2026-11-10'])['data'];
+    formsAdminCheck($combined['total']===2 && array_column($combined['items'],'entry_id')===[$id(32),$id(4)],'event plus existing filters');
+    $otherEvent=$get(array_replace($eventScope,['event_id'=>'2']))['data'];
+    formsAdminCheck($otherEvent['total']===2 && array_column($otherEvent['items'],'entry_id')===[$id(62),$id(5)],'other event isolated');
+    foreach (['3','4294967295'] as $empty) formsAdminCheck($get(array_replace($eventScope,['event_id'=>$empty]))['data']['total']===0,'empty scope');
+    foreach (['0','-1','01','4294967296','1.0','1 OR 1=1',['1']] as $bad) $get(array_replace($eventScope,['event_id'=>$bad]),422);
+    $get(['view'=>'list'],422);
+    $get(['view'=>'catalog','event_id'=>'1'],422);
+    $get($detail+['event_id'=>'1'],422);
+    $pdo->exec('DELETE FROM event_rsvp_forms WHERE event_id=1');
+    formsAdminCheck($get($eventScope)['data']['total']===5,'unlink retains historic association');
     $received=['view'=>'list','form_key'=>'contact','state'=>'received','limit'=>'2'];
     $first=$get($received)['data'];
     $anchor=$first['next_cursor'];
@@ -237,6 +285,19 @@ try {
     formsAdminCheck(count($post(array_replace($export,['form_key'=>'feedback'])))===5,'other form scope');
     formsAdminCheck(count($post(array_replace($export,['form_key'=>'empty_form'])))===1,'header-only empty export');
     formsAdminCheck(count($post($export+['state'=>'redacted']))===1,'redacted filter yields no content');
+    $eventExport=['action'=>'export','event_id'=>'1'];
+    $post($eventExport,401,0); $post($eventExport,401,6);
+    foreach ([3,4,5] as $role) $post($eventExport,403,$role);
+    $post($eventExport,419,1,'incorrect');
+    foreach (['0','4294967296',1,['1']] as $bad) $post(array_replace($eventExport,['event_id'=>$bad]),422);
+    $post(['action'=>'export'],422);
+    $eventRows=$post($eventExport,200,2);
+    array_shift($eventRows);
+    $exportedIds=array_column($eventRows,0); sort($exportedIds);
+    formsAdminCheck($exportedIds===array_map($id,[2,32,61]),'event CSV across form keys, no redacted/expired/other event data');
+    formsAdminCheck(count($post($eventExport+['form_key'=>'contact']))===3,'event and form CSV scope');
+    formsAdminCheck(count($post($eventExport+['state'=>'redacted']))===1,'redacted event export remains header-only');
+    formsAdminCheck(count($post(array_replace($eventExport,['event_id'=>'3'])))===1,'empty event CSV');
     foreach (["=1","+1","-1","@SUM(1)","\u{200B}＝1","\rnormal"] as $formula) {
         formsAdminCheck(brvtalFormsAdminCsvCell($formula)==="'".$formula,'neutralize formula/control');
     }
@@ -246,6 +307,7 @@ try {
     file_put_contents($configFile,'<?php return '.var_export($config,true).';',LOCK_EX);
     $post($action,503);
     $post($export,503);
+    $post($eventExport,503);
     formsAdminCheck($get($detail)['data']['management_enabled']===false,'read-only capability');
     $post(['action'=>'unknown'],422);
     formsAdminHttp($url.'?id=2147483647',422,$cookies[1],'POST',$action,$tokens[1]);
@@ -257,6 +319,8 @@ try {
     $config['forms']['privacy_approved']=false;
     file_put_contents($configFile,'<?php return '.var_export($config,true).';',LOCK_EX);
     $get($detail,503);
+    $get($eventScope,503);
+    $post($eventExport,503);
     $post($export,503);
     formsAdminCheck((int)$pdo->query('SELECT COUNT(*) FROM form_entries')->fetchColumn()===64
         && (int)$pdo->query('SELECT COUNT(*) FROM form_notification_intents')->fetchColumn()===64,'entry and intent counts preserved');
@@ -271,6 +335,7 @@ try {
         if ($i===1007) formsAdminCheck(count($post($export))===1001,'exact maximum accepted');
     }
     formsAdminCheck($post($export,422)['error']==='EXPORT_LIMIT_EXCEEDED','overflow explicit, not truncated');
+    echo "BRVTAL_RSVP_INBOX_SCOPE_PASS: historical event list, count, cursor, export and guards.\n";
     echo "BRVTAL forms admin synthetic MariaDB and canonical HTTP auth passed.\n";
 } finally {
     if(is_resource($process)){proc_terminate($process);proc_close($process);}
