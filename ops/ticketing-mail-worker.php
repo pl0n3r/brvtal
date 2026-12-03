@@ -156,6 +156,20 @@ function brvtal_ticket_mail_worker_cycle(
                 ? brvtal_ticket_mail_worker_forms($pdo, $context['forms_config'], $gate['mail'])
                 : 'unavailable';
         }
+        if ($name === 'state' && array_key_exists('notice_config', $context)) {
+            $output['notices'] = 'disabled';
+            if ($context['notice_config'] === '1') {
+                $output['notices'] = 'not_ready';
+                if ($gate['mail'] === 'ready') {
+                    try {
+                        require_once dirname(__DIR__) . '/config/ticketing_event_notice_dispatch.php';
+                        $output['notices'] = brvtalNoticeWorker($pdo);
+                    } catch (Throwable) {
+                        $output['notices'] = 'unavailable';
+                    }
+                }
+            }
+        }
         $authorization = $name === 'issue' ? $gate['issue'] : $gate['mail'];
         if ($authorization !== 'ready') {
             $output[$name] = $authorization;
@@ -170,7 +184,8 @@ function brvtal_ticket_mail_worker_cycle(
     $ok = in_array($output['reconcile'], ['idle','approved','duplicate'], true)
         && in_array($output['issue'], ['idle','issued','duplicate'], true)
         && in_array($output['state'], ['idle','accepted','suppressed'], true)
-        && in_array($output['forms'] ?? 'disabled', ['disabled','idle','enqueued','suppressed'], true);
+        && in_array($output['forms'] ?? 'disabled', ['disabled','idle','enqueued','suppressed'], true)
+        && in_array($output['notices'] ?? 'disabled', ['disabled','idle','enqueued','suppressed'], true);
     return ['output' => $output, 'exit_code' => $ok ? 0 : 1];
 }
 
@@ -215,6 +230,11 @@ $preflight = static function () use ($root): array {
     $secret = static fn(string $key): string => brvtal_secret_value($key, null, $config, $pdo);
     $gate = brvtal_ticket_mail_worker_gate($secret);
     $context = compact('pdo', 'gate');
+    // Server environment only; absent preserves the legacy output and is OFF.
+    $noticeFlag = getenv('BRVTAL_EVENT_NOTICE_WORKER_ENABLED');
+    if ($noticeFlag !== false) {
+        $context['notice_config'] = $noticeFlag;
+    }
     if (is_array($config['forms'] ?? null) && array_key_exists('notifications', $config['forms'])) {
         $context['forms_config'] = $config;
     }

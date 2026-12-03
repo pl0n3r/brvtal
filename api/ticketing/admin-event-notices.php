@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__.'/../../config/admin_auth.php';
-require_once __DIR__.'/../../config/ticketing_event_notice_confirm.php';
+require_once __DIR__.'/../../config/ticketing_event_notice_dispatch.php';
 header('Cache-Control: no-store, private');
 header('X-Content-Type-Options: nosniff');
 if (!brvtal_admin_cookie_secure()) json_response(['ok'=>false,'error'=>'HTTPS_REQUIRED'],403);
@@ -26,6 +26,15 @@ try {
             throw new InvalidArgumentException('INVALID_COMMAND');
         $result=brvtalNoticeMutate($db,(int)($_SESSION['admin_id']??0),(int)($_SESSION['credential_epoch']??0),$command);
         json_response(['ok'=>true,'data'=>$result]);
+    }
+    if (($_GET['operation']??null)==='progress') {
+        if (count($_GET)!==3) {
+            throw new InvalidArgumentException('INVALID_FILTER');
+        }
+        $event=brvtalNoticeEventId(['event_id'=>$_GET['event_id']??null]);
+        $revision=brvtalNoticeEventId(['event_id'=>$_GET['revision']??null]);
+        $progress=brvtalNoticeProgress($db, $event, $revision, (int)($_SESSION['admin_id']??0));
+        json_response(['ok'=>true,'data'=>$progress,'read_only'=>true]);
     }
     $event=brvtalNoticeEventId($_GET);
     $q=$db->prepare('SELECT staff_role FROM admins WHERE id=? AND is_active=1 LIMIT 1');

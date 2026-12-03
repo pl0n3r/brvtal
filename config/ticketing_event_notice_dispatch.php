@@ -176,3 +176,133 @@ function brvtalNoticeDispatch(PDO $db, int $notice, int $revision, int $limit=20
         throw $e;
     }
 }
+
+/** A bounded synthetic-only producer stage; the existing mail stage owns transport. */
+function brvtalNoticeWorker(PDO $db): string
+{
+    if (getenv('BRVTAL_EVENT_NOTICE_WORKER_ENABLED') !== '1') {
+        return 'disabled';
+    }
+    brvtalNoticeDispatchKey($db);
+    if (brvtal_secret_value('BRVTAL_TICKET_MAIL_TESTING') !== '1'
+        || brvtal_secret_value('BRVTAL_TICKET_MAIL_MODE') !== 'mock'
+        || brvtal_secret_value('BRVTAL_TICKET_MAIL_ALLOW_LIVE') === '1') {
+        return 'not_ready';
+    }
+    // Five revisions, at most four recipients each: bounded independently of mail.
+    $jobs = $db->query("SELECT r.notice_id,r.revision FROM ticket_event_notice_revisions r
+        WHERE r.confirmed=1 AND r.cancelled_at_utc IS NULL
+        AND EXISTS (SELECT 1 FROM ticket_event_notice_recipients i WHERE i.notice_id=r.notice_id
+            AND i.revision=r.revision AND i.intent_state='pending')
+        AND NOT EXISTS (SELECT 1 FROM ticket_event_notice_revisions newer
+            WHERE newer.notice_id=r.notice_id AND newer.revision>r.revision)
+        ORDER BY r.notice_id,r.revision LIMIT 5")->fetchAll(PDO::FETCH_ASSOC);
+    $state = 'idle';
+    $rank = ['idle'=>0,'suppressed'=>1,'enqueued'=>2,'deferred'=>3,'failed'=>4,'unavailable'=>5];
+    foreach ($jobs as $job) {
+        try {
+            $batch = brvtalNoticeDispatch($db, (int)$job['notice_id'], (int)$job['revision'], 4);
+            $states = $batch['state'] === 'deferred' ? ['pending'] : array_column($batch['results'], 'state');
+            foreach ($states as $intent) {
+                $next = match ($intent) {
+                    'pending'=>'deferred', 'error'=>'failed', 'enqueued'=>'enqueued', 'suppressed'=>'suppressed',
+                    default=>'unavailable',
+                };
+                if ($rank[$next] > $rank[$state]) {
+                    $state = $next;
+                }
+            }
+        } catch (Throwable) {
+            $state = 'unavailable';
+        }
+    }
+    return $state;
+}
+
+/** Read-only event expediente: refund permission, not global mail history access. */
+function brvtalNoticeProgress(PDO $db, int $event, int $revision, int $actor): array
+{
+    brvtalNoticeDispatchKey($db);
+    if ($event < 1 || $revision < 1 || $db->inTransaction()) {
+        throw new InvalidArgumentException('INVALID_FILTER');
+    }
+    $db->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+    $db->beginTransaction();
+    try {
+        $admin = brvtalNoticeRow($db, 'SELECT staff_role FROM admins WHERE id=? AND is_active=1', [$actor]);
+        brvtalNoticeRequireFixture($db, (string)($admin['staff_role'] ?? ''));
+        $r = brvtalNoticeRow(
+            $db,
+            'SELECT r.notice_id,r.audience_count,r.template_key,v.version_number
+            FROM ticket_event_notice_revisions r JOIN ticket_event_notices n ON n.id=r.notice_id
+            JOIN ticket_refund_event_decisions d ON d.event_id=n.event_id AND d.cause=n.cause
+                AND d.declared_at_utc=n.decision_declared_at_utc
+            JOIN mail_template_versions v ON v.id=r.template_version_id AND v.template_id=r.template_id
+            WHERE r.event_id=? AND r.revision=? AND r.confirmed=1',
+            [$event, $revision]
+        );
+        if (!$r || (int)$r['audience_count'] > BRVTAL_NOTICE_ORDER_LIMIT) {
+            throw new DomainException('NOTICE_CONFLICT');
+        }
+        $q = $db->prepare("SELECT i.intent_state,o.id AS mail_id,o.state AS local_state,o.attempts,
+            o.provider_message_id,o.accepted_at,h.id AS history_id,h.delivery_state,h.resend_email_id
+            FROM ticket_event_notice_recipients i
+            LEFT JOIN ticket_mail_outbox o ON o.id=i.outbox_id
+                AND o.message_key=CONCAT('event_notice:',i.notice_id,':',i.revision,':',i.buyer_id)
+                AND o.related_ref=CONCAT('event:',i.event_id) AND o.template_key=? AND o.template_version=?
+            LEFT JOIN ticket_mail_history h ON h.outbox_id=o.id AND BINARY h.message_key=BINARY o.message_key
+                AND h.event_id=i.event_id AND h.buyer_id=i.buyer_id AND h.order_id IS NULL AND h.ticket_id IS NULL
+                AND h.template_key=o.template_key
+            WHERE i.notice_id=? AND i.revision=? AND i.event_id=? ORDER BY i.buyer_id LIMIT 201");
+        $q->execute([$r['template_key'], $r['version_number'], $r['notice_id'], $revision, $event]);
+        $rows = $q->fetchAll(PDO::FETCH_ASSOC);
+        if (count($rows) !== (int)$r['audience_count']) {
+            throw new DomainException('NOTICE_CONFLICT');
+        }
+        $counts = array_fill_keys(['pending','suppressed','error','queued','retry','sending','uncertain',
+            'failed','accepted','deferred','delivered','bounced','unknown'], 0);
+        $recipients = [];
+        $attempts = 0;
+        foreach ($rows as $row) {
+            $intent = $row['intent_state'];
+            $local = 'none';
+            $provider = 'none';
+            $tries = 0;
+            $state = $intent;
+            if ($intent === 'enqueued') {
+                $state = 'unknown';
+                $local = 'unknown';
+                $provider = 'unknown';
+                if ($row['mail_id'] !== null && $row['history_id'] !== null
+                    && in_array($row['local_state'],
+                        ['queued','retry','sending','uncertain','failed','suppressed','accepted'], true)
+                ) {
+                    $tries = (int)$row['attempts'];
+                    $local = $row['local_state'];
+                    $receipt = $row['provider_message_id'];
+                    if (is_string($receipt) && $receipt !== '' && $receipt === $row['resend_email_id']
+                        && $row['accepted_at'] !== null
+                        && in_array($row['delivery_state'],
+                            ['accepted','deferred','delivered','bounced','failed'], true)
+                    ) {
+                        $provider = $row['delivery_state'];
+                        $state = $provider;
+                    } elseif ($receipt === null && $row['resend_email_id'] === null && $row['accepted_at'] === null
+                        && in_array($row['delivery_state'], ['queued','suppressed'], true) && $local !== 'accepted') {
+                        $provider = 'none';
+                        $state = $local;
+                    }
+                }
+            }
+            ++$counts[$state];
+            $attempts += $tries;
+            // Ordinal within the immutable audience; no buyer ID, address, digest, receipt or content.
+            $recipients[] = ['recipient'=>count($recipients)+1,'intent'=>$intent,'local'=>$local,
+                'provider'=>$provider,'state'=>$state,'attempts'=>$tries];
+        }
+        return ['revision'=>$revision,'recipient_count'=>count($rows),'attempt_count'=>$attempts,
+            'counts'=>$counts,'recipients'=>$recipients];
+    } finally {
+        $db->rollBack();
+    }
+}
