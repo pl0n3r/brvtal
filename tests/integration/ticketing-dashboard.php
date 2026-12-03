@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__.'/../../config/ticketing_dashboard.php';
+require_once __DIR__.'/../../config/ticketing_worker_backlog.php';
 function dashboardAssert(bool $ok,string $message): void {
     if (!$ok) throw new RuntimeException($message);
 }
@@ -84,6 +85,99 @@ try {
     $db->exec('DROP TABLE ticket_payment_webhook_events');
     $unknown=brvtalDashboardReport($db,$filter,'admin')['rows'][0];
     dashboardAssert($unknown['period']['gross_cop']===null,'missing proof not zero');
+    // Existing minimal dashboard schema is insufficient for a backlog snapshot.
+    $clock=new DateTimeImmutable('2026-11-19T12:00:00.500000+00:00');
+    $missing=brvtalWorkerBacklog($db,$clock);
+    dashboardAssert($missing['issue']===brvtalWorkerBacklogUnknown()
+        && $missing['mail']===brvtalWorkerBacklogUnknown(),'missing columns are unknown');
+    $db->exec('DROP TABLE ticket_issue_outbox, ticket_mail_outbox');
+    $db->exec("CREATE TABLE ticket_issue_outbox (
+        order_id INT PRIMARY KEY,state VARCHAR(20),attempts INT,
+        created_at_utc DATETIME(6),next_attempt_at_utc DATETIME(6)) ENGINE=InnoDB");
+    $db->exec("CREATE TABLE ticket_mail_outbox (
+        id INT PRIMARY KEY,state VARCHAR(20),attempts INT,created_at DATETIME,
+        next_attempt_at DATETIME,first_attempt_at DATETIME,locked_until DATETIME,
+        provider_message_id VARCHAR(100),accepted_at DATETIME,recipient_email VARCHAR(100),
+        body_text TEXT) ENGINE=InnoDB");
+    $empty=brvtalWorkerBacklog($db,$clock);
+    foreach ($empty as $queue) {
+        dashboardAssert($queue['state']==='known' && $queue['eligible']===0
+            && $queue['future']===0 && $queue['failed']===0
+            && $queue['oldest_eligible_age_seconds']===null,'verified empty distinct from unknown');
+    }
+    $db->exec("INSERT INTO ticket_issue_outbox VALUES
+        (801,'pending',0,'2026-11-19 10:00:00',NULL),
+        (802,'pending',0,'2026-11-19 11:59:00',NULL),
+        (803,'failed',900,'2026-11-17 00:00:00','2026-11-19 11:00:00'),
+        (804,'failed',2,'2026-11-19 11:00:00','2026-11-19 13:00:00'),
+        (805,'pending',0,'2026-11-19 11:00:00','2026-11-19 12:00:00.500001'),
+        (806,'pending',0,'2026-11-19 11:00:00','2026-11-19 12:00:00.500000'),
+        (807,'processing',1,'2026-11-19 10:00:00',NULL),
+        (808,'done',1,'2026-11-19 08:00:00',NULL)");
+    // Boundary fixtures: exact lease equality is blocked; exact 23h window is stale.
+    $db->exec("INSERT INTO ticket_mail_outbox VALUES
+        (901,'queued',0,'2026-11-19 08:00:00','2026-11-19 09:00:00',NULL,NULL,NULL,NULL,'private@example.test','secret fixture'),
+        (902,'retry',1,'2026-11-19 08:00:00','2026-11-19 11:59:00','2026-11-19 08:00:00',NULL,NULL,NULL,NULL,NULL),
+        (903,'retry',2,'2026-11-19 08:00:00','2026-11-19 13:00:00','2026-11-19 08:00:00',NULL,NULL,NULL,NULL,NULL),
+        (904,'queued',0,'2026-11-19 08:00:00','2026-11-19 08:00:00',NULL,'2026-11-19 12:00:00',NULL,NULL,NULL,NULL),
+        (905,'queued',0,'2026-11-19 08:00:00','2026-11-19 10:00:00',NULL,'2026-11-19 11:59:59',NULL,NULL,NULL,NULL),
+        (906,'retry',5,'2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 08:00:00',NULL,NULL,NULL,NULL,NULL),
+        (907,'retry',1,'2026-11-18 13:00:00','2026-11-19 08:00:00','2026-11-18 13:00:00',NULL,NULL,NULL,NULL,NULL),
+        (908,'sending',1,'2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 11:59:59',NULL,NULL,NULL,NULL),
+        (909,'sending',1,'2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 12:02:00',NULL,NULL,NULL,NULL),
+        (910,'uncertain',5,'2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 08:00:00',NULL,NULL,NULL,NULL,NULL),
+        (911,'failed',1,'2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 08:00:00',NULL,NULL,NULL,NULL,NULL),
+        (912,'suppressed',1,'2026-11-19 08:00:00','2026-11-19 08:00:00',NULL,NULL,NULL,NULL,NULL,NULL),
+        (913,'accepted',1,'2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 08:00:00',NULL,'private-provider-id','2026-11-19 08:00:00',NULL,NULL),
+        (914,'retry',1,'2026-11-18 13:00:00','2026-11-19 12:00:00','2026-11-18 13:00:01',NULL,NULL,NULL,NULL,NULL),
+        (915,'sending',1,'2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 11:59:59','private-receipt',NULL,NULL,NULL),
+        (916,'retry',5,'2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 08:00:00','2026-11-19 12:00:00',NULL,NULL,NULL,NULL)");
+    $before=[$db->query('SELECT * FROM ticket_issue_outbox ORDER BY order_id')->fetchAll(),
+        $db->query('SELECT * FROM ticket_mail_outbox ORDER BY id')->fetchAll()];
+    $backlog=brvtalWorkerBacklog($db,$clock);
+    dashboardAssert($backlog['issue']===['state'=>'known','eligible'=>4,'future'=>2,'failed'=>2,
+        'uncertain'=>null,'suppressed'=>null,'processing'=>1,'lease_blocked'=>null,
+        'reconcile_due'=>null,'oldest_eligible_age_seconds'=>7200],'issuance matches due clock with no attempt cap');
+    dashboardAssert($backlog['mail']===['state'=>'known','eligible'=>4,'future'=>1,'failed'=>1,
+        'uncertain'=>1,'suppressed'=>1,'processing'=>3,'lease_blocked'=>3,
+        'reconcile_due'=>3,'oldest_eligible_age_seconds'=>10800],'mail matches claim and stale predicates');
+    dashboardAssert(brvtalWorkerBacklog($db,$clock->setTimezone(new DateTimeZone('America/Bogota')))
+        ===$backlog,'same instant in another timezone');
+    $after=[$db->query('SELECT * FROM ticket_issue_outbox ORDER BY order_id')->fetchAll(),
+        $db->query('SELECT * FROM ticket_mail_outbox ORDER BY id')->fetchAll()];
+    dashboardAssert($before===$after,'snapshot performs no row updates or reconciliation');
+    $encoded=json_encode($backlog,JSON_THROW_ON_ERROR);
+    foreach (['private@example.test','secret fixture','private-provider-id','private-receipt',
+        'order_id','buyer_id','message_key','recipient','heartbeat','health'] as $private) {
+        dashboardAssert(!str_contains($encoded,$private),'aggregate only, no PII or health inference');
+    }
+    $db->exec("UPDATE ticket_mail_outbox SET next_attempt_at=NULL WHERE id=901");
+    $invalid=brvtalWorkerBacklog($db,$clock);
+    dashboardAssert($invalid['mail']===brvtalWorkerBacklogUnknown()
+        && $invalid['issue']===$backlog['issue'],'incomplete row evidence unknown independently');
+    $db->exec("UPDATE ticket_mail_outbox SET next_attempt_at='2026-11-19 09:00:00' WHERE id=901");
+    $db->exec('DROP TABLE ticket_issue_outbox');
+    $missing=brvtalWorkerBacklog($db,$clock);
+    dashboardAssert($missing['issue']===brvtalWorkerBacklogUnknown()
+        && $missing['mail']===$backlog['mail'],'missing table does not erase other queue evidence');
+    // A truncated aggregate must never masquerade as a verified count.
+    $db->exec("INSERT INTO ticket_mail_outbox (id,state,attempts,created_at,next_attempt_at)
+        SELECT 1000+seq,'queued',0,'2026-11-19 08:00:00','2026-11-19 09:00:00'
+        FROM seq_1_to_100001");
+    dashboardAssert(brvtalWorkerBacklog($db,$clock)['mail']===brvtalWorkerBacklogUnknown(),
+        'bounded aggregate fails closed rather than returning partial counts');
+    // The helper must not commit or roll back a caller-owned transaction.
+    $db->beginTransaction();
+    try {
+        brvtalWorkerBacklog($db,$clock);
+        throw new RuntimeException('nested snapshot accepted');
+    } catch (InvalidArgumentException $e) {
+        dashboardAssert($e->getMessage()==='BACKLOG_TRANSACTION_ACTIVE','caller transaction preserved');
+        dashboardAssert($db->inTransaction(),'caller transaction untouched');
+    } finally {
+        $db->rollBack();
+    }
+    echo "BR2442_BACKLOG_PASS: due, lease, attempt/window, unknown, read-only and privacy\n";
     echo "dashboard MariaDB OK\n";
 } finally {
     $db=null;
