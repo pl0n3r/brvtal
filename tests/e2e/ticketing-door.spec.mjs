@@ -6,6 +6,8 @@ const script = readFileSync('discadmin/ticketing-door.js','utf8');
 const css = readFileSync('discadmin/ticketing-door.css','utf8');
 const php = readFileSync('discadmin/ticketing-door.php','utf8');
 const shell = readFileSync('discadmin/ticketing.js','utf8');
+const jsqr = readFileSync('discadmin/vendor/jsQR.js');
+const qrGenerator = readFileSync('js/vendor/qrcode-generator.js','utf8');
 const fixture = '<!doctype html><html lang="es"><meta name="viewport" content="width=device-width,initial-scale=1">'
   + '<style>' + css + '</style><main class="door" data-door data-csrf="synthetic-csrf">'
   + '<form data-door-form><label>Evento<select data-door-event><option value="">Seleccione</option><option value="7">Evento A</option><option value="9">Evento B</option></select></label>'
@@ -17,7 +19,8 @@ const fixture = '<!doctype html><html lang="es"><meta name="viewport" content="w
   + '<p data-door-summary></p><div data-door-audit></div></main>'
   + '<script type="module">import {mount} from "/discadmin/ticketing-door.js";'
   + 'mount(document.querySelector("[data-door]"));</script></html>';
-async function setup(page, scan, source=script) {
+async function setup(page, scan, source=script, decoder=route => route.fulfill({contentType:'text/javascript',body:jsqr})) {
+  await page.route('**/discadmin/vendor/jsQR.js*', decoder);
   await page.route('**/discadmin/t16-fixture.html', route => route.fulfill({contentType:'text/html',body:fixture}));
   await page.route('**/discadmin/ticketing-door.js', route => route.fulfill({contentType:'text/javascript',body:source}));
   await page.route('**/discadmin/ticketing-door.php?*', route => route.fulfill({contentType:'application/json',
@@ -89,6 +92,84 @@ test('T16 cámara simulada: un QR leído inicia una única validación server-si
   await expect(page.locator('[data-door-result]')).toHaveAttribute('data-state','allow');
   expect(hits).toBe(1);
   await expect(page.locator('[data-door-video]')).toBeHidden();
+});
+async function realQrCamera(page, text) {
+  await page.addScriptTag({content: qrGenerator});
+  await page.evaluate(value => {
+    const holder = document.createElement('div');
+    holder.hidden = true;
+    document.body.append(holder);
+    new QRCode(holder, {text: value, width: 240, height: 240, correctLevel: QRCode.CorrectLevel.M});
+    const source = holder.querySelector('canvas');
+    const frame = document.createElement('canvas');
+    frame.width = 480; frame.height = 360;
+    const context = frame.getContext('2d');
+    const paint = () => {
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, frame.width, frame.height);
+      context.drawImage(source, 120, 60);
+    };
+    paint();
+    window.__qrPaint = setInterval(paint, 50);
+    window.__cameraStops = 0;
+    Object.defineProperty(navigator, 'mediaDevices', {configurable: true, value: {
+      getUserMedia: async () => {
+        const stream = frame.captureStream(20);
+        const tracks = stream.getTracks();
+        stream.getTracks = () => tracks.map(track => ({stop: () => { window.__cameraStops++; track.stop(); }}));
+        return stream;
+      }
+    }});
+  }, text);
+}
+test('#2428 sin BarcodeDetector (Safari iPhone) la cámara lee un QR real con el respaldo local', async ({page}) => {
+  const bodies = [];
+  await setup(page, route => { bodies.push(route.request().postDataJSON()); return route.fulfill({status:200,
+    contentType:'application/json', body:JSON.stringify({ok:true,reason:'accepted'})}); });
+  await page.evaluate(() => { delete window.BarcodeDetector; });
+  await realQrCamera(page, 'BRVTAL:T1:synthetic-iphone');
+  await page.locator('[data-door-camera]').click();
+  await expect(page.locator('[data-door-result]')).toHaveAttribute('data-state','allow');
+  expect(bodies).toHaveLength(1);
+  expect(JSON.stringify(bodies[0])).toContain('BRVTAL:T1:synthetic-iphone');
+  await expect(page.locator('[data-door-video]')).toBeHidden();
+  expect(await page.evaluate(() => window.__cameraStops)).toBeGreaterThan(0);
+  await expect(page.locator('[data-door-camera-status]')).not.toContainText('no compatible');
+});
+test('#2428 BarcodeDetector sin qr_code cae al respaldo local', async ({page}) => {
+  let hits = 0;
+  await setup(page, route => { hits++; return route.fulfill({status:200,contentType:'application/json',
+    body:JSON.stringify({ok:true,reason:'accepted'})}); });
+  await page.evaluate(() => {
+    window.BarcodeDetector = class {
+      static async getSupportedFormats() { return ['ean_13']; }
+      constructor() { window.__nativeDetector = true; }
+      async detect() { throw new Error('unsupported'); }
+    };
+  });
+  await realQrCamera(page, 'BRVTAL:T1:synthetic-format');
+  await page.locator('[data-door-camera]').click();
+  await expect(page.locator('[data-door-result]')).toHaveAttribute('data-state','allow');
+  expect(hits).toBe(1);
+  expect(await page.evaluate(() => window.__nativeDetector === true)).toBe(false);
+});
+test('#2428 si el decodificador local no carga, se ofrece la entrada manual sin abrir la cámara', async ({page}) => {
+  let hits = 0;
+  await setup(page, route => { hits++; return route.abort('failed'); }, script, route => route.fulfill({status:404,body:''}));
+  await page.evaluate(() => {
+    delete window.BarcodeDetector;
+    window.__cameraAcquires = 0;
+    Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{
+      getUserMedia: async () => { window.__cameraAcquires++; return new MediaStream(); }
+    }});
+  });
+  await page.locator('[data-door-camera]').click();
+  await expect(page.locator('[data-door-camera-status]')).toContainText('Cámara no compatible');
+  await expect(page.locator('#door-qr')).toBeFocused();
+  await expect(page.locator('[data-door-camera]')).toBeVisible();
+  await expect(page.locator('[data-door-stop]')).toBeHidden();
+  expect(await page.evaluate(() => window.__cameraAcquires)).toBe(0);
+  expect(hits).toBe(0);
 });
 test('T16 rutas PHP exigen staff door y no exponen finanzas ni compradores', async () => {
   expect(php).toContain('brvtal_admin_require();');
