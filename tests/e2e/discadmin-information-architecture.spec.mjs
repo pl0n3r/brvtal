@@ -155,7 +155,7 @@ const V3_CHILDREN = {
   music:['SETS','RELEASES'],
   ticketing:['PEDIDOS','BOLETAS','COMPRADORES','CONTROL DE ACCESO','CORTESÍAS','PROMOCIONES','PROMOTORES','FINANZAS','DEVOLUCIONES'],
   mail:['HISTORIAL DE ENVÍOS','PLANTILLAS','PRUEBAS DE ENVÍO'],
-  website:['PÁGINAS','BLOG','MULTIMEDIA','BANNERS','APARIENCIA','SEO','FORMULARIOS'],
+  website:['PÁGINAS','BLOG','MULTIMEDIA','MEMORIAS','BANNERS','APARIENCIA','SEO','FORMULARIOS'],
   settings:['GENERAL','REDES SOCIALES Y CONTACTO','INTEGRACIONES','SEGURIDAD','ESTADO DEL SISTEMA','COPIAS DE SEGURIDAD']
 };
 const ALL_TICKETING_TABS = ['dashboard','orders','entries','buyers','door','courtesies','finance','promos','promoters','mail','settings'];
@@ -1097,3 +1097,24 @@ for(const width of [390,1440]){
     await expect(root.locator('.tk-table')).toHaveCount(0);
   });
 }
+
+test('#2443 MEMORIAS se ve en SITIO WEB, abre Memorias y queda activa dentro de Multimedia', async ({ page }) => {
+  await serveTicketingTabs(page);
+  await serveHarness(page);
+  await page.goto(harnessUrl);
+  await page.evaluate(() => window.go('hero-slider'));
+  const leaf = page.locator('[data-ia-key="memories"]');
+  await expect(leaf).toBeVisible();
+  await expect(leaf).toHaveText('MEMORIAS');
+  await leaf.focus();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => page.evaluate(() => window.__nativeGo.at(-1))).toBe('memories');
+  // memories.js opens inside the Multimedia workspace: section media + view=memories.
+  await page.evaluate(() => {
+    history.replaceState(null, '', location.pathname + '?module=media&view=memories');
+    window.__renderShell('media');
+  });
+  await expect(page.locator('[data-ia-key="memories"]')).toHaveClass(/active/);
+  await expect(page.locator('[data-ia-key="media"]')).not.toHaveClass(/active/);
+  await expect(page.locator('.side .nav [data-memories-nav]:visible')).toHaveCount(0);
+});

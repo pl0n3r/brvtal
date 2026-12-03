@@ -1438,3 +1438,73 @@ test('Contacto del home manda una Idempotency-Key por intento (#2321)', async ({
   expect(keys[2]).not.toBe(keys[0]);
   await expect(form.locator('.cr-form-status')).toContainText('Mensaje enviado');
 });
+
+// #2443: video Memories play inside their own tile, like Sets; never a new tab.
+const videoMemory = { id: 41, type: 'video', title: 'SAVØR EN VIVO', file_path: '/uploads/media/memoria.mp4' };
+const youtubeMemory = { id: 42, type: 'image', title: 'GENESIS STREAM', file_path: '/uploads/media/portada.svg', youtube_id: 'Ab3deF_90-x' };
+const photoMemory = { id: 43, type: 'image', title: 'FOTO', file_path: '/uploads/media/foto.svg' };
+async function mockMemoryMedia(page) {
+  await page.route('**/uploads/media/memoria.mp4*', route => route.fulfill({ contentType: 'video/mp4', body: '' }));
+  await page.route('**/uploads/media/*.svg', route => route.fulfill({ contentType: 'image/svg+xml',
+    body: '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450"><rect width="800" height="450" fill="#5a2a2a"/></svg>' }));
+  await page.route('https://www.youtube-nocookie.com/**', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>yt</title>' }));
+}
+test('#2443 Memorias: un video muestra su primer cuadro y se reproduce en el mismo cuadro a 390/1440', async ({ page }, testInfo) => {
+  await mockMemoryMedia(page);
+  for (const width of [390, 1440]) {
+    await mount(page, { width, payload: { ...data, memories: [videoMemory, youtubeMemory, photoMemory] } });
+    await page.evaluate(() => {
+      window.__ambientStopped = 0;
+      window.BRVTALCromoSound = { stop() { window.__ambientStopped += 1; } };
+    });
+    const tile = page.locator('#cromo-home .cr-mem .cr-t').first();
+    await expect(tile.locator('video.cr-mem-poster')).toHaveAttribute('src', '/uploads/media/memoria.mp4#t=0.1');
+    await expect(tile.locator('a')).toHaveCount(0);
+    const play = tile.getByRole('button', { name: 'Reproducir SAVØR EN VIVO' });
+    await expect(play).toBeVisible();
+    await tile.scrollIntoViewIfNeeded();
+    await testInfo.attach('memorias-video-' + width + '.png', { body: await page.locator('#memorias').screenshot(), contentType: 'image/png' });
+    let popups = 0;
+    page.on('popup', () => { popups += 1; });
+    await play.click();
+    const player = tile.locator('video.cr-mem-player');
+    await expect(player).toHaveAttribute('controls', '');
+    await expect(player).toHaveAttribute('src', '/uploads/media/memoria.mp4');
+    expect(await page.evaluate(() => window.__ambientStopped)).toBe(1);
+    expect(popups).toBe(0);
+    expect(page.url()).toContain('cromo-home-e2e.html');
+    await expect(play).toBeHidden();
+    await testInfo.attach('memorias-video-reproduciendo-' + width + '.png', { body: await page.locator('#memorias').screenshot(), contentType: 'image/png' });
+    await page.keyboard.press('Escape');
+    await expect(tile.locator('.cr-mem-player')).toHaveCount(0);
+    await expect(play).toBeFocused();
+    await noOverflow(page);
+  }
+});
+test('#2443 Memorias: YouTube se reproduce en el cuadro, la foto no cambia y el filtro detiene la reproducción', async ({ page }) => {
+  await mockMemoryMedia(page);
+  await mount(page, { width: 1440, payload: { ...data, memories: [videoMemory, youtubeMemory, photoMemory] } });
+  const tiles = page.locator('#cromo-home .cr-mem .cr-t');
+  const yt = tiles.nth(1);
+  await expect(yt).toHaveAttribute('data-type', 'video');
+  await yt.getByRole('button', { name: 'Reproducir GENESIS STREAM' }).click();
+  const frame = yt.locator('iframe.cr-mem-player');
+  await expect(frame).toHaveAttribute('src', 'https://www.youtube-nocookie.com/embed/Ab3deF_90-x?autoplay=1&rel=0&playsinline=1');
+  await expect(yt.getByRole('button', { name: 'Cerrar GENESIS STREAM' })).toBeFocused();
+  // Only one Memory plays at a time.
+  await tiles.first().getByRole('button', { name: 'Reproducir SAVØR EN VIVO' }).click();
+  await expect(page.locator('#cromo-home .cr-mem .cr-mem-player')).toHaveCount(1);
+  await expect(tiles.first().locator('video.cr-mem-player')).toHaveCount(1);
+  // The photo keeps its existing link behavior.
+  await expect(tiles.nth(2)).toHaveAttribute('href', '/uploads/media/foto.svg');
+  await page.locator('#cromo-home .cr-chip', { hasText: 'Imágenes' }).click();
+  await expect(page.locator('#cromo-home .cr-mem .cr-mem-player')).toHaveCount(0);
+  await expect(tiles.nth(2)).toBeVisible();
+  await expect(tiles.first()).toBeHidden();
+  await page.locator('#cromo-home .cr-chip', { hasText: 'Video' }).click();
+  await expect(tiles.first()).toBeVisible();
+  await expect(yt).toBeVisible();
+  await yt.getByRole('button', { name: 'Reproducir GENESIS STREAM' }).click();
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('brvtal:cromo-ambient-start')));
+  await expect(page.locator('#cromo-home .cr-mem .cr-mem-player')).toHaveCount(0);
+});

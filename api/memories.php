@@ -57,7 +57,7 @@ function brvtal_memories_youtube_id(mixed $value): ?string
         if ($path === '/watch') {
             parse_str((string)($parts['query'] ?? ''), $query);
             $id = $query['v'] ?? null;
-        } elseif (preg_match('~^/(?:shorts|embed)/([A-Za-z0-9_-]{11})/?$~D', $path, $match)) {
+        } elseif (preg_match('~^/(?:shorts|embed|live)/([A-Za-z0-9_-]{11})/?$~D', $path, $match)) {
             $id = $match[1];
         }
     }

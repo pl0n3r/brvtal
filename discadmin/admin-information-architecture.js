@@ -290,6 +290,7 @@
       {key:'pages', label:'PÁGINAS', route:'pages'},
       {key:'blog', label:'BLOG', route:'blog'},
       {key:'media', label:'MULTIMEDIA', route:'media'},
+      {key:'memories', label:'MEMORIAS', route:'memories'},
       {key:'hero-slider', label:'BANNERS', route:'hero-slider'},
       {key:'theme', label:'APARIENCIA', route:'theme'},
       {key:'seo', label:'SEO', route:'seo'},
@@ -328,6 +329,7 @@
   function activeNavKey() {
     const section = String(window.state?.section || 'dashboard');
     if (section === 'content-core') return 'events';
+    if (section === 'media' && urlParam('view') === 'memories') return 'memories';
     if (section === 'ticketing') {
       const tab = urlParam('tab');
       if (tab === 'mail') return 'mail:history';
@@ -534,8 +536,8 @@
       const scrollTop = nav.scrollTop;
       nav.replaceChildren();
       for (const root of NAV_TREE) appendRoot(nav, root, activeKey);
-      // Memorias vive dentro de Multimedia; el marcador oculto evita que memories.js
-      // vuelva a insertar su propio botón en el menú.
+      // Memorias tiene su hoja visible en SITIO WEB; el marcador oculto evita que
+      // memories.js vuelva a insertar su propio botón suelto en el menú.
       const memories = document.createElement('button');
       memories.type = 'button';
       memories.hidden = true;
