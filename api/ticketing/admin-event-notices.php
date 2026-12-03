@@ -7,7 +7,7 @@ header('X-Content-Type-Options: nosniff');
 if (!brvtal_admin_cookie_secure()) json_response(['ok'=>false,'error'=>'HTTPS_REQUIRED'],403);
 if (getenv('BRVTAL_INTEGRATION_TESTS')!=='1') json_response(['ok'=>false,'error'=>'NOTICE_SANDBOX_ONLY'],423);
 $method=$_SERVER['REQUEST_METHOD']??'GET';
-if ($method==='POST'&&(($config['db']['host']??null)!=='127.0.0.1'||!preg_match('/^brvtal_test[a-zA-Z0-9_]*$/D',(string)($config['db']['name']??''))))
+if (($method==='POST'||($method==='GET'&&($_GET['operation']??null)==='editor'))&&(($config['db']['host']??null)!=='127.0.0.1'||!preg_match('/^brvtal_test[a-zA-Z0-9_]*$/D',(string)($config['db']['name']??''))))
     json_response(['ok'=>false,'error'=>'NOTICE_SANDBOX_ONLY'],423);
 brvtal_admin_require();
 if (!in_array($method,['GET','POST'],true)) {
@@ -26,6 +26,14 @@ try {
             throw new InvalidArgumentException('INVALID_COMMAND');
         $result=brvtalNoticeMutate($db,(int)($_SESSION['admin_id']??0),(int)($_SESSION['credential_epoch']??0),$command);
         json_response(['ok'=>true,'data'=>$result]);
+    }
+    if (($_GET['operation']??null)==='editor') {
+        if (count($_GET)!==2) {
+            throw new InvalidArgumentException('INVALID_FILTER');
+        }
+        $event=brvtalNoticeEventId(['event_id'=>$_GET['event_id']??null]);
+        $editor=brvtalNoticeEditor($db,$event,(int)($_SESSION['admin_id']??0),(int)($_SESSION['credential_epoch']??0));
+        json_response(['ok'=>true,'data'=>$editor,'read_only'=>true]);
     }
     if (($_GET['operation']??null)==='progress') {
         if (count($_GET)!==3) {
