@@ -88,7 +88,7 @@ function mountAttendees(root, event) {
   const label = (values, value) => typeof value === 'string' && Object.hasOwn(values, value)
     ? values[value] : 'Desconocido';
   const scoped = (value, id) => typeof value === 'string' && value.length <= 48
-    && /^E[1-9][0-9]*-[1-9][0-9]*$/.test(value) && value.startsWith('E' + id + '-');
+    && /^E[1-9]\d*-[1-9]\d*$/.test(value) && value.startsWith('E' + id + '-');
   let generation = 0, controller = null, cursor = null;
   function clear(message) {
     generation++;
@@ -99,6 +99,34 @@ function mountAttendees(root, event) {
     next.disabled = true;
     search.disabled = !event.value;
     output.textContent = message;
+  }
+  function validatePage(result, id, filter, after) {
+    const data = result?.data;
+    if (result?.ok !== true || result.read_only !== true || !Array.isArray(data?.rows)
+      || data.rows.length > 20 || typeof data.has_more !== 'boolean'
+      || data.rows.some(row => !scoped(row?.folio, id))) throw new Error('Invalid attendee page');
+    if (data.has_more) {
+      if (filter || !scoped(data.next_cursor, id)
+        || (after && BigInt(data.next_cursor.split('-')[1]) >= BigInt(after.split('-')[1]))) {
+        throw new Error('Invalid attendee cursor');
+      }
+    } else if (data.next_cursor !== null) throw new Error('Unexpected attendee cursor');
+    return data;
+  }
+  function renderPage(data) {
+    for (const row of data.rows) {
+      const item = document.createElement('li');
+      const ref = document.createElement('strong');
+      ref.textContent = row.folio;
+      const type = Number.isSafeInteger(row.ticket_type_id) && row.ticket_type_id > 0 ? row.ticket_type_id : 'No disponible';
+      item.append(ref, document.createTextNode('Tipo ID: ' + type + ' · Origen: ' + label(kinds, row.kind)
+        + ' · Estado: ' + label(states, row.status)));
+      list.append(item);
+    }
+    cursor = data.has_more ? data.next_cursor : null;
+    next.disabled = !cursor;
+    if (data.rows.length) output.textContent = data.rows.length + ' registro(s) en esta página.';
+    else output.textContent = cursor ? 'Sin coincidencias en esta página. Puedes consultar la siguiente.' : 'Sin coincidencias.';
   }
   async function load(after = null) {
     const id = event.value;
@@ -128,27 +156,9 @@ function mountAttendees(root, event) {
           422:'Filtros no válidos. Revisa el folio o el estado.'})[response.status] || 'No se pudo consultar. Intenta de nuevo.';
         return;
       }
-      const result = await response.json(), data = result?.data;
+      const result = await response.json();
       if (request !== generation) return;
-      if (result?.ok !== true || result.read_only !== true || !Array.isArray(data?.rows)
-        || data.rows.length > 20 || typeof data.has_more !== 'boolean'
-        || (!data.has_more && data.next_cursor !== null)
-        || (data.has_more && (filter || !scoped(data.next_cursor, id)
-          || (after && BigInt(data.next_cursor.split('-')[1]) >= BigInt(after.split('-')[1]))))
-        || data.rows.some(row => !scoped(row?.folio, id))) throw new Error('Invalid attendee page');
-      for (const row of data.rows) {
-        const item = document.createElement('li');
-        const ref = document.createElement('strong');
-        ref.textContent = row.folio;
-        const type = Number.isSafeInteger(row.ticket_type_id) && row.ticket_type_id > 0 ? row.ticket_type_id : 'No disponible';
-        item.append(ref, document.createTextNode('Tipo ID: ' + type + ' · Origen: ' + label(kinds, row.kind)
-          + ' · Estado: ' + label(states, row.status)));
-        list.append(item);
-      }
-      cursor = data.has_more ? data.next_cursor : null;
-      next.disabled = !cursor;
-      output.textContent = data.rows.length ? data.rows.length + ' registro(s) en esta página.'
-        : cursor ? 'Sin coincidencias en esta página. Puedes consultar la siguiente.' : 'Sin coincidencias.';
+      renderPage(validatePage(result, id, filter, after));
     } catch {
       if (request === generation) {
         list.replaceChildren();

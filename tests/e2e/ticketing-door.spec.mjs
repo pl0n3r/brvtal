@@ -456,7 +456,7 @@ function attendeeDocument(source, style, enabled) {
       '<option value="7">Evento A</option><option value="9">Evento B</option>')
     .replace(/<\?php if \(\$attendeesFixture\): \?>([\s\S]*?)<\?php endif; \?>/, (_, content) => enabled ? content : '');
   expect(markup).not.toContain('<?');
-  return '<!doctype html><html lang="es"><meta name="viewport" content="width=device-width,initial-scale=1">'
+  return '<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<style>body{margin:8px;background:#07090b}' + style + '</style>' + markup
     + '<script type="module">import {mount} from "/discadmin/ticketing-door.js";mount(document.querySelector("[data-door]"));</script></html>';
 }
@@ -469,11 +469,21 @@ for (const width of [390,1440]) {
   test('#2421 consulta histórica, guard, filtros y paginación a '+width+'px', async ({page}) => {
     await page.setViewportSize({width,height:900});
     await page.context().addCookies([{name:'BRVTAL_ADMIN',value:'synthetic',url:'https://www.brvtal.com.co'}]);
+    await page.addInitScript(() => {
+      const real = window.fetch;
+      window.attendeeFetchOptions = [];
+      window.fetch = (url, init) => {
+        if (String(url).includes('/api/ticketing/admin-attendees.php?')) {
+          window.attendeeFetchOptions.push({credentials:init.credentials,cache:init.cache,method:init.method});
+        }
+        return real(url,init);
+      };
+    });
     const requests = [];
     let error = 0, writes = 0;
     await page.route('**/api/ticketing/admin-attendees.php?*', async route => {
       const q = Object.fromEntries(new URL(route.request().url()).searchParams);
-      requests.push({q,method:route.request().method(),cookie:(await route.request().allHeaders()).cookie});
+      requests.push({q,method:route.request().method()});
       if (error) return route.fulfill({status:error,json:{ok:false}});
       if (q.cursor === 'E7-40') return attendeePage(route, [], 'E7-39');
       if (q.cursor === 'E7-39') return attendeePage(route,[attendeeFixture(7,38,'used','courtesy')]);
@@ -505,7 +515,8 @@ for (const width of [390,1440]) {
     await expect(panel).not.toContainText('private@example.test');
     await expect(panel).not.toContainText('SYNTHETIC_PRIVATE_QR');
     expect(requests[0].q).toEqual({event_id:'7',limit:'20'});
-    expect(requests[0].cookie).toContain('BRVTAL_ADMIN=synthetic');
+    expect((await page.context().cookies('https://www.brvtal.com.co')).some(c=>c.name==='BRVTAL_ADMIN'&&c.value==='synthetic')).toBe(true);
+    expect(await page.evaluate(()=>window.attendeeFetchOptions[0])).toEqual({credentials:'same-origin',cache:'no-store',method:'GET'});
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
     if (base && evidence) await page.screenshot({path:evidence+'/door-2421-after-'+width+'.png',fullPage:true});
     const next=panel.getByRole('button',{name:'Siguiente página'});
