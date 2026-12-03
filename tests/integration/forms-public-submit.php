@@ -288,6 +288,14 @@ try {
     $post(array_replace($setup,['event_id'=>1,'capacity'=>1]),409);
     $post(array_replace($setup,['version'=>2]),409);
     $post(array_replace($setup,['public_id'=>$other]),409);
+    $db->exec("UPDATE form_definition_registry SET state='disabled' WHERE form_key='fixture'");
+    try {
+        submitCheck($post(array_replace($setup,['capacity'=>3]),409)===['ok'=>false,'error'=>'FORM_VERSION_CONFLICT'],
+            'HTTP unpublished form rejects configuration');
+        submitCheck($read(4)===['public_id'=>$id,'capacity'=>2],'unpublished reference preserves configuration');
+    } finally {
+        $db->exec("UPDATE form_definition_registry SET state='active' WHERE form_key='fixture'");
+    }
     $post($setup+['event'=>['id'=>4]],422);
     $post(substr(json_encode($setup,JSON_THROW_ON_ERROR),0,-1).',"capacity":3}',422);
     submitCheck($read(4)['capacity']===2,'negative requests preserve configuration');
