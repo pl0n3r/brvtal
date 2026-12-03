@@ -294,6 +294,16 @@ Producto: `pl0n3r/brvtal`
 - Proveedores: ninguno_declarado
 - Retención: `review_required`
 
+## ticket_event_notice_authorization
+
+- Categoría: `contact`
+- Campos de software: `notice_id`, `event_id`, `cause`, `decision_declared_at_utc`, `revision`, `created_by_admin_id`, `created_at_utc`, `template_scope`, `template_key`, `template_id`, `template_version_id`, `template_first_published_at_utc`, `audience_hmac`, `audience_hmac_version`, `audience_count`, `policy_version`, `confirmed`, `confirmed_by_admin_id`, `confirmed_at_utc`, `cancelled_by_admin_id`, `cancelled_at_utc`, `buyer_id`, `witness_order_id`, `recipient_hmac`, `intent_state`, `outbox_id`
+- Finalidad: `event_incident_notice_revision_and_recipient_authorization`
+- Base documentada: `review_required` (revisión jurídica requerida)
+- Consentimiento: `review_required`
+- Proveedores: ninguno_declarado
+- Retención: `review_required`
+
 ## ticket_mail_delivery
 
 - Categoría: `contact`
