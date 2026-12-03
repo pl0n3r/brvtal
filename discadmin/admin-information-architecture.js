@@ -191,12 +191,16 @@
     return canonicalRouteSection(raw);
   }
 
-  function syncRouteUrl(section, mode = 'push', force = false) {
+  function syncRouteUrl(section, mode = 'push', force = false, eventId = undefined) {
     if (applyingRoute && !force) return;
     const canonical = canonicalRouteSection(section);
     const url = new URL(location.href);
+    const previous = url.searchParams.get(ROUTE_PARAM);
     if (canonical === 'dashboard') url.searchParams.delete(ROUTE_PARAM);
     else url.searchParams.set(ROUTE_PARAM, canonical);
+    if ((previous === 'forms' && canonical !== 'forms') || (canonical === 'forms' && eventId === null)) {
+      url.searchParams.delete('event_id');
+    } else if (canonical === 'forms' && eventId !== undefined) url.searchParams.set('event_id',eventId);
     const next = `${url.pathname}${url.search}${url.hash}`;
     const current = `${location.pathname}${location.search}${location.hash}`;
     if (next === current) return;
@@ -213,7 +217,10 @@
   async function applyUrlRoute() {
     if (typeof state === 'undefined' || !state?.authed) return false;
     const section = routeFromUrl();
-    if (section !== 'events' && state.section === section) {
+    const sameFormsScope = section !== 'forms' ||
+      document.querySelector('[data-admin-module="forms"]')?.dataset.formsEventScope ===
+        JSON.stringify(new URLSearchParams(location.search).getAll('event_id'));
+    if (section !== 'events' && state.section === section && sameFormsScope) {
       initialRouteApplied = true;
       return true;
     }
@@ -234,8 +241,8 @@
   }
 
   function scheduleInitialRoute() {
-    if (initialRouteApplied) return;
-    queueMicrotask(() => { applyUrlRoute().catch(() => {}); });
+    if (initialRouteApplied || applyingRoute) return;
+    queueMicrotask(() => { if (!initialRouteApplied && !applyingRoute) applyUrlRoute().catch(() => {}); });
   }
 
   function matchesPartialNavLabel(label, rule) {
@@ -621,6 +628,8 @@
       } else if (snapshot.section === 'system' && typeof originalTech === 'function') {
         await originalTech.call(window,'system');
       } else {
+        // Forms mounts its server scope from the URL, including on rollback.
+        if (snapshot.section === 'forms') history.replaceState({brvtalAdminRoute:'forms'},'',snapshot.url);
         await invokeOriginalGo(snapshot.section, expectedToken);
       }
     } catch (_) {
@@ -690,8 +699,11 @@
     return true;
   }
 
-  window.go = async function(section) {
+  window.go = async function(section, options = {}) {
     if (section === 'content-core') section = 'events';
+    // A normal catalog navigation must not inherit an event from the prior URL.
+    // History/deep links keep their scope; invalid direct links fail closed in Forms.
+    const eventId = section === 'forms' && applyingRoute ? undefined : options?.eventId ?? null;
 
     if (section === 'dashboard' && !initialRouteApplied && String(window.state?.section || 'dashboard') === 'dashboard') {
       const requested = routeFromUrl();
@@ -734,7 +746,7 @@
         const token = ++routeToken;
         navigationToken = token;
         window.BRVTALAdminModules?.cancel?.();
-        if (dynamicModuleSections.has(section)) syncRouteUrl(section, 'push', true);
+        if (dynamicModuleSections.has(section)) syncRouteUrl(section, 'push', true, eventId);
         if (section === 'dashboard') {
           syncRouteUrl(section, 'replace', true);
           dashboardRouteProvisional = true;
@@ -783,7 +795,7 @@
         );
       }
     }
-    syncRouteUrl(section);
+    syncRouteUrl(section,'push',false,eventId);
     rebuildNavigation();
     recordNavigationDiagnostic('committed', '', section, previousWorkspace.section);
     return result;

@@ -46,6 +46,12 @@ window.BRVTALForms = (() => {
     const status = root.querySelector('[data-forms-status]');
     const content = root.querySelector('[data-forms-content]');
     let active, formKey = '', filters = {}, cursors = [''], enabled = false, busy = false;
+    const eventParams = new URLSearchParams(location.search).getAll('event_id');
+    root.dataset.formsEventScope = JSON.stringify(eventParams);
+    const eventId = eventParams.length === 1 && /^[1-9][0-9]{0,9}$/.test(eventParams[0])
+      && Number(eventParams[0]) <= 4294967295 ? eventParams[0] : null;
+    const scope = () => eventId ? {event_id:eventId} : {form_key:formKey};
+    const catalogLink = () => button('Volver a formularios',()=>eventParams.length ? window.go('forms') : catalog(true));
     const intro = root.querySelector(':scope > p');
     function capability(value) {
       enabled = value === true;
@@ -67,7 +73,9 @@ window.BRVTALForms = (() => {
         });
         if (!current(controller)) return;
         if (res.status === 403 || res.status === 401) {
-          status.textContent = 'No tienes permiso para consultar formularios.'; return;
+          status.textContent = 'No tienes permiso para consultar formularios.';
+          if (eventId) content.append(catalogLink());
+          return;
         }
         if (!res.ok) throw new Error('UNAVAILABLE');
         const payload = await res.json();
@@ -81,6 +89,8 @@ window.BRVTALForms = (() => {
         content.replaceChildren();
         status.textContent = 'No fue posible consultar formularios. Intenta de nuevo.';
         content.append(button('Reintentar',retry));
+        if (eventId && params.view === 'detail') content.append(button('Volver a respuestas',()=>list(true)));
+        if (eventId) content.append(catalogLink());
       }
     }
     async function downloadCsv(res,controller) {
@@ -133,7 +143,7 @@ window.BRVTALForms = (() => {
       }
     }
     function exportFiltered() {
-      return post({action:'export',form_key:formKey,...filters},()=>{},msg=>list(true,msg));
+      return post({action:'export',...scope(),...filters},()=>{},msg=>list(true,msg));
     }
     function rows(items,render) {
       if (!Array.isArray(items)) throw new Error('INVALID_LIST');
@@ -188,16 +198,19 @@ window.BRVTALForms = (() => {
       content.append(form);
     }
     function entryRow(item) {
+      if (typeof item.form_key !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(item.form_key) ||
+          typeof item.entry_id !== 'string' || !/^[a-f0-9]{32}$/.test(item.entry_id) ||
+          (!eventId && item.form_key !== formKey)) throw new Error('INVALID_ENTRY');
       return row(date(item.created_at_utc),
         (states[item.state] || 'Estado desconocido')+
-          (enabled && management[item.management_state] ? ' · '+management[item.management_state] : '')+' · Versión '+value(item.version_number),
-        ()=>detail(item.entry_id),'Ver respuesta '+value(item.entry_id));
+          (enabled && management[item.management_state] ? ' · '+management[item.management_state] : '')+' · Versión '+value(item.version_number)+(eventId?' · Formulario '+item.form_key:''),
+        ()=>detail(item.entry_id,item.form_key),'Ver respuesta '+value(item.entry_id));
     }
     function list(focus = false,message = '') {
       const cursor = cursors.at(-1);
-      return read({view:'list',form_key:formKey,limit:'20',...filters,...(cursor?{cursor}:{})},data => {
-        heading('Respuestas de '+formKey,focus);
-        content.append(button('Volver a formularios',()=>catalog(true)));
+      return read({view:'list',...scope(),limit:'20',...filters,...(cursor?{cursor}:{})},data => {
+        heading(eventId ? 'Confirmados del evento #'+eventId : 'Respuestas de '+formKey,focus);
+        content.append(catalogLink());
         controls();
         content.append(node('p',value(data.total)+' respuestas · Página '+cursors.length+' · Hora de Bogotá'));
         rows(data.items,entryRow);
@@ -212,14 +225,14 @@ window.BRVTALForms = (() => {
         if (message) status.textContent=message;
       },()=>list(true));
     }
-    function manage(data,id) {
+    function manage(data,id,entryFormKey) {
       if (!enabled || data.state==='redacted' || !Number.isInteger(data.revision) || data.revision<0
           || !Object.hasOwn(management,data.management_state)) return;
       content.append(node('h3','Gestión de respuesta'));
       const summary=node('dl'); pair(summary,'Estado de gestión',management[data.management_state]);
       pair(summary,'Revisión',data.revision); content.append(summary);
-      const body={form_key:formKey,entry_id:id,expected_revision:data.revision};
-      const refresh=message=>detail(id,message);
+      const body={form_key:entryFormKey,entry_id:id,expected_revision:data.revision};
+      const refresh=message=>detail(id,entryFormKey,message);
       const actions=node('div','','forms-actions');
       for (const target of transitions[data.management_state]) {
         actions.append(button('Cambiar a '+management[target],()=>post({...body,action:'transition',state:target},
@@ -243,9 +256,11 @@ window.BRVTALForms = (() => {
       });
       content.append(form);
     }
-    function detail(id,message = '') {
-      return read({view:'detail',form_key:formKey,entry_id:id},data => {
+    function detail(id,entryFormKey,message = '') {
+      return read({view:'detail',form_key:entryFormKey,entry_id:id},data => {
+        if (data.entry_id !== id || data.form_key !== entryFormKey) throw new Error('INVALID_ENTRY');
         heading('Detalle de respuesta',true);
+        if (eventId) content.append(node('p','Confirmados del evento #'+eventId));
         content.append(button('Volver a respuestas',()=>list(true)));
         const dl = node('dl'); pair(dl,'Formulario',data.form_key); pair(dl,'Versión histórica',data.version_number);
         pair(dl,'Estado',states[data.state] || 'Estado desconocido'); pair(dl,'Recibida (Bogotá)',date(data.created_at_utc));
@@ -267,11 +282,16 @@ window.BRVTALForms = (() => {
           (notices[notice.state] || 'Estado desconocido')+' · '+date(notice.created_at_utc));
         if (!data.notifications.length) pair(notificationList,'Estado','Sin notificaciones registradas.');
         content.append(notificationList);
-        manage(data,id);
+        manage(data,id,entryFormKey);
         if (message) status.textContent=message;
-      },()=>detail(id));
+      },()=>detail(id,entryFormKey));
     }
-    return catalog();
+    if (eventParams.length && !eventId) {
+      status.textContent = 'El identificador del evento no es válido.';
+      content.replaceChildren(catalogLink());
+      return;
+    }
+    return eventId ? list() : catalog();
   }
   return {mount};
 })();

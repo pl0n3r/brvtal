@@ -337,6 +337,9 @@
     const currentLabel = $('[data-rsvp-current]'), fields = $('[data-rsvp-fields]');
     const select = $('#rsvp_form'), capacity = $('#rsvp_capacity'), refresh = $('[data-rsvp-refresh]');
     const save = $('[data-rsvp-save]'), unlink = $('[data-rsvp-unlink]');
+    const confirmed = document.createElement('button');
+    confirmed.type = 'button'; confirmed.textContent = 'Ver confirmados';
+    unlink.parentElement.append(confirmed);
     const endpoint = '/api/event-workflow.php?operation=rsvp';
     const validId = value => /^[a-f0-9]{32}$/.test(value || '');
     const positive = value => /^[1-9][0-9]{0,9}$/.test(String(value)) && Number(value) <= 4294967295;
@@ -353,6 +356,7 @@
         (linked !== null && linked.public_id !== select.value) || (capacity.value !== '' && !positive(capacity.value)) ||
         capacity.validity.badInput;
       unlink.disabled = !editable || linked === null;
+      confirmed.disabled = !positive(eventId()) || busy || !panel.open || modal.inert;
       panel.setAttribute('aria-busy', String(busy));
     }
     function clear() {
@@ -450,6 +454,14 @@
     select.addEventListener('change', buttons); capacity.addEventListener('input', buttons);
     save.addEventListener('click', () => void mutate('configure'));
     unlink.addEventListener('click', () => void mutate('unlink'));
+    confirmed.addEventListener('click', async () => {
+      if (confirmed.disabled || !modal.classList.contains('open') || !positive(eventId())) return;
+      try {
+        await window.BRVTALContentCoreNavigation.openEventConfirmations(eventId());
+      } catch (_) {
+        if (panel.isConnected) status.textContent = 'No se pudo abrir la lista de confirmados.';
+      }
+    });
     reset();
   }
 
