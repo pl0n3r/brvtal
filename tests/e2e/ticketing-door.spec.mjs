@@ -7,6 +7,7 @@ const css = readFileSync('discadmin/ticketing-door.css','utf8');
 const php = readFileSync('discadmin/ticketing-door.php','utf8');
 const shell = readFileSync('discadmin/ticketing.js','utf8');
 const jsqr = readFileSync('discadmin/vendor/jsQR.js');
+const adminModules = readFileSync('discadmin/admin-modules.js','utf8');
 const qrGenerator = readFileSync('js/vendor/qrcode-generator.js','utf8');
 const fixture = '<!doctype html><html lang="es"><meta name="viewport" content="width=device-width,initial-scale=1">'
   + '<style>' + css + '</style><main class="door" data-door data-csrf="synthetic-csrf">'
@@ -19,9 +20,10 @@ const fixture = '<!doctype html><html lang="es"><meta name="viewport" content="w
   + '<p data-door-summary></p><div data-door-audit></div></main>'
   + '<script type="module">import {mount} from "/discadmin/ticketing-door.js";'
   + 'mount(document.querySelector("[data-door]"));</script></html>';
-async function setup(page, scan, source=script, decoder=route => route.fulfill({contentType:'text/javascript',body:jsqr})) {
+async function setup(page, scan, source=script, decoder=route => route.fulfill({contentType:'text/javascript',body:jsqr}), html=fixture) {
   await page.route('**/discadmin/vendor/jsQR.js*', decoder);
-  await page.route('**/discadmin/t16-fixture.html', route => route.fulfill({contentType:'text/html',body:fixture}));
+  await page.route('**/discadmin/admin-modules.js', route => route.fulfill({contentType:'text/javascript',body:adminModules}));
+  await page.route('**/discadmin/t16-fixture.html', route => route.fulfill({contentType:'text/html',body:html}));
   await page.route('**/discadmin/ticketing-door.js', route => route.fulfill({contentType:'text/javascript',body:source}));
   await page.route('**/discadmin/ticketing-door.php?*', route => route.fulfill({contentType:'application/json',
     body:JSON.stringify({ok:true,summary:{accepted:4,rejected:2},
@@ -170,6 +172,63 @@ test('#2428 si el decodificador local no carga, se ofrece la entrada manual sin 
   await expect(page.locator('[data-door-stop]')).toBeHidden();
   expect(await page.evaluate(() => window.__cameraAcquires)).toBe(0);
   expect(hits).toBe(0);
+});
+const jsqrRoute = route => route.fulfill({contentType:'text/javascript',body:jsqr});
+function windowFixture(opens) {
+  return fixture
+    .replace('<option value="7">', '<option value="7" data-door-opens="' + opens + '">')
+    .replace('<label for="door-qr">', '<p data-door-window hidden></p><label for="door-qr">')
+    .replace('<script type="module">', '<script src="/discadmin/admin-modules.js"></script><script type="module">');
+}
+const closedScan = route => route.fulfill({status:409,contentType:'application/json',
+  body:JSON.stringify({ok:false,reason:'event_closed'})});
+test('#2433 antes de abrir, Puerta dice cuándo abre y no muestra el aviso global de error', async ({page}) => {
+  await setup(page, closedScan, script, jsqrRoute, windowFixture('2099-12-04T21:00:00-05:00'));
+  await expect(page.locator('[data-door-window]')).toBeVisible();
+  await expect(page.locator('[data-door-window]')).toHaveText('La puerta abre el viernes 4 de diciembre a las 9:00 p. m. y cierra 24 horas después.');
+  await page.locator('#door-qr').fill('BRVTAL:T1:synthetic-early');
+  await page.getByRole('button',{name:'Validar entrada'}).click();
+  await expect(page.locator('[data-door-result]')).toHaveAttribute('data-state','deny');
+  await expect(page.locator('[data-door-result]')).toHaveText(
+    'La puerta de este evento todavía no abre: abre el viernes 4 de diciembre a las 9:00 p. m. Acceso denegado.');
+  await page.waitForTimeout(300);
+  await expect(page.getByText(/http 409/i)).toHaveCount(0);
+  // Control: the global wrapper is active and still reports other failed mutations.
+  await page.route('**/api/other-mutation.php', route => route.fulfill({status:409,body:''}));
+  await page.evaluate(() => fetch('/api/other-mutation.php',{method:'POST'}));
+  await expect(page.getByText(/http 409/i)).toHaveCount(1);
+});
+test('#2433 después de la ventana sigue diciendo evento cerrado', async ({page}) => {
+  await setup(page, closedScan, script, jsqrRoute, windowFixture('2020-01-03T21:00:00-05:00'));
+  await page.locator('#door-qr').fill('BRVTAL:T1:synthetic-late');
+  await page.getByRole('button',{name:'Validar entrada'}).click();
+  await expect(page.locator('[data-door-result]')).toHaveText('Evento cerrado. Acceso denegado.');
+});
+test('#2433 registro de asistencia con hora de Bogotá y motivos en español', async ({page}) => {
+  await setup(page, closedScan, script, jsqrRoute, windowFixture('2026-12-04T21:00:00-05:00'));
+  await page.route('**/discadmin/ticketing-door.php?*', route => route.fulfill({contentType:'application/json',
+    body:JSON.stringify({ok:true,summary:{accepted:0,rejected:2},recent:[
+      {at:'2026-12-03 06:36:27.337488 UTC',operator:1,device:'796bcfce',outcome:'rejected',reason:'event_closed'},
+      {at:'2026-12-05 03:10:00 UTC',operator:1,device:'796bcfce',outcome:'rejected',reason:'already_used'}]})}));
+  await page.locator('[data-door-event]').selectOption('9');
+  await page.locator('[data-door-event]').selectOption('7');
+  const audit = page.locator('[data-door-audit]');
+  await expect(audit).toContainText('3 de dic, 1:36:27 a. m. · Operador 1 · Dispositivo 796bcfce · Rechazado: antes de abrir la puerta');
+  await expect(audit).toContainText('4 de dic, 10:10:00 p. m. · Operador 1 · Dispositivo 796bcfce · Rechazado: entrada ya usada');
+  await expect(audit).not.toContainText('UTC');
+  await expect(audit).not.toContainText('event_closed');
+});
+test('#2433 al detener la cámara ya no dice que está activa', async ({page}) => {
+  await setup(page, route => route.abort('failed'));
+  await page.evaluate(() => {
+    window.BarcodeDetector = class { detect() { return new Promise(() => {}); } };
+    Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>new MediaStream()}});
+    HTMLMediaElement.prototype.play = async function(){};
+  });
+  await page.locator('[data-door-camera]').click();
+  await expect(page.locator('[data-door-camera-status]')).toContainText('Cámara activa');
+  await page.locator('[data-door-stop]').click();
+  await expect(page.locator('[data-door-camera-status]')).toHaveText('También puedes ingresar el código manualmente.');
 });
 test('T16 rutas PHP exigen staff door y no exponen finanzas ni compradores', async () => {
   expect(php).toContain('brvtal_admin_require();');
