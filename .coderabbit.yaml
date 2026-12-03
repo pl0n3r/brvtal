@@ -16,6 +16,7 @@ reviews:
     - "!assets/**"
     - "!uploads/**"
     - "!discadmin/qrcode.min.js"
+    - "!discadmin/vendor/**"
     - "!**/.DS_Store"
   path_instructions:
     - path: "config/**"

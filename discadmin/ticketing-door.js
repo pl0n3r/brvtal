@@ -1,3 +1,56 @@
+const fallbackFrameMs = 120;
+const fallbackMaxSide = 640;
+let jsqrLoading = null;
+function loadJsqr() {
+  if (typeof window.jsQR === 'function') return Promise.resolve(window.jsQR);
+  if (!jsqrLoading) {
+    jsqrLoading = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = new URL('vendor/jsQR.js' + new URL(import.meta.url).search, import.meta.url).href;
+      script.async = true;
+      script.onload = () => typeof window.jsQR === 'function' ? resolve(window.jsQR) : reject(new Error('qr_decoder'));
+      script.onerror = () => reject(new Error('qr_decoder'));
+      document.head.append(script);
+    }).catch(error => { jsqrLoading = null; throw error; });
+  }
+  return jsqrLoading;
+}
+async function nativeQrDetector() {
+  if (typeof window.BarcodeDetector !== 'function') return null;
+  try {
+    const formats = typeof BarcodeDetector.getSupportedFormats === 'function'
+      ? await BarcodeDetector.getSupportedFormats() : null;
+    if (Array.isArray(formats) && !formats.includes('qr_code')) return null;
+    return new BarcodeDetector({formats: ['qr_code']});
+  } catch { return null; }
+}
+async function createQrReader(video) {
+  const detector = await nativeQrDetector();
+  if (detector) {
+    return async () => {
+      const codes = await detector.detect(video);
+      return codes.length && typeof codes[0].rawValue === 'string' ? codes[0].rawValue : null;
+    };
+  }
+  const decode = await loadJsqr();
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d', {willReadFrequently: true});
+  if (!context) throw new Error('qr_decoder');
+  let lastFrame = -Infinity;
+  return async () => {
+    const now = performance.now();
+    const width = video.videoWidth, height = video.videoHeight;
+    if (now - lastFrame < fallbackFrameMs || !width || !height) return null;
+    lastFrame = now;
+    const scale = Math.min(1, fallbackMaxSide / Math.max(width, height));
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const frame = context.getImageData(0, 0, canvas.width, canvas.height);
+    const code = decode(frame.data, frame.width, frame.height, {inversionAttempts: 'dontInvert'});
+    return code && typeof code.data === 'string' && code.data !== '' ? code.data : null;
+  };
+}
 export function mount(root) {
   if (!root || root.dataset.doorMounted === 'true') return () => {};
   root.dataset.doorMounted = 'true';
@@ -247,7 +300,7 @@ export function mount(root) {
   cameraButton.addEventListener('click', async () => {
     if (closed || cameraStarting || stream || pending || attempt || storageFault) return;
     if (!event.value) { feedback('deny', 'Selecciona primero un evento.'); return; }
-    if (!navigator.mediaDevices?.getUserMedia || !window.BarcodeDetector) {
+    if (!navigator.mediaDevices?.getUserMedia) {
       cameraStatus.textContent = 'Cámara no compatible. Usa la entrada manual.';
       qr.focus(); return;
     }
@@ -256,8 +309,20 @@ export function mount(root) {
     cameraButton.hidden = true;
     stopButton.hidden = false;
     let acquired = null;
+    let read = null;
     try {
-      const detector = new BarcodeDetector({formats: ['qr_code']});
+      cameraStatus.textContent = 'Preparando la cámara…';
+      read = await createQrReader(video);
+    } catch {
+      if (!closed && session === cameraRevision) {
+        stopCamera();
+        cameraStatus.textContent = 'Cámara no compatible. Usa la entrada manual.';
+        qr.focus();
+      }
+      return;
+    }
+    if (closed || session !== cameraRevision) return;
+    try {
       acquired = await navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: {ideal: 'environment'}}});
       if (closed || session !== cameraRevision) return;
       stream = acquired;
@@ -271,10 +336,9 @@ export function mount(root) {
       const scan = async () => {
         if (closed || session !== cameraRevision || !stream || pending) return;
         try {
-          const codes = await detector.detect(video);
+          const value = await read();
           if (closed || session !== cameraRevision || !stream || pending) return;
-          if (codes.length && typeof codes[0].rawValue === 'string') {
-            const value = codes[0].rawValue;
+          if (value !== null) {
             stopCamera();
             await submit(value);
             return;

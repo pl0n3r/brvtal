@@ -10,6 +10,8 @@ on:
       - 'discadmin/ticketing-door.js'
       - 'discadmin/ticketing-door.css'
       - 'tests/e2e/ticketing-door.spec.mjs'
+      - 'playwright.config.mjs'
+      - 'package.json'
 
 permissions:
   contents: read
@@ -24,7 +26,7 @@ jobs:
     if: >-
       github.repository == 'pl0n3r/brvtal' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.head_ref == 'work/issue-2425' || github.head_ref == 'work/issue-2421')
+      (github.head_ref == 'work/issue-2425' || github.head_ref == 'work/issue-2427' || github.head_ref == 'work/issue-2421')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -44,6 +46,7 @@ jobs:
           [[ "$BASE_SHA" != "$HEAD_SHA" ]]
           case "$PR_BRANCH" in
             work/issue-2425) issue=2425 ;;
+            work/issue-2427) issue=2427 ;;
             work/issue-2421) issue=2421 ;;
             *) exit 1 ;;
           esac
@@ -95,8 +98,8 @@ jobs:
             --project=chromium --grep "$pattern" --workers=1 --retries=0 --reporter=list,json
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           test "$(git -C ../base-source rev-parse HEAD)" = "$BASE_SHA"
-          git diff --quiet HEAD -- discadmin/ticketing-door.php discadmin/ticketing-door.js discadmin/ticketing-door.css tests/e2e/ticketing-door.spec.mjs
-          git -C ../base-source diff --quiet HEAD -- discadmin/ticketing-door.php discadmin/ticketing-door.js discadmin/ticketing-door.css
+          git diff --quiet HEAD -- discadmin/ticketing-door.php discadmin/ticketing-door.js discadmin/ticketing-door.css tests/e2e/ticketing-door.spec.mjs playwright.config.mjs package.json
+          git -C ../base-source diff --quiet HEAD -- discadmin/ticketing-door.php discadmin/ticketing-door.js discadmin/ticketing-door.css playwright.config.mjs package.json
       - name: Validate test report and capture integrity
         shell: bash
         run: |
@@ -141,57 +144,181 @@ jobs:
           if actual != (set(required) if comparison else set()):
               raise SystemExit("Missing or unexpected captures")
 
-          def png_dimensions(data):
-              if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) > 20 * 1024 * 1024:
+          # Chromium screenshots are 8-bit RGB/RGBA, non-interlaced. Reject other
+          # formats rather than guessing at their decoded appearance.
+          MAX_FILE = 20 * 1024 * 1024
+          MAX_WIDTH, MAX_HEIGHT, MAX_PIXELS = 2048, 4096, 6_000_000
+          SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+          def paeth(a, b, c):
+              p = a + b - c
+              pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+              return a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+
+          def png_pixels(data):
+              if len(data) > MAX_FILE or not data.startswith(SIGNATURE):
                   raise ValueError("Invalid PNG signature or size")
-              offset, dimensions, has_data, ended = 8, None, False, False
+              offset, dimensions, channels, ended = 8, None, 0, False
+              idat, seen_idat, after_idat, chunks = bytearray(), False, False, 0
               while offset + 12 <= len(data):
                   size, kind = struct.unpack_from(">I4s", data, offset)
                   end = offset + size + 12
-                  if end > len(data):
-                      raise ValueError("Truncated PNG")
+                  chunks += 1
+                  if (end > len(data) or chunks > 4096 or not kind.isalpha()
+                          or not kind[2:3].isupper()):
+                      raise ValueError("Invalid PNG chunk")
                   payload = data[offset + 8:end - 4]
                   if zlib.crc32(kind + payload) != struct.unpack_from(">I", data, end - 4)[0]:
                       raise ValueError("Invalid PNG CRC")
                   if offset == 8:
                       if kind != b"IHDR" or size != 13:
                           raise ValueError("Invalid PNG header")
-                      dimensions = struct.unpack_from(">II", payload)
-                  has_data |= kind == b"IDAT" and size > 0
-                  offset = end
-                  if kind == b"IEND":
+                      width, height, depth, color, compression, filters, interlace = struct.unpack(">IIBBBBB", payload)
+                      if (not 1 <= width <= MAX_WIDTH or not 1 <= height <= MAX_HEIGHT
+                              or width * height > MAX_PIXELS or depth != 8 or color not in (2, 6)
+                              or (compression, filters, interlace) != (0, 0, 0)):
+                          raise ValueError("Unsupported or oversized PNG")
+                      dimensions = width, height
+                      channels = 3 if color == 2 else 4
+                  elif kind == b"IDAT":
+                      if after_idat:
+                          raise ValueError("Nonconsecutive PNG image data")
+                      seen_idat = True
+                      idat.extend(payload)
+                  elif kind == b"IEND":
                       ended = size == 0
+                      offset = end
                       break
-              if not dimensions or not has_data or not ended or offset != len(data):
+                  else:
+                      if kind[:1].isupper() or kind in (b"tRNS", b"acTL", b"fcTL", b"fdAT"):
+                          raise ValueError("Unsupported PNG chunk")
+                      if seen_idat:
+                          after_idat = True
+                  offset = end
+              if not dimensions or not idat or not ended or offset != len(data):
                   raise ValueError("Incomplete PNG")
-              return dimensions
 
-          for invalid in (b"", b"\x89PNG\r\n\x1a\n", b"not a PNG"):
+              width, height = dimensions
+              stride = width * channels
+              expected = height * (stride + 1)
+              decoder = zlib.decompressobj()
               try:
-                  png_dimensions(invalid)
+                  raw = decoder.decompress(idat, expected + 1)
+              except zlib.error as exc:
+                  raise ValueError("Invalid PNG image data") from exc
+              if (len(raw) != expected or not decoder.eof or decoder.unused_data
+                      or decoder.unconsumed_tail):
+                  raise ValueError("Invalid PNG decoded length or stream")
+
+              # Unfilter each scanline and hash canonical RGBA, not compressed bytes.
+              # RGB and opaque RGBA with identical pixels must compare equal.
+              previous = bytearray(stride)
+              digest = hashlib.sha256()
+              for y in range(height):
+                  start = y * (stride + 1)
+                  mode = raw[start]
+                  row = bytearray(raw[start + 1:start + 1 + stride])
+                  if mode > 4:
+                      raise ValueError("Invalid PNG row filter")
+                  for i in range(stride) if mode else ():
+                      a = row[i - channels] if i >= channels else 0
+                      b = previous[i]
+                      c = previous[i - channels] if i >= channels else 0
+                      predictor = (a if mode == 1 else b if mode == 2 else
+                                   (a + b) // 2 if mode == 3 else paeth(a, b, c))
+                      row[i] = (row[i] + predictor) & 255
+                  if channels == 3:
+                      rgba = bytearray(b"\xff") * (width * 4)
+                      for channel in range(3):
+                          rgba[channel::4] = row[channel::3]
+                      digest.update(rgba)
+                  else:
+                      digest.update(row)
+                  previous = row
+              return width, height, digest.hexdigest()
+
+          def require_difference(before, after):
+              if before == after:
+                  raise ValueError("Identical decoded before/after pixels")
+
+          def chunk(kind, payload):
+              return (struct.pack(">I", len(payload)) + kind + payload
+                      + struct.pack(">I", zlib.crc32(kind + payload)))
+
+          def fixture(raw, *, metadata=b"", color=2, width=2, height=2, compressed=None):
+              header = struct.pack(">IIBBBBB", width, height, 8, color, 0, 0, 0)
+              return (SIGNATURE + chunk(b"IHDR", header)
+                      + (chunk(b"tEXt", b"Note\x00" + metadata) if metadata else b"")
+                      + chunk(b"IDAT", zlib.compress(raw) if compressed is None else compressed)
+                      + chunk(b"IEND", b""))
+
+          def reject(operation):
+              try:
+                  operation()
               except ValueError:
-                  pass
-              else:
-                  raise SystemExit("PNG validator accepted invalid input")
+                  return
+              raise SystemExit("PNG validator accepted invalid or identical evidence")
+
+          rows = [bytes((1, 2, 3, 4, 5, 6)), bytes((9, 8, 7, 6, 5, 4))]
+          raw = b"".join(b"\x00" + row for row in rows)
+          first = fixture(raw)
+          same = fixture(raw, metadata=b"different file")
+          different = fixture(raw[:-1] + b"\x63")
+          expected_rgba = bytes((1, 2, 3, 255, 4, 5, 6, 255, 9, 8, 7, 255, 6, 5, 4, 255))
+          if png_pixels(first) != (2, 2, hashlib.sha256(expected_rgba).hexdigest()):
+              raise SystemExit("Unexpected canonical decoded pixels")
+          if first == same or png_pixels(first) != png_pixels(same):
+              raise SystemExit("Metadata changed decoded pixel identity")
+          reject(lambda: require_difference(png_pixels(first), png_pixels(same)))
+          require_difference(png_pixels(first), png_pixels(different))
+          rgba = b"".join(b"\x00" + row[:3] + b"\xff" + row[3:] + b"\xff" for row in rows)
+          if png_pixels(first) != png_pixels(fixture(rgba, color=6)):
+              raise SystemExit("RGB/RGBA pixel normalization failed")
+          for mode in range(5):
+              encoded = bytearray()
+              prior = bytes(6)
+              for row in rows:
+                  encoded.append(mode)
+                  for i, value in enumerate(row):
+                      a = row[i - 3] if i >= 3 else 0
+                      b = prior[i]
+                      c = prior[i - 3] if i >= 3 else 0
+                      predictor = (0, a, b, (a + b) // 2, paeth(a, b, c))[mode]
+                      encoded.append((value - predictor) & 255)
+                  prior = row
+              if png_pixels(fixture(bytes(encoded))) != png_pixels(first):
+                  raise SystemExit("PNG row filter regression")
+          for invalid in (b"", SIGNATURE, b"not a PNG", first[:-1],
+                          first[:-1] + bytes((first[-1] ^ 1,)),
+                          fixture(raw, compressed=b"invalid zlib with valid CRC"),
+                          fixture(raw + b"\x00"), fixture(raw[:-1]),
+                          fixture(b"\x05" + raw[1:]), fixture(raw, width=MAX_WIDTH + 1),
+                          fixture(raw, compressed=zlib.compress(raw) + b"trailing")):
+              reject(lambda: png_pixels(invalid))
+          print("PNG synthetic positives and negatives passed")
 
           captures = {}
+          pixels = {}
           for name in sorted(actual):
               path = source / name
-              if path.is_symlink() or not path.is_file() or path.stat().st_size > 20 * 1024 * 1024:
+              if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FILE:
                   raise SystemExit("Invalid capture file")
               stage, width = required[name]
               data = path.read_bytes()
-              actual_width, height = png_dimensions(data)
+              actual_width, height, pixel_digest = png_pixels(data)
+              pixels[name] = (actual_width, height, pixel_digest)
               if actual_width != width or height < 720:
                   raise SystemExit("Unexpected capture dimensions")
               (out / name).write_bytes(data)
               captures[name] = {"stage": stage, "width": width, "height": height,
                                 "source_sha": os.environ["BASE_SHA" if stage == "before" else "HEAD_SHA"],
-                                "sha256": hashlib.sha256(data).hexdigest()}
+                                "sha256": hashlib.sha256(data).hexdigest(),
+                                "pixel_sha256": pixel_digest}
           for width in (390, 1440):
-              if comparison and captures[f"door-2421-before-{width}.png"]["sha256"] == captures[f"door-2421-after-{width}.png"]["sha256"]:
-                  raise SystemExit("Identical before/after captures")
-          manifest = {"issue": 2421, "wiring_issue": 2425, "pr": int(os.environ["PR_NUMBER"]),
+              if comparison:
+                  require_difference(pixels[f"door-2421-before-{width}.png"],
+                                     pixels[f"door-2421-after-{width}.png"])
+          manifest = {"issue": 2421, "wiring_issue": 2425 if os.environ["PR_BRANCH"] == "work/issue-2425" else 2427, "pr": int(os.environ["PR_NUMBER"]),
                       "mode": "comparison" if comparison else "baseline_only",
                       "base_sha": os.environ["BASE_SHA"], "head_sha": os.environ["HEAD_SHA"],
                       "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
@@ -206,12 +333,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          case "$PR_BRANCH" in
+            work/issue-2425) issue=2425 ;;
+            work/issue-2427) issue=2427 ;;
+            work/issue-2421) issue=2421 ;;
+            *) exit 1 ;;
+          esac
           gh api "repos/pl0n3r/brvtal/pulls/$PR_NUMBER" | jq -e \
-            --argjson n "$PR_NUMBER" --arg branch "$PR_BRANCH" --arg base "$BASE_SHA" --arg head "$HEAD_SHA" '
+            --argjson n "$PR_NUMBER" --arg branch "$PR_BRANCH" --arg base "$BASE_SHA" --arg head "$HEAD_SHA" --arg issue "$issue" '
               .number == $n and .state == "open" and .base.ref == "main"
               and .base.repo.full_name == "pl0n3r/brvtal"
               and .head.repo.full_name == "pl0n3r/brvtal" and .head.ref == $branch
               and .base.sha == $base and .head.sha == $head
+              and ((.body // "") | test("(?im)^(closes|fixes|resolves) #"+$issue+"[[:space:]]*$"))
             ' >/dev/null
       - name: Publish verified synthetic evidence
         id: evidence
