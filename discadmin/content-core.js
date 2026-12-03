@@ -945,6 +945,8 @@ let eventEditorReady=Promise.resolve(null);
     const timetableRequestId=++timetableRequest;
     timetableState=id&&timetableEditor()?'loading':'ready';
     resetEventNotices();
+    const rsvpPanel=$('[data-event-rsvp]');
+    if(rsvpPanel){rsvpPanel.open=false;rsvpPanel.dispatchEvent(new Event('brvtal:rsvp-reset'));}
     originalOpenEvent(id);
     refreshTicketInventory(id);
     const insightsRequestId=++insightsRequest;
@@ -1000,6 +1002,8 @@ let eventEditorReady=Promise.resolve(null);
       insightsRequest+=1;
       window.BRVTALEventInsights?.reset?.();
       resetEventNotices();
+    const rsvpPanel=$('[data-event-rsvp]');
+    if(rsvpPanel){rsvpPanel.open=false;rsvpPanel.dispatchEvent(new Event('brvtal:rsvp-reset'));}
     }
     return result;
   };
