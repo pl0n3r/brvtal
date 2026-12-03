@@ -47,7 +47,9 @@ function brvtal_mail_delivery_document(PDO $pdo, string $kind, string $scope = '
         throw $error;
     }
     if (!is_array($row)) {
-        if ($version !== null) throw new DomainException('MAIL_TEMPLATE_VERSION_MISSING');
+        if ($version !== null) {
+            throw new DomainException('MAIL_TEMPLATE_VERSION_MISSING');
+        }
         return ['source'=>'catalog','document'=>$defaults,'version'=>null];
     }
     try {
@@ -111,8 +113,9 @@ function brvtal_mail_delivery_form_context(array $data): array
     return ['name'=>$name, 'key'=>$data['form_key'], 'reference'=>$data['entry_reference']];
 }
 
-function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data, string $scope = 'ticketing', ?int $version = null): array
-{
+function brvtal_mail_delivery_render(
+    PDO $pdo, string $kind, array $data, string $scope = 'ticketing', ?int $version = null
+): array {
     if (!in_array($scope, ['ticketing','forms'], true)) {
         throw new InvalidArgumentException('MAIL_TEMPLATE_UNKNOWN');
     }
@@ -192,7 +195,7 @@ function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data, string
     if ($orderNumber !== null && (!is_int($orderNumber) || $orderNumber < 1)) {
         throw new InvalidArgumentException('MAIL_ORDER_NUMBER_INVALID');
     }
-    $resolved = brvtal_mail_delivery_document($pdo,$kind,$scope,$version);
+    $resolved = brvtal_mail_delivery_document($pdo, $kind, $scope, $version);
     $copy = $resolved['document'];
     $replace = $form === null
         ? static fn(string $value): string => str_replace('{{event_name}}',$event,$value)
