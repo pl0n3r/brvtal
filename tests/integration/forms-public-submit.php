@@ -87,8 +87,15 @@ try {
         brvtal_admin_login_session($actor);
         json_response(['csrf'=>brvtal_admin_csrf_token()]);
     }
-    if ($path==='/api/event-workflow.php') require __DIR__.'/api/event-workflow.php';
-    else require __DIR__.'/api/forms.php';
+    if ($path==='/api/event-workflow.php') {
+        // This header exists only in the disposable fixture router. Override the
+        // loaded config per request instead of rewriting a potentially cached file.
+        if (($_SERVER['HTTP_X_FIXTURE_RSVP_DISABLED'] ?? '') === '1') {
+            require_once __DIR__.'/config/bootstrap.php';
+            $config['forms']['rsvp_fixture']=false;
+        }
+        require __DIR__.'/api/event-workflow.php';
+    } else require __DIR__.'/api/forms.php';
     PHP_WRAP
     );
     $socket=stream_socket_server('tcp://127.0.0.1:0'); submitCheck(is_resource($socket),'socket');
@@ -290,13 +297,10 @@ try {
     $normal=$editor('POST','',200,$owner,['event'=>['id'=>4,'title'=>'Updated fixture']]);
     submitCheck($normal['data']['event']['title']==='Updated fixture'&&$get(4)['data']['capacity']===2,'ordinary save isolated from RSVP');
     $stage=47;
-    file_put_contents($root.'/config/config.php','<?php return '.var_export($disabled,true).';',LOCK_EX);
-    try {
-        $get(4,403); $post($setup,403);
-        $editor('GET','id=4',200,$admin);
-    } finally {
-        file_put_contents($root.'/config/config.php','<?php return '.var_export($config,true).';',LOCK_EX);
-    }
+    $off=$owner+['X-Fixture-Rsvp-Disabled'=>'1'];
+    $get(4,403,$off); $post($setup,403,$off);
+    $editor('GET','id=4',200,$admin+['X-Fixture-Rsvp-Disabled'=>'1']);
+    submitCheck($get(4)['data']['capacity']===2,'guard off is request-local and cannot mutate');
     $stage=48;
     $db->exec('UPDATE admins SET credential_epoch=2 WHERE id=3');
     $post($setup,401,$super);
