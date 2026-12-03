@@ -524,3 +524,129 @@ test('recovery preferences absent when account does not authorize them',async ({
   await expect(page.locator('#recovery-preferences')).toBeHidden();
   expect(requests.some(r=>r.url.includes('recovery_preferences'))).toBe(false);
 });
+
+// #2418: authentic before/after captures of the same synthetic account.
+const recoveryPolicyFixture = {version:'recovery-fixture-v1',
+  text:'Prueba sintética: acepto recordatorios de recuperación de este evento.',ttl_days:30};
+async function fakeRecoveryGrant(page,markup=html){
+  await routeAccount2052Styles(page);
+  const own={...paid,event_id:12},other={...base,event_id:21,event_title:'Otro evento propio',status:'pending',items:[]};
+  await fakeAccount(page,[own,other],200,markup);
+  await page.route('**/api/buyer/refunds.php',route=>route.fulfill({json:{ok:true,data:[]}}));
+  const calls=[],policyReads=[];
+  const state={available:true,synthetic:true,active:false,fence:null,fail:true,wrongEvent:false,missingFence:false};
+  await page.route('**/api/buyer/account.php**',async route=>{
+    const req=route.request(),query=new URL(req.url()).searchParams;
+    if(req.method()==='POST'){
+      const body=req.postDataJSON();
+      calls.push({body,csrf:req.headers()['x-csrf-token']});
+      if(body.action==='recovery_optout'){
+        state.active=false;state.fence=7;
+        return route.fulfill({json:{ok:true,state:'revoked'}});
+      }
+      if(state.fail){
+        state.fence=5;
+        return route.fulfill({status:409,json:{ok:false,error:'CONFLICT'}});
+      }
+      state.active=true;
+      return route.fulfill({json:{ok:true,state:'active',generation:7}});
+    }
+    if(query.has('recovery_preferences')){
+      return route.fulfill({json:{ok:true,data:[
+        {event_id:12,event_title:own.event_title,state:state.active?'active':'revoked'},
+        {event_id:33,event_title:'Preferencia propia',state:'revoked'},
+      ]}});
+    }
+    if(query.has('recovery_policy')){
+      const id=Number(query.get('event_id'));policyReads.push(id);
+      const data={event_id:state.wrongEvent?999:id,purpose:'recovery_reminders',synthetic:state.synthetic,
+        active:state.active,policy:recoveryPolicyFixture,after_generation:state.active?null:state.fence};
+      if(state.missingFence)delete data.after_generation;
+      return route.fulfill({json:{ok:true,data}});
+    }
+    return route.fulfill({json:{ok:true,data:{orders:[own,other],has_more:false,
+      recovery_preferences_available:state.available}}});
+  });
+  return {calls,policyReads,state};
+}
+async function captureRecoveryGrant(page,testInfo,stage,width){
+  await assertAccount2052Styles(page);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+  const png=await page.screenshot({path:testInfo.outputPath('2418-'+stage+'-'+width+'.png'),fullPage:true,animations:'disabled'});
+  expect(png.readUInt32BE(16)).toBe(width);
+  await testInfo.attach('2418-'+stage+'-'+width,{body:png,contentType:'image/png'});
+  if(process.env.GITHUB_ACTIONS==='true'&&process.env.GITHUB_HEAD_REF==='work/issue-2418'){
+    const sha=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
+    const chunks=png.toString('base64').match(/.{1,960}/g);
+    console.log('ACCOUNT2418-PNG '+[sha,stage,width,png.readUInt32BE(20),createHash('sha256').update(png).digest('hex'),chunks.length].join(' '));
+    chunks.forEach((chunk,i)=>console.log('ACCOUNT2418-DATA '+[stage,width,i,chunk].join(' ')));
+  }
+}
+for(const width of [390,1440]){
+  test('2418 affirmative synthetic consent '+width+'px',async ({page,browser},testInfo)=>{
+    if(process.env.GITHUB_HEAD_REF==='work/issue-2418'||process.env.BRVTAL_RECOVERY_UI_VISUAL==='1'){
+      const before=await browser.newPage({viewport:{width,height:900},locale:'es-CO',timezoneId:'America/Bogota'});
+      try{
+        const baseline=execFileSync('git',['show','573f88509ce2474b618ea67204c8210c06b40d1f:buyer/index.php'],{encoding:'utf8'});
+        await fakeRecoveryGrant(before,baseline);
+        await before.goto(url);
+        await expect(before.getByText('Consentimiento retirado',{exact:true})).toHaveCount(2);
+        await expect(before.locator('#recovery-grant')).toHaveCount(0);
+        await captureRecoveryGrant(before,testInfo,'before',width);
+      }finally{await before.close();}
+    }
+    await page.setViewportSize({width,height:900});
+    const {calls,policyReads,state}=await fakeRecoveryGrant(page);
+    await page.goto(url);
+    const panel=page.locator('#recovery-preferences'),select=panel.getByLabel('Evento para consultar consentimiento');
+    const checkbox=panel.getByRole('checkbox'),button=panel.getByRole('button',{name:'Confirmar consentimiento'});
+    await expect(select).toBeVisible();
+    await expect(select.locator('option')).toHaveCount(4);
+    await expect(select.locator('option[value="33"]')).toHaveText('Preferencia propia');
+    await expect(select.locator('option[value="21"]')).toHaveText('Otro evento propio');
+    expect(policyReads).toEqual([]);expect(calls).toEqual([]);
+    await select.selectOption('12');
+    await expect(panel.getByText(recoveryPolicyFixture.text,{exact:true})).toBeVisible();
+    await expect(panel.getByText('Versión: '+recoveryPolicyFixture.version)).toBeVisible();
+    await expect(checkbox).not.toBeChecked();await expect(button).toBeDisabled();
+    expect(calls).toEqual([]);
+    await captureRecoveryGrant(page,testInfo,'after',width);
+    await checkbox.focus();await page.keyboard.press('Space');
+    await button.focus();await page.keyboard.press('Enter');
+    const error=panel.getByText('No pudimos confirmar el consentimiento. Consulta la política y acepta de nuevo.');
+    await expect(error).toBeVisible();await expect(error).toBeFocused();
+    await expect(panel.getByText('Consentimiento confirmado.',{exact:true})).toHaveCount(0);
+    await expect(button).toBeHidden();
+    expect(calls).toEqual([{body:{action:'recovery_grant',event_id:12,affirmative:true,
+      purpose:'recovery_reminders',policy_version:recoveryPolicyFixture.version,after_generation:null},csrf:'fake-csrf'}]);
+    await panel.getByRole('button',{name:'Consultar política de nuevo'}).click();
+    await expect(checkbox).toBeVisible();await expect(checkbox).not.toBeChecked();
+    await expect(button).toBeDisabled();
+    state.fail=false;await checkbox.check();await button.click();
+    await expect(panel.getByText('Consentimiento confirmado.',{exact:true})).toBeFocused();
+    expect(calls[1]).toEqual({body:{...calls[0].body,after_generation:5},csrf:'fake-csrf'});
+    await expect(button).toBeHidden();
+    await select.selectOption('12');
+    await expect(panel.getByText('Ya hay un consentimiento vigente para este evento.')).toBeVisible();
+    await expect(button).toBeHidden();expect(calls).toHaveLength(2);
+    await panel.getByRole('button',{name:'Retirar consentimiento de Noche sintética'}).click();
+    await expect(panel.getByText('Consentimiento retirado',{exact:true})).toHaveCount(2);
+    expect(calls[2]).toEqual({body:{action:'recovery_optout',event_id:12},csrf:'fake-csrf'});
+    await expect(page.getByRole('button',{name:'Ver QR'})).toHaveCount(1);
+  });
+}
+test('2418 non-synthetic, mismatched or incomplete policy never enables grant',async ({page})=>{
+  const {calls,state}=await fakeRecoveryGrant(page);
+  await page.goto(url);
+  const panel=page.locator('#recovery-preferences'),select=panel.getByLabel('Evento para consultar consentimiento');
+  const retry=panel.getByRole('button',{name:'Consultar política de nuevo'}),form=panel.locator('#recovery-grant');
+  state.synthetic=false;await select.selectOption('12');
+  await expect(retry).toBeVisible();await expect(form).toBeHidden();
+  state.synthetic=true;state.wrongEvent=true;await retry.click();
+  await expect(retry).toBeVisible();await expect(form).toBeHidden();
+  state.wrongEvent=false;state.missingFence=true;await retry.click();
+  await expect(retry).toBeVisible();await expect(form).toBeHidden();
+  expect(calls).toEqual([]);
+  state.available=false;await page.getByRole('button',{name:'Aplicar filtros'}).click();
+  await expect(panel).toBeHidden();expect(calls).toEqual([]);
+});

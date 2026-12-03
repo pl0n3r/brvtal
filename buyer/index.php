@@ -64,6 +64,21 @@
           <p>Retira el consentimiento para recordatorios de compras pendientes por evento. Los mensajes ya enviados no se pueden retirar; tus entradas y correos de compra no cambian.</p>
           <p id="recovery-feedback" class="account-feedback" role="status" aria-live="polite" tabindex="-1"></p>
           <div id="recovery-items" class="account-orders"></div>
+          <div id="recovery-capture" hidden>
+            <label class="account-field" for="recovery-event">Evento para consultar consentimiento
+              <select id="recovery-event"><option value="">Selecciona un evento</option></select>
+            </label>
+            <p id="recovery-policy-feedback" class="account-feedback" role="status" tabindex="-1"></p>
+            <button id="recovery-policy-retry" type="button" class="account-secondary" hidden>Consultar política de nuevo</button>
+            <form id="recovery-grant" class="account-refund-form" hidden>
+              <h3>Consentimiento de recuperación · Prueba sintética</h3>
+              <p id="recovery-policy-text"></p>
+              <small id="recovery-policy-version"></small>
+              <p>Es opcional y no cambia tu compra ni tus entradas.</p>
+              <label style="min-height:44px;align-items:center"><input id="recovery-affirmative" type="checkbox" aria-describedby="recovery-policy-text recovery-policy-version"> Acepto los recordatorios de este evento</label>
+              <button id="recovery-confirm" type="submit" disabled>Confirmar consentimiento</button>
+            </form>
+          </div>
         </section>
         <section id="refund-list" class="account-panel account-refunds" aria-labelledby="refund-title">
           <div class="account-section-head"><h2 id="refund-title">Devoluciones</h2></div>
@@ -195,15 +210,99 @@
     if(order.payment_status==='discrepancy')return 'Estado por confirmar';
     return 'Evidencia no disponible';
   }
-  let recoveryAvailable=false;
+  let recoveryAvailable=false,recoveryRead=0,policyRead=0,grantPolicy=null,grantBusy=false,withdrawBusy=false;
+  const recoveryOrders=new Map(),recoverySelect=$('recovery-event'),grantForm=$('recovery-grant');
+  const policyFeedback=$('recovery-policy-feedback'),policyRetry=$('recovery-policy-retry');
+  const affirmative=$('recovery-affirmative'),confirmGrant=$('recovery-confirm');
+  function resetRecoveryPolicy(){
+    ++policyRead;grantPolicy=null;grantForm.hidden=true;affirmative.checked=false;confirmGrant.disabled=true;
+    $('recovery-policy-text').textContent='';$('recovery-policy-version').textContent='';
+    policyRetry.hidden=true;policyFeedback.textContent='';policyFeedback.dataset.tone='neutral';
+  }
+  function syncRecoveryEvents(preferences){
+    resetRecoveryPolicy();
+    const events=new Map(recoveryOrders);
+    for(const item of preferences){
+      if(Number.isSafeInteger(item.event_id)&&item.event_id>0&&typeof item.event_title==='string'&&item.event_title.trim())
+        events.set(item.event_id,item.event_title);
+    }
+    recoverySelect.replaceChildren(new Option('Selecciona un evento',''));
+    for(const [id,title] of [...events].sort((a,b)=>a[1].localeCompare(b[1],'es')||a[0]-b[0]))
+      recoverySelect.add(new Option(title,String(id)));
+    $('recovery-capture').hidden=!recoveryAvailable||!events.size;
+  }
+  function validRecoveryPolicy(data,id){
+    return data?.event_id===id&&data.purpose==='recovery_reminders'&&data.synthetic===true
+      &&typeof data.active==='boolean'&&typeof data.policy?.text==='string'&&data.policy.text.trim()
+      &&typeof data.policy.version==='string'&&data.policy.version.trim()
+      &&(data.after_generation===null||(!data.active&&Number.isSafeInteger(data.after_generation)&&data.after_generation>0));
+  }
+  async function readRecoveryPolicy(){
+    resetRecoveryPolicy();
+    const id=Number(recoverySelect.value),request=policyRead;
+    if(!recoveryAvailable||$('recovery-capture').hidden||grantBusy||withdrawBusy||!id)return;
+    policyFeedback.textContent='Consultando política…';
+    try{
+      const response=await fetch(api+'?'+new URLSearchParams({recovery_policy:'1',event_id:String(id)}),
+        {credentials:'same-origin',cache:'no-store'});
+      const result=await response.json();
+      if(request!==policyRead)return;
+      if(!response.ok||result.ok!==true||!validRecoveryPolicy(result.data,id))throw Error('POLICY');
+      if(result.data.active){policyFeedback.textContent='Ya hay un consentimiento vigente para este evento.';return;}
+      grantPolicy=result.data;
+      $('recovery-policy-text').textContent=grantPolicy.policy.text;
+      $('recovery-policy-version').textContent='Versión: '+grantPolicy.policy.version;
+      policyFeedback.textContent='';grantForm.hidden=false;
+    }catch(_){
+      if(request!==policyRead)return;
+      policyFeedback.textContent='Política no disponible. Consulta de nuevo antes de aceptar.';
+      policyFeedback.dataset.tone='error';policyRetry.hidden=false;
+    }
+  }
+  recoverySelect.addEventListener('change',readRecoveryPolicy);
+  policyRetry.addEventListener('click',async()=>{await readRecoveryPolicy();(grantForm.hidden?policyFeedback:affirmative).focus();});
+  affirmative.addEventListener('change',()=>{confirmGrant.disabled=!affirmative.checked||!grantPolicy||grantBusy;});
+  grantForm.addEventListener('submit',async event=>{
+    event.preventDefault();
+    if(grantBusy||withdrawBusy||!recoveryAvailable||!grantPolicy||!affirmative.checked||grantForm.hidden||!csrf)return;
+    const policy=grantPolicy,request=policyRead;
+    if(String(policy.event_id)!==recoverySelect.value)return;
+    grantBusy=true;recoverySelect.disabled=true;affirmative.disabled=true;confirmGrant.disabled=true;
+    policyFeedback.textContent='Confirmando consentimiento…';
+    try{
+      const response=await fetch(api,{method:'POST',credentials:'same-origin',cache:'no-store',
+        headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
+        body:JSON.stringify({action:'recovery_grant',event_id:policy.event_id,affirmative:true,
+          purpose:policy.purpose,policy_version:policy.policy.version,after_generation:policy.after_generation})});
+      const result=await response.json();
+      if(request!==policyRead)return;
+      if(!response.ok||result.ok!==true||result.state!=='active'||!Number.isSafeInteger(result.generation)
+          ||result.generation<=(policy.after_generation??0))throw Error('GRANT');
+      await loadRecoveryPreferences();
+      if(recoveryAvailable&&!$('recovery-preferences').hidden){
+        const status=$('recovery-feedback');status.textContent='Consentimiento confirmado.';
+        status.dataset.tone='neutral';status.focus();
+      }
+    }catch(_){
+      if(request!==policyRead)return;
+      resetRecoveryPolicy();
+      policyFeedback.textContent='No pudimos confirmar el consentimiento. Consulta la política y acepta de nuevo.';
+      policyFeedback.dataset.tone='error';policyRetry.hidden=false;policyFeedback.focus();
+    }finally{grantBusy=false;recoverySelect.disabled=false;affirmative.disabled=false;}
+  });
   async function loadRecoveryPreferences(){
     const section=$('recovery-preferences'),target=$('recovery-items'),status=$('recovery-feedback');
+    const request=++recoveryRead;
+    resetRecoveryPolicy();$('recovery-capture').hidden=true;
     section.hidden=false;target.replaceChildren();status.textContent='Cargando preferencias…';status.dataset.tone='neutral';
     try{
       const response=await fetch(api+'?recovery_preferences=1',{credentials:'same-origin',cache:'no-store'});
+      if(request!==recoveryRead)return;
       if(response.status===401||response.status===404){section.hidden=true;return;}
       const result=await response.json();
+      if(request!==recoveryRead)return;
       if(!response.ok||!result.ok||!Array.isArray(result.data))throw Error('API');
+      syncRecoveryEvents(result.data);
       status.textContent='';
       if(!result.data.length){status.textContent='No tienes consentimientos de recuperación registrados.';return;}
       for(const preference of result.data){
@@ -216,22 +315,28 @@
           const button=el('button','Retirar consentimiento');button.type='button';
           button.setAttribute('aria-label','Retirar consentimiento de '+preference.event_title);
           button.addEventListener('click',async()=>{
-            if(button.disabled)return;
-            button.disabled=true;status.textContent='Retirando consentimiento…';status.dataset.tone='neutral';
+            if(button.disabled||grantBusy||withdrawBusy)return;
+            resetRecoveryPolicy();recoverySelect.value='';
+            withdrawBusy=true;recoverySelect.disabled=true;button.disabled=true;status.textContent='Retirando consentimiento…';status.dataset.tone='neutral';
             try{
               const r=await fetch(api,{method:'POST',credentials:'same-origin',cache:'no-store',
                 headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({action:'recovery_optout',event_id:id})});
               const data=await r.json();
               if(!r.ok||!data.ok||data.state!=='revoked')throw Error('API');
+              if(request!==recoveryRead)return;
+              if(recoverySelect.value===String(id)){resetRecoveryPolicy();recoverySelect.value='';}
               state.textContent='Consentimiento retirado';status.textContent='Baja confirmada para '+preference.event_title+'.';
               status.focus();button.remove();
-            }catch(_){status.textContent='No pudimos confirmar la baja. Inténtalo de nuevo.';status.dataset.tone='error';button.disabled=false;}
+            }catch(_){if(request===recoveryRead){status.textContent='No pudimos confirmar la baja. Inténtalo de nuevo.';status.dataset.tone='error';button.disabled=false;}}
+            finally{withdrawBusy=false;recoverySelect.disabled=false;}
           });
           row.append(button);
         }
         target.append(row);
       }
     }catch(_){
+      if(request!==recoveryRead)return;
+      $('recovery-capture').hidden=true;resetRecoveryPolicy();
       target.replaceChildren();status.textContent='No pudimos cargar tus preferencias.';status.dataset.tone='error';
       const retry=el('button','Reintentar');retry.type='button';retry.className='account-secondary';
       retry.addEventListener('click',loadRecoveryPreferences);target.append(retry);
@@ -363,6 +468,12 @@
       if(!r.ok)throw Error('API');const result=(await r.json()).data;if(request!==accountRequest)return;
       if(!result||!Array.isArray(result.orders))throw Error('API');
       recoveryAvailable=result.recovery_preferences_available===true;
+      for(const order of result.orders){
+        if(Number.isSafeInteger(order.event_id)&&order.event_id>0&&typeof order.event_title==='string'&&order.event_title.trim())
+          recoveryOrders.set(order.event_id,order.event_title);
+      }
+      if(recoveryAvailable)void loadRecoveryPreferences();
+      else{++recoveryRead;resetRecoveryPolicy();$('recovery-capture').hidden=true;$('recovery-preferences').hidden=true;recoveryOrders.clear();}
       const invitations=Array.isArray(result.courtesies)?result.courtesies.filter(entry=>entry?.origin==='courtesy'):[];
       rememberEvents([...result.orders,...invitations]);
       if(!result.orders.length&&!append){
@@ -482,7 +593,7 @@
     finally{URL.revokeObjectURL(svgUrl);}
   });
   (async()=>{try{const r=await fetch('/api/buyer/auth.php',{credentials:'same-origin',cache:'no-store'});const d=await r.json();
-    if(!r.ok||!d.authenticated){if(scopedPurchases.length){showScopedPurchases();return;}location.href='/buyer/login.php';return;}csrf=String(d.csrf||'');if(!csrf)throw Error('AUTH');await load();await Promise.all([loadRefunds(),recoveryAvailable?loadRecoveryPreferences():Promise.resolve()]);
+    if(!r.ok||!d.authenticated){if(scopedPurchases.length){showScopedPurchases();return;}location.href='/buyer/login.php';return;}csrf=String(d.csrf||'');if(!csrf)throw Error('AUTH');await load();await loadRefunds();
   }catch(_){if(scopedPurchases.length){showScopedPurchases();return;}feedback.textContent='No está disponible tu cuenta. Reintenta más tarde.';orders.replaceChildren();}})();
 })();
 </script></body></html>
