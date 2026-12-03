@@ -1527,3 +1527,27 @@ test('#2478 Memorias: un video de YouTube sin imagen propia usa su miniatura y s
     await noOverflow(page);
   }
 });
+
+// #2482: image Memories paint the light WebP variant; the original stays the link target.
+test('#2482 Memorias: la imagen usa su variante WebP liviana y la foto enlaza al original', async ({ page }, testInfo) => {
+  await mockMemoryMedia(page);
+  await page.route('**/uploads/media/*.webp', route => route.fulfill({ contentType: 'image/svg+xml',
+    body: '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000"><rect width="800" height="1000" fill="#3a5a2a"/></svg>' }));
+  const heavyCover = { id: 45, type: 'image', title: 'IMG_5199', file_path: '/uploads/media/original.svg',
+    display_path: '/uploads/media/original--display-1920x2560.webp', youtube_id: 'khhwetNaEkU' };
+  const heavyPhoto = { id: 46, type: 'image', title: 'FOTO GRANDE', file_path: '/uploads/media/foto.svg',
+    display_path: '/uploads/media/foto--display-1920x1080.webp' };
+  for (const width of [390, 1440]) {
+    await mount(page, { width, payload: { ...data, memories: [heavyCover, heavyPhoto, photoMemory] } });
+    const tiles = page.locator('#cromo-home .cr-mem .cr-t');
+    expect(await tiles.nth(0).getAttribute('style')).toContain('--img:url("/uploads/media/original--display-1920x2560.webp")');
+    await expect(tiles.nth(0).getByRole('button', { name: 'Reproducir IMG_5199' })).toBeVisible();
+    expect(await tiles.nth(1).getAttribute('style')).toContain('--img:url("/uploads/media/foto--display-1920x1080.webp")');
+    await expect(tiles.nth(1)).toHaveAttribute('href', '/uploads/media/foto.svg');
+    // Without a variant the original remains the cover.
+    expect(await tiles.nth(2).getAttribute('style')).toContain('--img:url("/uploads/media/foto.svg")');
+    await tiles.nth(0).scrollIntoViewIfNeeded();
+    await testInfo.attach('memorias-variante-' + width + '.png', { body: await page.locator('#memorias').screenshot(), contentType: 'image/png' });
+    await noOverflow(page);
+  }
+});
