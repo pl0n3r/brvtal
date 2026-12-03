@@ -215,6 +215,15 @@ $public = [
     'api/public-preview.php' => ['brvtal_admin_require(', 'brvtal_admin_require_csrf('],
     'api/ticketing/checkout.php' => ['brvtalBuyerSessionStart(', 'brvtalBuyerCsrfValid('],
     'api/ticketing/inventory.php' => ['INVENTORY_ENDPOINT_NOT_ENABLED'],
+    // Synthetic capability endpoint: no public production POST or session authority.
+    'api/ticketing/recovery-unsubscribe.php' => [
+        "PHP_SAPI !== 'cli-server'", "REMOTE_ADDR", "127.0.0.1",
+        'BRVTAL_INTEGRATION_TESTS', 'BRVTAL_RECOVERY_CONSENT_FIXTURE',
+        'BRVTAL_TEST_DB_HOST', 'BRVTAL_TEST_DB_NAME', 'recovery_unsubscribe_fixture_material',
+        'BrvtalRecoveryConsentFixture::allowed(', 'HTTP_ORIGIN', 'https://www.brvtal.com.co',
+        'HTTP_AUTHORIZATION', 'QUERY_STRING', 'php://input',
+        'BrvtalRecoveryUnsubscribeFixture::revoke(',
+    ],
     'api/ticketing/waitlist.php' => ['brvtal_public_abuse_check('],
     'api/ticketing/checkin.php' => ['brvtal_admin_require(', 'brvtal_admin_require_csrf('],
     'api/ticketing/webhook-resend.php' => ['brvtal_mail_webhook_verify(', 'svix-signature'],
