@@ -326,6 +326,12 @@ for(const width of [390,1440]){
     await expect(typeSelect(page)).toHaveAttribute('aria-describedby','tk-courtesy-capacity');
     await expect(capacityView(page)).toHaveText(/Asignado: 8 · Consumido: 3 · Restante de asignación: 5/);
     await expect(capacityView(page)).not.toContainText('example.test');
+    // Dismiss the native picker before capturing the settled layout, not its popup.
+    await page.keyboard.press('Escape');
+    await typeSelect(page).selectOption('11');
+    await page.getByRole('heading',{name:'Cortesías · solo personal autorizado'}).click();
+    await expect(capacityView(page)).toBeVisible();
+    await expect(typeSelect(page)).toHaveValue('11');
     await capture('after');
     async function capture(stage){
       expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
