@@ -135,10 +135,10 @@ try {
         && $issue(1,3) === null && !$valid($firstToken,$wrongMaterial) && !$withdraw($firstToken,$wrongMaterial),
         'no capability for absent grant or invalid buyer/event/key');
     // Test a different authenticated purpose and a genuinely expired capability, not only malformed bytes.
-    $sealFixture = static function (string $domain, string $expiry, int $generation) use ($material): string {
+    $sealFixture = static function (string $domain, string $expiry, int $generation, int $buyer = 1, int $event = 1) use ($material): string {
         $nonce = random_bytes(12);
         $tag = '';
-        $cipher = openssl_encrypt(pack('J3',1,1,$generation) . $expiry,'aes-256-gcm',
+        $cipher = openssl_encrypt(pack('J3',$buyer,$event,$generation) . $expiry,'aes-256-gcm',
             hash_hkdf('sha256',$material,32,$domain),OPENSSL_RAW_DATA,$nonce,$tag,$domain,16);
         return 'ru1.' . strtr(base64_encode($nonce . $tag . $cipher),'+/','-_');
     };
@@ -241,6 +241,17 @@ try {
     $db->exec("UPDATE ticket_buyers SET status='blocked' WHERE id=2");
     recoveryConsentAssert(BrvtalRecoveryConsentFixture::read($db,2,1) === null
         && !BrvtalRecoveryConsentFixture::revoke($db,2,1,$otherBuyer), 'buyer revalidation');
+
+    // The signed PHP fence must never alias a future unsigned generation.
+    $db->exec("INSERT INTO ticket_buyers VALUES (5,'active',UTC_TIMESTAMP(6))");
+    $db->exec('ALTER TABLE ticket_recovery_consent_grants AUTO_INCREMENT=' . PHP_INT_MAX);
+    recoveryConsentAssert($grant(5,2) === PHP_INT_MAX, 'signed boundary fixture');
+    $before = [$ledger(),$projection()];
+    recoveryConsentAssert($issue(5,2) === null, 'saturated generation cannot issue');
+    $boundaryGrant = BrvtalRecoveryConsentFixture::read($db,5,2);
+    $boundaryToken = $sealFixture('brvtal-recovery-unsubscribe-v1',$boundaryGrant['expires_at_utc'],PHP_INT_MAX,5,2);
+    recoveryConsentAssert(!$valid($boundaryToken) && !$withdraw($boundaryToken)
+        && [$ledger(),$projection()] === $before, 'saturated token rejected without mutation');
 } finally {
     putenv('BRVTAL_RECOVERY_CONSENT_FIXTURE');
     $server->exec('DROP DATABASE ' . $name);
