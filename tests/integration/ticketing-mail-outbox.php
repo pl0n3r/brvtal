@@ -203,6 +203,104 @@ mail_assert(brvtal_ticket_mail_deliver_one($pdo, static fn() => ['status' => 503
 mail_assert(!brvtal_ticket_mail_redrive($pdo, $id3), 'uncertain cannot redrive blindly');
 mail_assert(brvtal_ticket_mail_deliver_one($pdo) === 'idle', 'uncertain not automatically replayed');
 
+// #2417: a local test-mode denial must not simulate provider delivery or retry.
+$hadSuppressionConfig = array_key_exists('config', $GLOBALS);
+$oldSuppressionConfig = $GLOBALS['config'] ?? null;
+$GLOBALS['config'] = ['ticketing' => ['mail' => [
+    'testing' => '1', 'mode' => 'test', 'test_recipients' => 'allowed@example.test',
+]]];
+$enqueueSuppression = static function (string $key) use ($pdo): int {
+    $pdo->beginTransaction();
+    $id = brvtal_ticket_mail_enqueue($pdo, 'ticket:suppression:' . $key, 'entry:suppression',
+        'blocked@example.test', 'Synthetic', 'No real delivery');
+    $pdo->commit();
+    return $id;
+};
+$readSuppression = $pdo->prepare("SELECT state,attempts,last_error_code,locked_until,
+    provider_message_id,accepted_at FROM ticket_mail_outbox WHERE id=?");
+$suppressionCalls = 0;
+$suppressionTransport = static function () use (&$suppressionCalls): array {
+    $suppressionCalls++;
+    return ['status' => 503, 'body' => '{"state":"suppressed_test","code":"recipient_not_allowlisted"}'];
+};
+try {
+    $suppressedId = $enqueueSuppression('first');
+    mail_assert(brvtal_ticket_mail_deliver_one($pdo, $suppressionTransport) === 'suppressed',
+        'first local denial is terminal suppression');
+    $readSuppression->execute([$suppressedId]);
+    $row = $readSuppression->fetch();
+    mail_assert($row['state'] === 'suppressed' && (int)$row['attempts'] === 1
+        && $row['last_error_code'] === 'recipient_not_allowlisted' && $row['locked_until'] === null
+        && $row['provider_message_id'] === null && $row['accepted_at'] === null,
+        'suppression retains precise local reason without receipt');
+    mail_assert($suppressionCalls === 0, 'allowlist denial never invokes transport');
+
+    $GLOBALS['config']['ticketing']['mail']['mode'] = 'mock';
+    mail_assert(!brvtal_ticket_mail_redrive($pdo, $suppressedId)
+        && brvtal_ticket_mail_deliver_one($pdo, $suppressionTransport) === 'idle',
+        'mode change cannot redrive or claim suppressed row');
+    $retrySuppressionId = $enqueueSuppression('retry');
+    mail_assert(brvtal_ticket_mail_deliver_one($pdo, $suppressionTransport) === 'retry',
+        'provider body cannot manufacture local suppression');
+    $pdo->prepare("UPDATE ticket_mail_outbox SET next_attempt_at=DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 SECOND)
+        WHERE id=?")->execute([$retrySuppressionId]);
+    $GLOBALS['config']['ticketing']['mail']['mode'] = 'test';
+    mail_assert(brvtal_ticket_mail_deliver_one($pdo, $suppressionTransport) === 'uncertain',
+        'test denial cannot disprove previous provider call');
+    $readSuppression->execute([$retrySuppressionId]);
+    $row = $readSuppression->fetch();
+    mail_assert($row['state'] === 'uncertain' && (int)$row['attempts'] === 2
+        && $row['last_error_code'] === 'receipt_unknown' && $row['locked_until'] === null
+        && $row['provider_message_id'] === null && $row['accepted_at'] === null,
+        'retry denial preserves uncertainty without inventing receipt');
+
+    // Contradictory persisted receipt evidence must survive the denial.
+    $receiptSuppressionId = $enqueueSuppression('receipt');
+    $pdo->prepare("UPDATE ticket_mail_outbox SET provider_message_id='synthetic-receipt-2417',
+        accepted_at=UTC_TIMESTAMP() WHERE id=?")->execute([$receiptSuppressionId]);
+    mail_assert(brvtal_ticket_mail_deliver_one($pdo, $suppressionTransport) === 'lease_lost',
+        'suppression cannot overwrite existing receipt');
+    $readSuppression->execute([$receiptSuppressionId]);
+    $row = $readSuppression->fetch();
+    mail_assert($row['provider_message_id'] === 'synthetic-receipt-2417' && $row['accepted_at'] !== null,
+        'existing provider receipt remains intact');
+    mail_assert($suppressionCalls === 1 && !brvtal_ticket_mail_redrive($pdo, $retrySuppressionId),
+        'only original ambiguous request used transport; uncertainty is not redrivable');
+
+    // A redrive resets the retry generation, not the fact of earlier attempts.
+    $GLOBALS['config']['ticketing']['mail']['mode'] = 'mock';
+    $redrivenId = $enqueueSuppression('redrive');
+    $redriveCalls = 0;
+    $redriveTransport = static function () use (&$redriveCalls): array {
+        return ['status' => ++$redriveCalls === 1 ? 503 : 400];
+    };
+    mail_assert(brvtal_ticket_mail_deliver_one($pdo, $redriveTransport) === 'retry',
+        'redrive regression starts with ambiguous provider response');
+    $pdo->prepare("UPDATE ticket_mail_outbox SET next_attempt_at=DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 SECOND)
+        WHERE id=?")->execute([$redrivenId]);
+    mail_assert(brvtal_ticket_mail_deliver_one($pdo, $redriveTransport) === 'failed',
+        'ordinary job retains existing definitive rejection behavior');
+    mail_assert(brvtal_ticket_mail_redrive($pdo, $redrivenId), 'existing redrive eligibility unchanged');
+    $readSuppression->execute([$redrivenId]);
+    $row = $readSuppression->fetch();
+    mail_assert($row['state'] === 'queued' && (int)$row['attempts'] === 0
+        && $row['last_error_code'] === 'provider_rejected', 'redrive retains failure evidence');
+    $GLOBALS['config']['ticketing']['mail']['mode'] = 'test';
+    mail_assert(brvtal_ticket_mail_deliver_one($pdo, $redriveTransport) === 'uncertain',
+        'redriven job cannot claim first-ever suppression');
+    $readSuppression->execute([$redrivenId]);
+    $row = $readSuppression->fetch();
+    mail_assert($row['state'] === 'uncertain' && (int)$row['attempts'] === 1
+        && $row['last_error_code'] === 'receipt_unknown' && $row['locked_until'] === null
+        && $row['provider_message_id'] === null && $row['accepted_at'] === null
+        && $redriveCalls === 2 && !brvtal_ticket_mail_redrive($pdo, $redrivenId),
+        'redrive denial preserves uncertainty without a third transport call');
+} finally {
+    if ($hadSuppressionConfig) $GLOBALS['config'] = $oldSuppressionConfig;
+    else unset($GLOBALS['config']);
+}
+echo "BRVTAL_MAIL_TEST_SUPPRESSION_PASS\n";
+
 // #2063: orphaned leases and exhausted windows are reconciled without transport.
 // These assertions intentionally precede the implementation change (red-first).
 $enqueueForReconciliation = static function (string $key) use ($pdo): int {
