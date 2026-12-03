@@ -364,17 +364,80 @@
   };
 
   const buildMemories = (memories) => {
-    // --- Memorias
+    // --- Memorias. Videos play inside their own tile, like Sets: never a new tab.
+    let activeMemory = null;
+    const stopMemory = (restoreFocus = false) => {
+      if (!activeMemory) return;
+      const { tile, player, play, close } = activeMemory;
+      player.remove(); // Destroys the element/iframe and stops playback.
+      close.remove();
+      tile.classList.remove('cr-is-playing');
+      play.hidden = false;
+      activeMemory = null;
+      if (restoreFocus && play.isConnected) play.focus();
+    };
+    window.addEventListener('brvtal:cromo-ambient-start', () => stopMemory());
+    const youtubeId = (value) => (/^[A-Za-z0-9_-]{11}$/.test(String(value || '')) ? String(value) : '');
+    const tileStyle = (index, url, isImage) => (index === 0 ? 'grid-column:span 2;grid-row:span 2;' : '')
+      + '--a:' + ((index * 90 + 20) % 360) + 'deg'
+      + (isImage ? ';--img:url("' + url.replace(/["()\\]/g, '') + '")' : '');
+    const playableTile = (m, index, url, isImage, yt) => {
+      const title = text(m.title) || 'memoria';
+      const tile = el('div', { class: 't chrome-b is-playable' + (isImage ? ' has-img' : ''), 'data-type': 'video',
+        style: tileStyle(index, url, isImage) });
+      if (!yt) {
+        const poster = el('video', { class: 'mem-poster', src: url + '#t=0.1', preload: 'metadata',
+          playsinline: true, muted: true, tabindex: '-1', 'aria-hidden': 'true' });
+        poster.muted = true;
+        tile.append(poster);
+      }
+      const play = el('button', { class: 'mem-play', type: 'button', 'aria-label': 'Reproducir ' + title },
+        el('span', { class: 'mem-play-icon', 'aria-hidden': 'true' }));
+      const start = () => {
+        stopMemory();
+        window.BRVTALCromoSound?.stop?.();
+        const player = yt
+          ? el('iframe', { class: 'mem-player', title: 'Video de YouTube: ' + title, loading: 'eager',
+            src: 'https://www.youtube-nocookie.com/embed/' + yt + '?autoplay=1&rel=0&playsinline=1',
+            allow: 'autoplay; encrypted-media; picture-in-picture; fullscreen', allowfullscreen: true,
+            referrerpolicy: 'strict-origin-when-cross-origin' })
+          : el('video', { class: 'mem-player', src: url, controls: true, autoplay: true, playsinline: true,
+            preload: 'auto', 'aria-label': title });
+        const close = el('button', { class: 'mem-close', type: 'button', text: 'Cerrar', 'aria-label': 'Cerrar ' + title });
+        close.addEventListener('click', () => stopMemory(true));
+        tile.append(player, close);
+        tile.classList.add('cr-is-playing');
+        play.hidden = true;
+        activeMemory = { tile, player, play, close };
+        if (!yt) {
+          const playing = player.play?.();
+          if (playing?.catch) playing.catch(() => {});
+          player.focus();
+        } else close.focus();
+      };
+      play.addEventListener('click', start);
+      tile.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && activeMemory?.tile === tile) {
+          event.stopPropagation();
+          stopMemory(true);
+        }
+      });
+      tile.append(play, el('span', { text: text(m.title) }));
+      return tile;
+    };
     const tiles = memories.slice(0, 9).map((m, index) => {
       const url = safeUrl(m.file_path);
       const isImage = m.type === 'image' && url;
-      const tile = el('a', Object.assign({ class: 't chrome-b' + (isImage ? ' has-img' : ''), href: url || '#memorias', 'data-type': m.type || 'image', style: (index === 0 ? 'grid-column:span 2;grid-row:span 2;' : '') + '--a:' + ((index * 90 + 20) % 360) + 'deg' + (isImage ? ';--img:url("' + url.replace(/["()\\]/g, '') + '")' : '') }, url ? { target: '_blank', rel: 'noopener noreferrer' } : {}), el('span', { text: text(m.title) }));
+      const yt = isImage ? youtubeId(m.youtube_id) : '';
+      if (yt || (m.type === 'video' && url)) return playableTile(m, index, url, isImage, yt);
+      const tile = el('a', Object.assign({ class: 't chrome-b' + (isImage ? ' has-img' : ''), href: url || '#memorias', 'data-type': m.type || 'image', style: tileStyle(index, url, isImage) }, url ? { target: '_blank', rel: 'noopener noreferrer' } : {}), el('span', { text: text(m.title) }));
       return tile;
     });
     const chipDefs = [['Todo', ''], ['Imágenes', 'image'], ['Video', 'video'], ['Audio', 'audio']];
     const chips = el('div', { class: 'chips', role: 'group', 'aria-label': 'Filtrar medios' }, chipDefs.map(([label, type], i) => {
       const chip = el('button', { class: 'chip' + (i === 0 ? ' on' : ''), type: 'button', 'aria-pressed': i === 0 ? 'true' : 'false', text: label });
       chip.addEventListener('click', () => {
+        stopMemory();
         chips.querySelectorAll('.cr-chip').forEach((c) => { c.classList.toggle('cr-on', c === chip); c.setAttribute('aria-pressed', c === chip ? 'true' : 'false'); });
         tiles.forEach((tile) => { tile.hidden = !!type && tile.dataset.type !== type; });
       });
