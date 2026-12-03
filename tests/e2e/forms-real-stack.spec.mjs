@@ -245,7 +245,8 @@ async function cmsFlow(browser,admin,nonOwner,request,armRace,wasReleased){
 }
 
 async function run(){
-  check(process.env.BRVTAL_FORMS_ISOLATED==='1' && /^brvtal_test_forms_[a-f0-9]{12}$/.test(process.env.DB_NAME),'isolated namespace');
+  const rsvp=process.env.BRVTAL_FORMS_RSVP_ONLY==='1';
+  check(process.env.BRVTAL_FORMS_ISOLATED==='1' && (rsvp?/^brvtal_test_forms_submit_[a-f0-9]{8}$/:/^brvtal_test_forms_[a-f0-9]{12}$/).test(process.env.DB_NAME),'isolated namespace');
   const ca=readFileSync('/fixture/ca.pem');
   const forward=(req,res)=>{
     const upstream=http.request({host:'127.0.0.1',port:8080,path:req.url,method:req.method,
@@ -283,6 +284,10 @@ async function run(){
     check(ready,'HTTP readiness');
     const {chromium}=createRequire(import.meta.url)('/opt/forms-browser/node_modules/playwright-core');
     browser=await chromium.launch({executablePath:'/usr/bin/chromium',headless:true,args:['--disable-dev-shm-usage','--disable-background-networking']});
+    if(rsvp){
+      const {rsvpFlow}=await import('./public-event-rsvp.spec.mjs');
+      await rsvpFlow(browser,adminCall,db,origin);return;
+    }
     const context=await browser.newContext({viewport:{width:390,height:900}});
     // No response fixtures: only prevent external browser resource requests. Docker also has no external interface.
     await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());

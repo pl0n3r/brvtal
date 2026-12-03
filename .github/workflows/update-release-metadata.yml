@@ -609,6 +609,14 @@ jobs:
           PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/c05-playwright-report.json
         run: npx playwright test --project=chromium --reporter=list,json
 
+      - name: Upload synthetic RSVP 2170 browser captures
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rsvp-2170-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}
+          path: artifacts/rsvp-2170/*.png
+          if-no-files-found: error
+
       - name: Verify four status-budget captures and exact SHA
         if: success() && steps.status_evidence.outputs.required == 'true'
         env:

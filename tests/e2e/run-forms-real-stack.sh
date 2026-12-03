@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-if [[ $# == 0 ]]; then
+if [[ $# == 0 || ( $# == 1 && "$1" == --rsvp ) ]]; then
+  rsvp=0; [[ $# == 0 ]] || rsvp=1
   [[ "${GITHUB_ACTIONS:-}" == true || "${BRVTAL_FORMS_FIXTURE_LOCAL:-}" == 1 ]] || exit 1
   command -v docker >/dev/null && docker info >/dev/null
   scratch="$(mktemp -d)"
@@ -26,7 +27,17 @@ DOCKERFILE
     --tmpfs /tmp:rw,exec,mode=1777 --tmpfs /fixture:rw,mode=0700 \
     -e HTTPS_PROXY= -e HTTP_PROXY= -e ALL_PROXY= -e NO_PROXY='*' \
     -e https_proxy= -e http_proxy= -e all_proxy= -e no_proxy='*' \
-    -e BRVTAL_FORMS_ISOLATED=1 "$image" bash /source/tests/e2e/run-forms-real-stack.sh --inside
+    -e BRVTAL_FORMS_ISOLATED=1 -e BRVTAL_FORMS_RSVP_ONLY="$rsvp" "$image" bash /source/tests/e2e/run-forms-real-stack.sh --inside
+  if [[ "$rsvp" == 1 ]]; then
+    mkdir -p artifacts/rsvp-2170
+    for width in 390 1440; do
+      for stage in before editor active full inbox; do
+        file="$stage-$width.png"; [[ -s "$scratch/evidence/$file" && ! -L "$scratch/evidence/$file" ]]
+        cp "$scratch/evidence/$file" "artifacts/rsvp-2170/$file"
+      done
+    done
+    echo "BRVTAL_RSVP_REAL_STACK_PASS"; exit 0
+  fi
   target="artifacts/forms-2078"
   mkdir -p "$target"
   for width in 390 1440; do
@@ -42,8 +53,14 @@ fi
 [[ $# == 1 && "$1" == --inside && "$BRVTAL_FORMS_ISOLATED" == 1 && -f /.dockerenv ]] || exit 1
 [[ "$(ls /sys/class/net)" == lo ]] || exit 1
 if awk 'NR>1 && $2=="00000000" {found=1} END {exit !found}' /proc/net/route; then exit 1; fi
-export DB_NAME="brvtal_test_forms_$(openssl rand -hex 6)"
-[[ "$DB_NAME" =~ ^brvtal_test_forms_[a-f0-9]{12}$ ]] || exit 1
+if [[ "${BRVTAL_FORMS_RSVP_ONLY:-0}" == 1 ]]; then
+  export BRVTAL_TEST_DB_NAME=brvtal_test_forms BRVTAL_TEST_DB_HOST=127.0.0.1 BRVTAL_INTEGRATION_TESTS=1
+  export DB_NAME="${BRVTAL_TEST_DB_NAME}_submit_$(openssl rand -hex 4)"
+  [[ "$DB_NAME" =~ ^brvtal_test_forms_submit_[a-f0-9]{8}$ ]] || exit 1
+else
+  export DB_NAME="brvtal_test_forms_$(openssl rand -hex 6)"
+  [[ "$DB_NAME" =~ ^brvtal_test_forms_[a-f0-9]{12}$ ]] || exit 1
+fi
 cp -a /source /tmp/app
 cd /tmp/app
 mkdir -p storage/logs storage/rate_limits /tmp/sessions /tmp/db
@@ -65,6 +82,11 @@ for migration in content_core_01 artist_collective_membership_01 releases_01 blo
   ticketing_mail_history_01 zz_ticketing_wompi_reconcile_01 forms_entries_01 forms_registry_01 forms_management_01; do
   "${root[@]}" "$DB_NAME" < "database/migration_$migration.sql"
 done
+if [[ "${BRVTAL_FORMS_RSVP_ONLY:-0}" == 1 ]]; then
+  for migration in forms_rsvp_01 event_visibility_01 event_timetable_01; do
+    "${root[@]}" "$DB_NAME" < "database/migration_$migration.sql"
+  done
+fi
 printf '{}\n' > /fixture/approvals.json
 cat > config/config.php <<'PHP'
 <?php
@@ -75,7 +97,7 @@ return [
  'contact'=>['capture'=>['enabled'=>true,'privacy_approved'=>true,'notice_version'=>'fixture','retention_days'=>2,'retention_policy_key'=>'fixture']],
  'ticketing'=>['mail'=>['webhook_secret'=>'whsec_'.base64_encode(str_repeat('s',32))]],
  'forms'=>['admin_read_enabled'=>true,'privacy_approved'=>true,'admin_manage_enabled'=>true,'admin_definition_enabled'=>true,
-  'public_submit_enabled'=>true,'public_submit_policies'=>json_decode(file_get_contents('/fixture/approvals.json'),true,16,JSON_THROW_ON_ERROR),
+  'public_submit_enabled'=>true,'rsvp_fixture'=>getenv('BRVTAL_FORMS_RSVP_ONLY')==='1','public_submit_policies'=>json_decode(file_get_contents('/fixture/approvals.json'),true,16,JSON_THROW_ON_ERROR),
   'notifications'=>['enabled'=>true,'privacy_approved'=>true,'recipient'=>'forms@brvtal.invalid']],
 ];
 PHP
@@ -105,6 +127,9 @@ if ($_SERVER['REMOTE_ADDR'] !== '127.0.0.1' || ($_SERVER['HTTP_X_FIXTURE_TLS'] ?
 }
 $_SERVER['HTTPS']='on';
 $path=parse_url($_SERVER['REQUEST_URI'],PHP_URL_PATH);
+if (getenv('BRVTAL_FORMS_RSVP_ONLY')==='1' && preg_match('~^/events/(fixture-rsvp-(?:390|1440))$~D',$path,$match)) {
+    $_GET['type']='events'; $_GET['slug']=$match[1]; $path='/index.php';
+}
 if ($path==='/contact') { $_GET['page']='contact'; $path='/index.php'; }
 if ($path==='/discadmin/') $path='/discadmin/index.php';
 if (str_starts_with($path,'/api/index.php/')) $path='/api/index.php';
@@ -152,6 +177,17 @@ if ! node --test --test-reporter=tap tests/e2e/forms-real-stack.spec.mjs >/fixtu
   exit 1
 fi
 grep -Fxq 'ok 1 - Forms real Contact and CMS stack' /fixture/test.tap
+if [[ "${BRVTAL_FORMS_RSVP_ONLY:-0}" == 1 ]]; then
+  grep -Fxq '# FORMS_RSVP_RECEIPT: private event, editor, signed submit, capacity, historical scoped inbox and export at 390 and 1440' /fixture/test.tap
+  for width in 390 1440; do
+    for stage in before editor active full inbox; do
+      file="/evidence/$stage-$width.png"; [[ -s "$file" && ! -L "$file" ]]
+      node -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(b.length<24||b.subarray(0,8).toString("hex")!=="89504e470d0a1a0a"||b.readUInt32BE(16)!==Number(process.argv[2])||!b.readUInt32BE(20))process.exit(1)' "$file" "$width"
+      chmod 0644 "$file"
+    done
+  done
+  exit 0
+fi
 grep -Fxq '# FORMS_STACK_RECEIPT: contact and inbox verified, retry accepted, delivered webhook deduplicated' /fixture/test.tap
 grep -Fxq '# FORMS_CMS_RECEIPT: published v1/v2, historical inbox, rollback, permissions, export and delivery verified' /fixture/test.tap
 # Only export explicitly named synthetic captures; logs, secrets and the DB remain private.
