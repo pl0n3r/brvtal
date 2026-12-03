@@ -167,6 +167,24 @@ brvtal_admin_require();
       <output id="e_share_feedback" role="status" aria-live="polite"></output>
     </div>
   </div>
+
+  <details class="event-insights-details" data-event-rsvp>
+    <summary>Confirmación de asistencia (RSVP)</summary>
+    <div class="section" style="overflow-wrap:anywhere">
+      <p class="helper">Operación independiente del guardado del evento. Solo configuración sintética; no activa la recepción real.</p>
+      <p role="status" data-rsvp-status>Guarda el evento para configurar RSVP.</p>
+      <p data-rsvp-current hidden></p>
+      <div class="form" data-rsvp-fields hidden style="display:none">
+        <div class="field"><label for="rsvp_form">Formulario publicado</label><select id="rsvp_form" disabled><option value="">Seleccionar formulario</option></select></div>
+        <div class="field"><label for="rsvp_capacity">Cupo opcional</label><input id="rsvp_capacity" type="number" min="1" max="4294967295" step="1" placeholder="Sin límite" disabled><small>Vacío = sin límite. Confirma el cupo al guardar.</small></div>
+      </div>
+      <div class="event-share-links">
+        <button type="button" data-rsvp-refresh disabled>Actualizar RSVP</button>
+        <button type="button" data-rsvp-save disabled>Guardar RSVP</button>
+        <button type="button" data-rsvp-unlink disabled>Desvincular formulario</button>
+      </div>
+    </div>
+  </details>
   <details class="event-insights-details" data-event-notices>
     <summary>Comunicados del evento</summary>
     <div data-notice-body style="margin-top:14px;overflow-wrap:anywhere" aria-label="Comunicados del evento">

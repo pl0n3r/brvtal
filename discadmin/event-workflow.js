@@ -328,9 +328,135 @@
     });
   }
 
+
+  function mountRsvp(root) {
+    const panel = root.querySelector('[data-event-rsvp]');
+    if (!panel) return;
+    const $ = selector => panel.querySelector(selector);
+    const modal = root.querySelector('#eventModal'), status = $('[data-rsvp-status]');
+    const currentLabel = $('[data-rsvp-current]'), fields = $('[data-rsvp-fields]');
+    const select = $('#rsvp_form'), capacity = $('#rsvp_capacity'), refresh = $('[data-rsvp-refresh]');
+    const save = $('[data-rsvp-save]'), unlink = $('[data-rsvp-unlink]');
+    const endpoint = '/api/event-workflow.php?operation=rsvp';
+    const validId = value => /^[a-f0-9]{32}$/.test(value || '');
+    const positive = value => /^[1-9][0-9]{0,9}$/.test(String(value)) && Number(value) <= 4294967295;
+    let request, linked = null, ready = false, busy = false;
+    const eventId = () => Number(core.getCurrentEvent?.()?.id || 0);
+    const current = (id, controller) => request === controller && !controller.signal.aborted &&
+      panel.isConnected && panel.open && modal.classList.contains('open') && eventId() === id;
+    const show = (element, visible) => { element.hidden = !visible; element.style.display = visible ? '' : 'none'; };
+    function buttons() {
+      const editable = ready && !busy && panel.open && !modal.inert;
+      select.disabled = !editable; capacity.disabled = !editable;
+      refresh.disabled = busy || !eventId();
+      save.disabled = !editable || !validId(select.value) || !positive(select.selectedOptions[0]?.dataset.version) ||
+        (linked !== null && linked.public_id !== select.value) || (capacity.value !== '' && !positive(capacity.value)) ||
+        capacity.validity.badInput;
+      unlink.disabled = !editable || linked === null;
+      panel.setAttribute('aria-busy', String(busy));
+    }
+    function clear() {
+      linked = null; ready = false; busy = false;
+      select.replaceChildren(new Option('Seleccionar formulario', '')); capacity.value = '';
+      currentLabel.textContent = ''; show(currentLabel, false); show(fields, false); buttons();
+    }
+    function reset() {
+      request?.abort(); request = null; clear();
+      status.textContent = 'Guarda el evento para configurar RSVP.';
+    }
+    async function json(url, controller, options = {}) {
+      const response = await fetch(url, {credentials:'same-origin',cache:'no-store',signal:controller.signal,...options});
+      const payload = await response.json().catch(() => null);
+      if (!response.ok || payload?.ok !== true) {
+        const error = new Error(payload?.error || 'UNAVAILABLE'); error.status = response.status; throw error;
+      }
+      return payload.data;
+    }
+    async function catalog(controller) {
+      const rows = [], seen = new Set();
+      let cursor = null;
+      do {
+        const data = await json('/api/admin-form-definitions.php' + (cursor ? '?after=' + encodeURIComponent(cursor) : ''), controller);
+        if (!Array.isArray(data?.items) || (data.next_cursor !== null && typeof data.next_cursor !== 'string')) throw new Error('UNAVAILABLE');
+        rows.push(...data.items.filter(row => row?.state === 'active' && row.form_key !== 'contact' &&
+          validId(row.public_id) && positive(row.published_version_number) && typeof row.slug === 'string'));
+        cursor = data.next_cursor;
+        if (cursor && (seen.has(cursor) || seen.size >= 100)) throw new Error('UNAVAILABLE');
+        seen.add(cursor);
+      } while (cursor);
+      return rows;
+    }
+    function failure(error) {
+      if (error.message === 'FORM_CAPTURE_UNAVAILABLE' || error.message === 'FORMS_DEFINITIONS_DISABLED') return 'RSVP no disponible: configuración deshabilitada.';
+      if (error.status === 401 || error.status === 403) return 'No tienes permiso para configurar RSVP.';
+      if (error.message === 'FORM_RSVP_FULL') return 'Cupo insuficiente para las confirmaciones existentes. Actualiza antes de reintentar.';
+      if (error.status === 409) return 'El formulario o vínculo cambió o no permite esta operación. Actualiza RSVP.';
+      return 'No se pudo consultar o confirmar RSVP. Actualiza antes de reintentar.';
+    }
+    async function load() {
+      reset();
+      const id = eventId();
+      if (!id || !panel.open || !modal.classList.contains('open')) return;
+      const controller = request = new AbortController();
+      busy = true; buttons(); status.textContent = 'Cargando RSVP…';
+      try {
+        const configuration = await json(endpoint + '&id=' + id, controller);
+        if (configuration !== null && (!validId(configuration?.public_id) ||
+          (configuration.capacity !== null && !positive(configuration.capacity)))) throw new Error('UNAVAILABLE');
+        const rows = await catalog(controller);
+        if (!current(id, controller)) return;
+        linked = configuration;
+        for (const row of rows) {
+          const option = new Option(row.slug + ' · v' + row.published_version_number, row.public_id);
+          option.dataset.version = String(row.published_version_number);
+          select.append(option);
+        }
+        if (linked) {
+          const option = [...select.options].find(item => item.value === linked.public_id);
+          currentLabel.textContent = 'Vínculo actual: ' + (option?.textContent || linked.public_id) +
+            ' · Cupo: ' + (linked.capacity ?? 'Sin límite') + '. Para cambiar de formulario, desvincula primero.';
+        } else currentLabel.textContent = 'Sin formulario vinculado.';
+        show(currentLabel, true); show(fields, rows.length > 0); ready = true;
+        status.textContent = rows.length ? 'Selecciona un formulario y guarda RSVP explícitamente.' : 'No hay formularios publicados disponibles.';
+      } catch (error) {
+        if (current(id, controller)) status.textContent = failure(error);
+      } finally {
+        if (current(id, controller)) { busy = false; buttons(); }
+      }
+    }
+    async function mutate(action) {
+      buttons();
+      if ((action === 'configure' ? save : unlink).disabled) return;
+      const id = eventId(), controller = request;
+      if (!controller || !current(id, controller)) return;
+      const command = {action,event_id:id,public_id:action === 'unlink' ? linked.public_id : select.value,
+        version:action === 'unlink' ? null : Number(select.selectedOptions[0].dataset.version),
+        capacity:action === 'unlink' || capacity.value === '' ? null : Number(capacity.value)};
+      if (action === 'unlink' && !window.confirm('¿Desvincular el formulario RSVP de este evento?')) return;
+      if (!current(id, controller) || modal.inert) return;
+      busy = true; buttons(); status.textContent = 'Guardando RSVP…';
+      try {
+        const token = await csrfToken();
+        if (!token || !current(id, controller) || modal.inert) throw new Error('UNAVAILABLE');
+        await json(endpoint, controller, {method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':token},body:JSON.stringify(command)});
+        if (current(id, controller)) await load();
+      } catch (error) {
+        if (current(id, controller)) { clear(); status.textContent = failure(error); }
+      }
+    }
+    panel.addEventListener('brvtal:rsvp-reset', reset);
+    panel.addEventListener('toggle', () => panel.open ? void load() : reset());
+    refresh.addEventListener('click', () => void load());
+    select.addEventListener('change', buttons); capacity.addEventListener('input', buttons);
+    save.addEventListener('click', () => void mutate('configure'));
+    unlink.addEventListener('click', () => void mutate('unlink'));
+    reset();
+  }
+
   function install(root) {
     if (!root || core.saveEvent?.__brvtalAtomicWorkflow) return;
 
+    mountRsvp(root);
     let activeEventId = null;
     const originalOpenEvent = core.openEvent;
     core.openEvent = function(id = null) {
