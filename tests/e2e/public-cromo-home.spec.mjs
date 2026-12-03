@@ -1508,3 +1508,22 @@ test('#2443 Memorias: YouTube se reproduce en el cuadro, la foto no cambia y el 
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('brvtal:cromo-ambient-start')));
   await expect(page.locator('#cromo-home .cr-mem .cr-mem-player')).toHaveCount(0);
 });
+
+// #2478: a Memory created from a YouTube link alone uses YouTube's own thumbnail as its cover.
+test('#2478 Memorias: un video de YouTube sin imagen propia usa su miniatura y se reproduce en el cuadro', async ({ page }, testInfo) => {
+  await mockMemoryMedia(page);
+  await page.route('https://i.ytimg.com/**', route => route.fulfill({ contentType: 'image/svg+xml',
+    body: '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360"><rect width="480" height="360" fill="#1f3a5a"/></svg>' }));
+  const linkOnly = { id: 44, type: 'image', title: 'SAVØR LIVE', file_path: 'https://i.ytimg.com/vi/khhwetNaEkU/hqdefault.jpg', youtube_id: 'khhwetNaEkU' };
+  for (const width of [390, 1440]) {
+    await mount(page, { width, payload: { ...data, memories: [linkOnly, photoMemory] } });
+    const tile = page.locator('#cromo-home .cr-mem .cr-t').first();
+    await expect(tile).toHaveAttribute('data-type', 'video');
+    expect(await tile.getAttribute('style')).toContain('--img:url("https://i.ytimg.com/vi/khhwetNaEkU/hqdefault.jpg")');
+    await tile.scrollIntoViewIfNeeded();
+    await testInfo.attach('memorias-youtube-miniatura-' + width + '.png', { body: await page.locator('#memorias').screenshot(), contentType: 'image/png' });
+    await tile.getByRole('button', { name: 'Reproducir SAVØR LIVE' }).click();
+    await expect(tile.locator('iframe.cr-mem-player')).toHaveAttribute('src', 'https://www.youtube-nocookie.com/embed/khhwetNaEkU?autoplay=1&rel=0&playsinline=1');
+    await noOverflow(page);
+  }
+});
