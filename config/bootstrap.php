@@ -85,10 +85,13 @@ function db(): PDO {
         ]);
         return $pdo;
     } catch (Throwable $e) {
+        [$sqlState, $driverCode] = brvtal_db_connect_failure_codes($e) ?? ['', 0];
         brvtal_log('DB_ERROR', 'Database connection failed.', [
             'class' => $e::class,
             'phase' => 'connect',
             'code' => 'DB_CONNECT_UNAVAILABLE',
+            'sqlstate' => $sqlState,
+            'driver_code' => $driverCode,
         ]);
         throw $e;
     }
