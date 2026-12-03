@@ -1,0 +1,237 @@
+name: BRVTAL 2421 door visual evidence
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    branches: [main]
+    paths:
+      - '.github/workflows/issue-2421-door-visual.yml'
+      - 'discadmin/ticketing-door.php'
+      - 'discadmin/ticketing-door.js'
+      - 'discadmin/ticketing-door.css'
+      - 'tests/e2e/ticketing-door.spec.mjs'
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: door-2421-visual-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  door-2421-visual:
+    if: >-
+      github.repository == 'pl0n3r/brvtal' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.head_ref == 'work/issue-2425' || github.head_ref == 'work/issue-2421')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_BRANCH: ${{ github.head_ref }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Verify authenticated PR identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$BASE_SHA" != "$HEAD_SHA" ]]
+          case "$PR_BRANCH" in
+            work/issue-2425) issue=2425 ;;
+            work/issue-2421) issue=2421 ;;
+            *) exit 1 ;;
+          esac
+          gh api "repos/pl0n3r/brvtal/pulls/$PR_NUMBER" | jq -e \
+            --argjson n "$PR_NUMBER" --arg branch "$PR_BRANCH" --arg base "$BASE_SHA" \
+            --arg head "$HEAD_SHA" --arg issue "$issue" '
+              .number == $n and .state == "open" and .base.ref == "main"
+              and .base.repo.full_name == "pl0n3r/brvtal"
+              and .head.repo.full_name == "pl0n3r/brvtal" and .head.ref == $branch
+              and .base.sha == $base and .head.sha == $head
+              and ((.body // "") | test("(?im)^(closes|fixes|resolves) #"+$issue+"[[:space:]]*$"))
+            ' >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base-source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          path: candidate-source
+          persist-credentials: false
+      - name: Check exact sources and install pinned browser
+        working-directory: candidate-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C ../base-source rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          python3 scripts/ci_self_audit.py
+          npm install --ignore-scripts --no-audit --no-fund --package-lock=false
+          npx --no-install playwright install --with-deps chromium
+      - name: Run isolated synthetic door scenarios
+        working-directory: candidate-source
+        env:
+          BRVTAL_DOOR_VISUAL_BASE_DIR: ${{ github.workspace }}/base-source
+          BRVTAL_DOOR_VISUAL_EVIDENCE: ${{ runner.temp }}/door-2421-captures
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/door-2421-report.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$BRVTAL_DOOR_VISUAL_EVIDENCE"
+          if [[ "$PR_BRANCH" == work/issue-2421 ]]; then
+            pattern='#2421'
+          else
+            pattern='T16 móvil|T16 lector funciona'
+          fi
+          npx --no-install playwright test tests/e2e/ticketing-door.spec.mjs \
+            --project=chromium --grep "$pattern" --workers=1 --retries=0 --reporter=list,json
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git -C ../base-source rev-parse HEAD)" = "$BASE_SHA"
+          git diff --quiet HEAD -- discadmin/ticketing-door.php discadmin/ticketing-door.js discadmin/ticketing-door.css tests/e2e/ticketing-door.spec.mjs
+          git -C ../base-source diff --quiet HEAD -- discadmin/ticketing-door.php discadmin/ticketing-door.js discadmin/ticketing-door.css
+      - name: Validate test report and capture integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, struct, zlib
+          from pathlib import Path
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          comparison = os.environ["PR_BRANCH"] == "work/issue-2421"
+          report = json.loads((temp / "door-2421-report.json").read_text())
+          stats = report["stats"]
+          if stats["unexpected"] or stats["flaky"] or stats["skipped"]:
+              raise SystemExit("Non-passing evidence tests")
+          if stats["expected"] < 1 or (not comparison and stats["expected"] != 2):
+              raise SystemExit("Missing baseline or comparison tests")
+          passed = 0
+
+          def visit(suite):
+              global passed
+              for spec in suite.get("specs", []):
+                  for test in spec["tests"]:
+                      results = test["results"]
+                      if (test["status"] != "expected" or len(results) != 1
+                              or results[0]["status"] != "passed"):
+                          raise SystemExit("Unexpected test result")
+                      passed += 1
+              for child in suite.get("suites", []):
+                  visit(child)
+
+          for suite in report["suites"]:
+              visit(suite)
+          if passed != stats["expected"]:
+              raise SystemExit("Report count mismatch")
+
+          required = {f"door-2421-{stage}-{width}.png": (stage, width)
+                      for stage in ("before", "after") for width in (390, 1440)}
+          source = temp / "door-2421-captures"
+          out = Path("door-2421-evidence")
+          out.mkdir()
+          actual = {p.name for p in source.iterdir()}
+          if actual != (set(required) if comparison else set()):
+              raise SystemExit("Missing or unexpected captures")
+
+          def png_dimensions(data):
+              if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) > 20 * 1024 * 1024:
+                  raise ValueError("Invalid PNG signature or size")
+              offset, dimensions, has_data, ended = 8, None, False, False
+              while offset + 12 <= len(data):
+                  size, kind = struct.unpack_from(">I4s", data, offset)
+                  end = offset + size + 12
+                  if end > len(data):
+                      raise ValueError("Truncated PNG")
+                  payload = data[offset + 8:end - 4]
+                  if zlib.crc32(kind + payload) != struct.unpack_from(">I", data, end - 4)[0]:
+                      raise ValueError("Invalid PNG CRC")
+                  if offset == 8:
+                      if kind != b"IHDR" or size != 13:
+                          raise ValueError("Invalid PNG header")
+                      dimensions = struct.unpack_from(">II", payload)
+                  has_data |= kind == b"IDAT" and size > 0
+                  offset = end
+                  if kind == b"IEND":
+                      ended = size == 0
+                      break
+              if not dimensions or not has_data or not ended or offset != len(data):
+                  raise ValueError("Incomplete PNG")
+              return dimensions
+
+          for invalid in (b"", b"\x89PNG\r\n\x1a\n", b"not a PNG"):
+              try:
+                  png_dimensions(invalid)
+              except ValueError:
+                  pass
+              else:
+                  raise SystemExit("PNG validator accepted invalid input")
+
+          captures = {}
+          for name in sorted(actual):
+              path = source / name
+              if path.is_symlink() or not path.is_file() or path.stat().st_size > 20 * 1024 * 1024:
+                  raise SystemExit("Invalid capture file")
+              stage, width = required[name]
+              data = path.read_bytes()
+              actual_width, height = png_dimensions(data)
+              if actual_width != width or height < 720:
+                  raise SystemExit("Unexpected capture dimensions")
+              (out / name).write_bytes(data)
+              captures[name] = {"stage": stage, "width": width, "height": height,
+                                "source_sha": os.environ["BASE_SHA" if stage == "before" else "HEAD_SHA"],
+                                "sha256": hashlib.sha256(data).hexdigest()}
+          for width in (390, 1440):
+              if comparison and captures[f"door-2421-before-{width}.png"]["sha256"] == captures[f"door-2421-after-{width}.png"]["sha256"]:
+                  raise SystemExit("Identical before/after captures")
+          manifest = {"issue": 2421, "wiring_issue": 2425, "pr": int(os.environ["PR_NUMBER"]),
+                      "mode": "comparison" if comparison else "baseline_only",
+                      "base_sha": os.environ["BASE_SHA"], "head_sha": os.environ["HEAD_SHA"],
+                      "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                      "passed_tests": passed, "captures": captures,
+                      "visual_review": "NOT_PERFORMED", "production_validation": "NOT_PERFORMED"}
+          (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(manifest["mode"], "passed:", passed, "captures:", len(captures))
+          PY
+      - name: Revalidate immutable PR identity before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/pl0n3r/brvtal/pulls/$PR_NUMBER" | jq -e \
+            --argjson n "$PR_NUMBER" --arg branch "$PR_BRANCH" --arg base "$BASE_SHA" --arg head "$HEAD_SHA" '
+              .number == $n and .state == "open" and .base.ref == "main"
+              and .base.repo.full_name == "pl0n3r/brvtal"
+              and .head.repo.full_name == "pl0n3r/brvtal" and .head.ref == $branch
+              and .base.sha == $base and .head.sha == $head
+            ' >/dev/null
+      - name: Publish verified synthetic evidence
+        id: evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: door-2421-${{ env.HEAD_SHA }}-${{ github.run_id }}
+          path: door-2421-evidence/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Link evidence in run summary
+        env:
+          ARTIFACT_URL: ${{ steps.evidence.outputs.artifact-url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$ARTIFACT_URL"
+          if [[ "$PR_BRANCH" == work/issue-2421 ]]; then
+            mode="Comparison: four PNGs, manual visual review still required."
+          else
+            mode="Baseline only: no feature evidence or production validation."
+          fi
+          printf '### Door #2421 evidence\n%s\n\nHEAD: `%s`\n\n[Download artifact](%s)\n' \
+            "$mode" "$HEAD_SHA" "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
