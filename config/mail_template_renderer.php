@@ -21,32 +21,42 @@ function brvtal_mail_delivery_media(PDO $pdo, ?int $id): ?string
 }
 
 /** Resolve the published revision in one read, before queueing; never render in a worker. */
-function brvtal_mail_delivery_document(PDO $pdo, string $kind, string $scope = 'ticketing'): array
+function brvtal_mail_delivery_document(PDO $pdo, string $kind, string $scope = 'ticketing', ?int $version = null): array
 {
     if (!in_array($scope, ['ticketing','forms'], true)) {
         throw new InvalidArgumentException('MAIL_TEMPLATE_UNKNOWN');
     }
+    if ($version !== null && ($version < 1 || $scope !== 'ticketing'
+        || !in_array($kind, ['event_cancelled','event_postponed'], true))) {
+        throw new InvalidArgumentException('MAIL_TEMPLATE_UNKNOWN');
+    }
     $defaults = brvtal_mail_template_definition($kind, $scope)['defaults'];
+    $versionJoin = $version === null ? 'v.id=r.published_version_id' : 'v.id=?';
     try {
         $query = $pdo->prepare("SELECT v.id,v.document_json FROM mail_template_registry r
-            JOIN mail_template_versions v ON v.id=r.published_version_id
+            JOIN mail_template_versions v ON {$versionJoin}
                 AND v.template_id=r.id AND v.first_published_at IS NOT NULL
                 AND v.discarded_at IS NULL
             WHERE r.template_key=? AND r.scope=? LIMIT 1");
-        $query->execute([$kind,$scope]);
+        $query->execute($version === null ? [$kind,$scope] : [$version,$kind,$scope]);
         $row = $query->fetch(PDO::FETCH_ASSOC);
     } catch (PDOException $error) {
-        if (in_array((string)$error->getCode(), ['42S02','42S22'], true)) {
+        if ($version === null && in_array((string)$error->getCode(), ['42S02','42S22'], true)) {
             return ['source'=>'catalog','document'=>$defaults,'version'=>null];
         }
         throw $error;
     }
-    if (!is_array($row)) return ['source'=>'catalog','document'=>$defaults,'version'=>null];
+    if (!is_array($row)) {
+        if ($version !== null) {
+            throw new DomainException('MAIL_TEMPLATE_VERSION_MISSING');
+        }
+        return ['source'=>'catalog','document'=>$defaults,'version'=>null];
+    }
     try {
         $decoded = json_decode((string)$row['document_json'], true, 64, JSON_THROW_ON_ERROR);
         if (!is_array($decoded)) throw new RuntimeException('MAIL_TEMPLATE_DOCUMENT_CORRUPTED');
         $valid = brvtal_mail_template_validate($kind, $scope, $decoded,
-            static fn(int $id): bool => brvtal_mail_delivery_media($pdo, $id) !== null);
+            $version === null ? static fn(int $id): bool => brvtal_mail_delivery_media($pdo, $id) !== null : null);
         return ['source'=>'published','document'=>$valid,'version'=>(int)$row['id']];
     } catch (Throwable) {
         // Published corrupt/revoked assets: fail closed, never send an attacker-edited HTML.
@@ -103,8 +113,9 @@ function brvtal_mail_delivery_form_context(array $data): array
     return ['name'=>$name, 'key'=>$data['form_key'], 'reference'=>$data['entry_reference']];
 }
 
-function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data, string $scope = 'ticketing'): array
-{
+function brvtal_mail_delivery_render(
+    PDO $pdo, string $kind, array $data, string $scope = 'ticketing', ?int $version = null
+): array {
     if (!in_array($scope, ['ticketing','forms'], true)) {
         throw new InvalidArgumentException('MAIL_TEMPLATE_UNKNOWN');
     }
@@ -184,7 +195,7 @@ function brvtal_mail_delivery_render(PDO $pdo, string $kind, array $data, string
     if ($orderNumber !== null && (!is_int($orderNumber) || $orderNumber < 1)) {
         throw new InvalidArgumentException('MAIL_ORDER_NUMBER_INVALID');
     }
-    $resolved = brvtal_mail_delivery_document($pdo,$kind,$scope);
+    $resolved = brvtal_mail_delivery_document($pdo, $kind, $scope, $version);
     $copy = $resolved['document'];
     $replace = $form === null
         ? static fn(string $value): string => str_replace('{{event_name}}',$event,$value)
