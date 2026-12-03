@@ -93,6 +93,80 @@ function brvtalCourtesyAdminRead(PDO $db, int $actor, array $raw): array
     }
 }
 
+/**
+ * One read-only catalog projection, in the invitation snapshot transaction.
+ * Never use invitation counts as stock or treat allocation as global availability.
+ */
+function brvtalCourtesyAdminCatalog(PDO $db): array
+{
+    $columns = [];
+    $schema = $db->query("SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA=DATABASE()
+        AND TABLE_NAME IN ('ticket_inventory_types','ticket_inventory_holds')");
+    foreach ($schema->fetchAll(PDO::FETCH_ASSOC) as $column) {
+        $columns[$column['TABLE_NAME']][] = $column['COLUMN_NAME'];
+    }
+    $config = $columns['ticket_inventory_types'] ?? [];
+    $holds = $columns['ticket_inventory_holds'] ?? [];
+    $hasAllocation = !array_diff(['ticket_type_id','event_id','courtesy_capacity'], $config);
+    $hasCapacity = $hasAllocation && in_array('capacity', $config, true);
+    $hasHolds = !array_diff(['event_id','ticket_type_id','quantity','kind','status'], $holds);
+    $joins = '';
+    $configured = '';
+    $assigned = 'NULL';
+    if ($hasAllocation) {
+        $joins .= ' LEFT JOIN ticket_inventory_types l ON l.ticket_type_id=t.id AND l.event_id=t.event_id';
+        $configured = ' OR l.courtesy_capacity>0';
+        if ($hasCapacity) {
+            $assigned = 'CASE WHEN l.courtesy_capacity>=0 AND l.courtesy_capacity<=l.capacity
+                THEN l.courtesy_capacity ELSE NULL END';
+        }
+    }
+    $consumed = 'NULL';
+    if ($hasHolds) {
+        // Same units and predicate as brvtal_ticket_inventory_usage; no invite/order join
+        // multiplicity. Mismatched event or invalid units are evidence of inconsistency.
+        $joins .= " LEFT JOIN (
+            SELECT h.ticket_type_id,
+                SUM(CASE WHEN h.event_id=tt.event_id THEN h.quantity ELSE 0 END) AS units,
+                SUM(CASE WHEN h.event_id IS NULL OR h.event_id<>tt.event_id
+                    OR h.quantity IS NULL OR h.quantity<=0 THEN 1 ELSE 0 END) AS invalid_rows
+            FROM ticket_inventory_holds h JOIN event_ticket_types tt ON tt.id=h.ticket_type_id
+            WHERE h.kind='courtesy' AND h.status='consumed'
+            GROUP BY h.ticket_type_id
+        ) usage_totals ON usage_totals.ticket_type_id=t.id";
+        $consumed = 'CASE WHEN COALESCE(usage_totals.invalid_rows,0)>0 THEN NULL
+            ELSE COALESCE(usage_totals.units,0) END';
+    }
+    $catalog = $db->query("SELECT ev.id AS event_id,ev.title AS event_title,
+        t.id AS ticket_type_id,t.name AS ticket_type_name,
+        $assigned AS courtesy_capacity,$consumed AS courtesy_consumed
+        FROM event_ticket_types t JOIN events ev ON ev.id=t.event_id" . $joins .
+        ' WHERE (EXISTS (SELECT 1 FROM ticket_courtesy_invites i
+            WHERE i.ticket_type_id=t.id AND i.event_id=t.event_id)' . $configured .
+        ') ORDER BY ev.id DESC,t.id')->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($catalog as &$item) {
+        $item['event_id'] = (int)$item['event_id'];
+        $item['ticket_type_id'] = (int)$item['ticket_type_id'];
+        foreach (['courtesy_capacity','courtesy_consumed'] as $field) {
+            $value = filter_var($item[$field], FILTER_VALIDATE_INT, ['options'=>['min_range'=>0]]);
+            $item[$field] = $value === false ? null : $value;
+        }
+        $capacity = $item['courtesy_capacity'];
+        $used = $item['courtesy_consumed'];
+        $remaining = $capacity === null || $used === null ? null : $capacity - $used;
+        // Negative remaining is intentional: expose drift rather than silently clamp.
+        $item['courtesy_remaining'] = $remaining;
+        $item['courtesy_capacity_state'] = match (true) {
+            $remaining === null => 'unknown',
+            $remaining < 0 => 'overconsumed',
+            default => 'known',
+        };
+    }
+    unset($item);
+    return $catalog;
+}
+
 function brvtalCourtesyAdminSnapshot(PDO $db, array $f): array
 {
     $from = ' FROM ticket_courtesy_invites i JOIN events ev ON ev.id=i.event_id
@@ -149,18 +223,7 @@ function brvtalCourtesyAdminSnapshot(PDO $db, array $f): array
         $row['incident'] = $row['status'] !== $row['invite_status'];
     }
     unset($row);
-    // Configured types without invitations and historical types; not a promise of availability.
-    $catalog = $db->query("SELECT ev.id AS event_id,ev.title AS event_title,
-        t.id AS ticket_type_id,t.name AS ticket_type_name
-        FROM event_ticket_types t JOIN events ev ON ev.id=t.event_id
-        WHERE EXISTS (SELECT 1 FROM ticket_courtesy_invites i WHERE i.ticket_type_id=t.id AND i.event_id=t.event_id)
-        OR EXISTS (SELECT 1 FROM ticket_inventory_types l WHERE l.ticket_type_id=t.id AND l.event_id=t.event_id
-            AND l.courtesy_capacity>0) ORDER BY ev.id DESC,t.id")->fetchAll(PDO::FETCH_ASSOC);
-    foreach ($catalog as &$item) {
-        $item['event_id'] = (int)$item['event_id'];
-        $item['ticket_type_id'] = (int)$item['ticket_type_id'];
-    }
-    unset($item);
+    $catalog = brvtalCourtesyAdminCatalog($db);
     return ['rows'=>$rows,'totals'=>$totals,'catalog'=>$catalog,'has_more'=>$more,
         'next_cursor'=>$more ? array_last($rows)['id'] : null];
 }
