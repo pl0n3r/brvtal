@@ -215,7 +215,9 @@ window.BRVTALAdminModules = (() => {
     const sameOrigin = url.origin === location.origin;
     const mutating = sameOrigin && ['POST','PUT','PATCH','DELETE'].includes(method);
     const authRequest = /\/(?:api\/index\.php\/)?auth(?:$|[/?])/.test(url.pathname + url.search);
-    const track = mutating && !authRequest && !url.pathname.endsWith('/media-permissions.php');
+    // Door check-in reports its own verdict; a 409 rejection is a normal answer, not a failure.
+    const selfReporting = url.pathname.endsWith('/media-permissions.php') || url.pathname.endsWith('/api/ticketing/checkin.php');
+    const track = mutating && !authRequest && !selfReporting;
     const [working, done] = mutationLabels(url, method);
     if (track) Feedback.progress(working,'mutation');
 
