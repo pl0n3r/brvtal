@@ -14,6 +14,8 @@ $server=new PDO($dsn,$user,$pass,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
 $name=$prefix.'_submit_'.bin2hex(random_bytes(4));
 $server->exec('CREATE DATABASE '.$name.' CHARACTER SET utf8mb4');
 $root=sys_get_temp_dir().'/brvtal-submit-'.bin2hex(random_bytes(8)); $proc=null;
+// Opaque stage codes let the private marked runner identify a failing phase without exposing child output.
+$stage=40; $failure=0;
 try {
     $db=new PDO($dsn.';dbname='.$name,$user,$pass,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);
     $db->exec("CREATE TABLE events (id INT UNSIGNED PRIMARY KEY,status VARCHAR(30),event_date DATETIME,
@@ -74,20 +76,20 @@ try {
     file_put_contents($root.'/config/config.php','<?php return '.var_export($config,true).';',LOCK_EX); chmod($root.'/config/config.php',0600);
     mkdir($root.'/sessions',0700);
     // Fixture-only session issuance, unavailable in the repository's real router.
-    file_put_contents($root.'/router.php', <<<'PHP'
-<?php
-$_SERVER['HTTPS']='on';
-$path=parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
-if ($path==='/fixture-login') {
-    require __DIR__.'/config/admin_auth.php';
-    $actor=(int)($_GET['actor']??0);
-    if (!in_array($actor,[1,2,3],true)) json_response(['ok'=>false],403);
-    brvtal_admin_login_session($actor);
-    json_response(['csrf'=>brvtal_admin_csrf_token()]);
-}
-if ($path==='/api/event-workflow.php') require __DIR__.'/api/event-workflow.php';
-else require __DIR__.'/api/forms.php';
-PHP
+    file_put_contents($root.'/router.php', <<<'PHP_WRAP'
+    <?php
+    $_SERVER['HTTPS']='on';
+    $path=parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+    if ($path==='/fixture-login') {
+        require __DIR__.'/config/admin_auth.php';
+        $actor=(int)($_GET['actor']??0);
+        if (!in_array($actor,[1,2,3],true)) json_response(['ok'=>false],403);
+        brvtal_admin_login_session($actor);
+        json_response(['csrf'=>brvtal_admin_csrf_token()]);
+    }
+    if ($path==='/api/event-workflow.php') require __DIR__.'/api/event-workflow.php';
+    else require __DIR__.'/api/forms.php';
+    PHP_WRAP
     );
     $socket=stream_socket_server('tcp://127.0.0.1:0'); submitCheck(is_resource($socket),'socket');
     $address=stream_socket_get_name($socket,false); fclose($socket);
@@ -258,18 +260,23 @@ PHP
         submitCheck(preg_match('/^HTTP\/\S+ '.$status.' /',$response[0]??'')===1,'editor HTTP '.$status.' got '.($response[0]??'none').' '.$raw);
         return json_decode((string)$raw,true,flags:JSON_THROW_ON_ERROR);
     };
+    $stage=41;
     $owner=$login(1); $admin=$login(2); $super=$login(3);
     $get=static fn(int $event,int $status=200,?array $auth=null)=>$editor('GET','operation=rsvp&id='.$event,$status,$auth??$owner);
     $post=static fn(array|string $data,int $status=200,?array $auth=null)=>$editor('POST','operation=rsvp',$status,$auth??$owner,$data);
     $setup=['action'=>'configure','event_id'=>4,'public_id'=>$id,'version'=>1,'capacity'=>2];
+    $stage=42;
     // Event 4 is already linked via the earlier public fixture, despite being draft.
     submitCheck($get(4)['data']===['public_id'=>$id,'capacity'=>1],'HTTP GET round-trip existing');
     submitCheck($get(4,200,$super)['data']===['public_id'=>$id,'capacity'=>1],'superadmin read');
+    $stage=43;
     $get(4,401,[]); $get(4,403,$admin); $get(99,404);
     $post($setup,401,[]); $post($setup,403,$admin); $post($setup,419,['Cookie'=>$owner['Cookie']]);
     submitCheck($read(4)['capacity']===1,'denied requests do not mutate');
+    $stage=44;
     submitCheck($post($setup)===['ok'=>true]&&$get(4)['data']===['public_id'=>$id,'capacity'=>2],'HTTP configure and reread');
     $post($setup,200,$super);
+    $stage=45;
     foreach ([0,-1,'2',true,[],4294967296] as $bad) $post(array_replace($setup,['capacity'=>$bad]),422);
     $post(array_replace($setup,['event_id'=>1,'capacity'=>1]),409);
     $post(array_replace($setup,['version'=>2]),409);
@@ -277,10 +284,12 @@ PHP
     $post($setup+['event'=>['id'=>4]],422);
     $post(substr(json_encode($setup,JSON_THROW_ON_ERROR),0,-1).',"capacity":3}',422);
     submitCheck($read(4)['capacity']===2,'negative requests preserve configuration');
+    $stage=46;
     $normal=$editor('GET','id=4',200,$admin);
     submitCheck(array_keys($normal['data'])===['event','ticket_types','lineup','timetable'],'ordinary GET contract unchanged');
     $normal=$editor('POST','',200,$owner,['event'=>['id'=>4,'title'=>'Updated fixture']]);
     submitCheck($normal['data']['event']['title']==='Updated fixture'&&$get(4)['data']['capacity']===2,'ordinary save isolated from RSVP');
+    $stage=47;
     file_put_contents($root.'/config/config.php','<?php return '.var_export($disabled,true).';',LOCK_EX);
     try {
         $get(4,403); $post($setup,403);
@@ -288,8 +297,10 @@ PHP
     } finally {
         file_put_contents($root.'/config/config.php','<?php return '.var_export($config,true).';',LOCK_EX);
     }
+    $stage=48;
     $db->exec('UPDATE admins SET credential_epoch=2 WHERE id=3');
     $post($setup,401,$super);
+    $stage=49;
     $beforeUnlink=[$count('event_rsvp_entries'),$count('form_entries'),$count('form_notification_intents')];
     $unlink=array_replace($setup,['action'=>'unlink','version'=>null,'capacity'=>null]);
     $post($unlink); $post($unlink,409);
@@ -298,6 +309,7 @@ PHP
     // Restore the original fixture link for the existing service unlink regression below.
     $post($setup);
     echo "BRVTAL_RSVP_EDITOR_HTTP_PASS: session, role, CSRF, configuration, replay, guard, ordinary editor and unlink\n";
+    $stage=50;
     $history=$count('event_rsvp_entries'); $entries=$count('form_entries'); $intents=$count('form_notification_intents');
     foreach ([1,2,3,4,6,8,9,10,11] as $event) $write($event,$id,null,null);
     submitCheck($read(1)===null&&$count('event_rsvp_entries')===$history&&$count('form_entries')===$entries
@@ -313,8 +325,12 @@ PHP
     submitCheck($limited&&!brvtalFormsCaptureEnabled([]),'burst and default off');
     echo "BRVTAL_RSVP_UNLISTED_PASS: HTTP challenge, receipt, replay, full, negatives, no discovery and concurrent last slot\n";
     echo "BRVTAL_MARKED_DATABASE_PASS: forms-public-submit.php\n";
+} catch (Throwable $error) {
+    $failure=$stage;
+    fwrite(STDERR, 'Synthetic RSVP fixture stage '.$stage.' failed: '.$error::class."\n");
 } finally {
     if(is_resource($proc)){proc_terminate($proc);proc_close($proc);}
     $server->exec('DROP DATABASE '.$name);
     if(is_dir($root))exec('rm -rf -- '.escapeshellarg($root));
 }
+if ($failure!==0) exit($failure);
