@@ -108,6 +108,11 @@ try {
 youtube_contract_assert(str_contains($api, "'YOUTUBE_ALREADY_CURATED'"), 'repeated video code reaches the admin');
 youtube_contract_assert(str_contains($api, '$linkOnly'), 'create accepts a YouTube link without media_id');
 youtube_contract_assert(str_contains($api, "throw new InvalidArgumentException('MEDIA_REQUIRED')"), 'no file and no link is still rejected');
+youtube_contract_assert(
+    str_contains($public, "brvtal_public_media_variant((string)\$row['file_path'], 'display')")
+        && str_contains($public, "\$row['display_path']"),
+    'public Memories publish the light display variant for image tiles'
+);
 $adminModules = (string)file_get_contents($root . '/discadmin/admin-modules.js');
 youtube_contract_assert(
     preg_match('~const selfReporting = [^;]*/api/memories\.php~s', $adminModules) === 1,

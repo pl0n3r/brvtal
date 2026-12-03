@@ -158,6 +158,10 @@ function brvtal_public_memories(PDO $pdo): array
         $row['media_id'] = (int)$row['media_id'];
         $row['sort_order'] = (int)$row['sort_order'];
         $row['file_size'] = (int)$row['file_size'];
+        // Tiles paint the light WebP variant; the original stays the link target.
+        $row['display_path'] = $row['type'] === 'image'
+            ? brvtal_public_media_variant((string)$row['file_path'], 'display')
+            : null;
     }
     unset($row);
     return $rows ?: [];

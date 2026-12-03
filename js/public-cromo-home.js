@@ -428,9 +428,11 @@
     const tiles = memories.slice(0, 9).map((m, index) => {
       const url = safeUrl(m.file_path);
       const isImage = m.type === 'image' && url;
+      // Paint the light WebP variant; originals can weigh tens of MB.
+      const cover = isImage ? (safeUrl(m.display_path) || url) : url;
       const yt = isImage ? youtubeId(m.youtube_id) : '';
-      if (yt || (m.type === 'video' && url)) return playableTile(m, index, url, isImage, yt);
-      const tile = el('a', Object.assign({ class: 't chrome-b' + (isImage ? ' has-img' : ''), href: url || '#memorias', 'data-type': m.type || 'image', style: tileStyle(index, url, isImage) }, url ? { target: '_blank', rel: 'noopener noreferrer' } : {}), el('span', { text: text(m.title) }));
+      if (yt || (m.type === 'video' && url)) return playableTile(m, index, cover, isImage, yt);
+      const tile = el('a', Object.assign({ class: 't chrome-b' + (isImage ? ' has-img' : ''), href: url || '#memorias', 'data-type': m.type || 'image', style: tileStyle(index, cover, isImage) }, url ? { target: '_blank', rel: 'noopener noreferrer' } : {}), el('span', { text: text(m.title) }));
       return tile;
     });
     const chipDefs = [['Todo', ''], ['Imágenes', 'image'], ['Video', 'video'], ['Audio', 'audio']];
