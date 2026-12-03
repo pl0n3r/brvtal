@@ -36,6 +36,31 @@ function actionMessage(body,result,id) {
     : 'Cortesía revocada y cupo liberado. El QR anterior ya no permite ingresar.';
 }
 
+// Only display the server's allocation projection; never use it to authorize emission.
+function capacitySummary(row) {
+  const {courtesy_capacity:assigned,courtesy_consumed:consumed,courtesy_remaining:remaining,
+    courtesy_capacity_state:state}=row||{};
+  const units=value=>Number.isSafeInteger(value)&&value>=0;
+  const missing=value=>value===null||value===undefined;
+  const format=value=>value??'Desconocido';
+  const line=(a,c,r)=>'Cupo de cortesías de esta boleta · Asignado: '+format(a)+
+    ' · Consumido: '+format(c)+' · Restante de asignación: '+format(r)+'.';
+  const known=units(assigned)&&units(consumed)&&Number.isSafeInteger(remaining)
+    &&assigned-consumed===remaining;
+  if(known&&state==='known'&&remaining>=0)return line(assigned,consumed,remaining);
+  if(known&&state==='overconsumed'&&remaining<0){
+    return line(assigned,consumed,remaining)+' Advertencia: consumo superior al cupo asignado.';
+  }
+  if(state==='unknown'&&(missing(assigned)||missing(consumed))&&missing(remaining)
+    &&(missing(assigned)||units(assigned))&&(missing(consumed)||units(consumed))){
+    return line(assigned,consumed,null)+' Asignación no verificable.';
+  }
+  if(missing(state)&&missing(assigned)&&missing(consumed)&&missing(remaining)){
+    return line(null,null,null)+' Catálogo sin evidencia de cupos.';
+  }
+  return line(null,null,null)+' Advertencia: datos de asignación inconsistentes o no reconocidos.';
+}
+
 export function mount(panel, active = () => panel.isConnected, csrf = '') {
   if (!csrf || !active() || panel.querySelector('[data-ticketing-courtesy]')) return;
   panel.replaceChildren();
@@ -46,7 +71,7 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   note.textContent='Las cortesías no generan cobros. El QR se envía al correo del invitado cuando el servicio está habilitado.';
   const form=document.createElement('form');form.className='tk-form';
   const guidance=document.createElement('div');guidance.className='tk-footer';
-  const guidanceText=document.createElement('p');guidanceText.className='tk-summary';guidanceText.setAttribute('role','status');
+  const guidanceText=document.createElement('p');guidanceText.className='tk-summary';guidanceText.dataset.courtesyGuidance='';guidanceText.setAttribute('role','status');
   const openEvents=document.createElement('button');openEvents.type='button';openEvents.className='tk-button';
   openEvents.textContent='Ir a Eventos';openEvents.hidden=true;
   guidance.append(guidanceText,openEvents);form.append(guidance);
@@ -61,6 +86,11 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   };
   const event=make('event_id','Evento','select');
   const ticket=make('ticket_type_id','Boleta','select');
+  const capacity=document.createElement('p');capacity.className='tk-summary';
+  capacity.dataset.courtesyCapacity='';capacity.id='tk-courtesy-capacity';
+  capacity.setAttribute('role','status');capacity.style.fontVariantNumeric='tabular-nums';
+  ticket.setAttribute('aria-describedby',capacity.id);
+  ticket.parentElement.append(capacity);
   make('recipient','Correo del invitado','email');make('reason','Motivo interno');
   const kind=document.createElement('select');kind.name='category';
   for(const [value,label] of [['artist','Artista'],['staff','Staff'],['press','Prensa'],['partner','Aliado']]) {
@@ -100,6 +130,21 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   const detail=document.createElement('div');detail.setAttribute('aria-live','polite');detail.tabIndex=-1;
   const more=button('Cargar más',()=>void load(true));more.hidden=true;
   let catalog=[],cursor=null,request=0,query='',pendingIssue=null,busy=false,ready=false;
+  let capacityState='loading';
+  function renderCapacity(){
+    if(capacityState!=='ready'){
+      capacity.textContent=capacityState==='loading'?'Consultando cupo de cortesías…':
+        'Cupo de cortesías no disponible. Vuelve a consultar las invitaciones.';
+      return;
+    }
+    if(!event.value||!ticket.value){
+      capacity.textContent='Elige una boleta para consultar su cupo de cortesías.';return;
+    }
+    const matches=catalog.filter(row=>String(row.event_id)===event.value&&String(row.ticket_type_id)===ticket.value);
+    capacity.textContent=matches.length===1?capacitySummary(matches[0]):
+      'Cupo de cortesías desconocido. Selección sin evidencia única.';
+  }
+  function setCapacityState(state){capacityState=state;renderCapacity();}
   const alive=()=>active()&&section.isConnected;
   openEvents.addEventListener('click',async()=>{
     if(!alive()||busy||!ready||catalog.length)return;
@@ -132,34 +177,35 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   function fillTickets(){
     const choices=event.value?typeChoices(event.value):[];
     setOptions(ticket,choices,event.value&&!choices.length?'Sin cupo de cortesías en este evento':'Elige una boleta');
-    sync();
+    renderCapacity();sync();
   }
   function fillFilters(){setOptions(filterType,typeChoices(filterEvent.value),'Todas');}
   function setCatalog(rows){
-    catalog=rows;setOptions(event,eventChoices(),'Elige un evento');
+    catalog=rows;capacityState='ready';setOptions(event,eventChoices(),'Elige un evento');
     if(!event.value&&eventChoices().length===1)event.value=String(eventChoices()[0][0]);
     fillTickets();setOptions(filterEvent,eventChoices(),'Todos');fillFilters();ready=true;
     showGuidance(catalog.length?'':'Ningún evento tiene cupo de cortesías. Asígnalo en Eventos, dentro de las boletas del evento.',!catalog.length);
     sync();
   }
-  event.addEventListener('change',fillTickets);filterEvent.addEventListener('change',fillFilters);
+  event.addEventListener('change',fillTickets);ticket.addEventListener('change',renderCapacity);
+  filterEvent.addEventListener('change',fillFilters);
   const eligible=row=>row?.status==='issued'&&row.invite_status==='issued'&&row.incident===false;
   async function rowAction(row,action){
     if(busy||!alive())return;
     if(action!=='detail'&&!window.confirm(action==='revoke'?'Revocar esta cortesía e invalidar su QR anterior?':
       'Generar un nuevo QR e invalidar el enlace anterior?'))return;
-    busy=true;++request;sync();more.hidden=true;
+    busy=true;++request;setCapacityState('loading');sync();more.hidden=true;
     try {
       const data=await read(new URLSearchParams({invite_id:String(row.id)}));
       if(!alive())return;
       const current=data.rows.find(item=>item.id===row.id);
       if(!current)throw new Error('NO_INVITE');
-      if(action==='detail'){detail.textContent=summary(current);return;}
+      if(action==='detail'){setCatalog(data.catalog);detail.textContent=summary(current);return;}
       if(!eligible(current)||current.resend_requests!==row.resend_requests){
         status.textContent='La invitación cambió. Revisa su estado antes de actuar.';return;
       }
       await send({action,invite_id:row.id},true);
-    }catch{if(alive())status.textContent='No se pudo verificar la invitación. No reintentes sin consultar su estado.';}
+    }catch{if(alive()){setCapacityState('unavailable');status.textContent='No se pudo verificar la invitación. No reintentes sin consultar su estado.';}}
     finally{busy=false;if(alive()){sync();if(action!=='detail'){detail.replaceChildren();await load(false);search.focus();}else{more.hidden=cursor===null;detail.focus();}}}
   }
   function renderRows(rows,append){
@@ -190,7 +236,7 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   }
   async function load(append=false){
     if(busy||!alive())return;
-    const token=++request;more.hidden=true;
+    const token=++request;more.hidden=true;setCapacityState('loading');
     if(!append){cursor=null;results.replaceChildren();
       query=new URLSearchParams([...new FormData(filters)].filter(([,v])=>v!=='')).toString();}
     const params=new URLSearchParams(query);
@@ -206,7 +252,7 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
       listStatus.textContent=states.map(([v,t])=>t+': '+(data.totals?.[v]??0)).join(' · ');
     }catch{
       if(!alive()||token!==request)return;
-      ready=false;results.replaceChildren();
+      ready=false;setCapacityState('unavailable');results.replaceChildren();
       showGuidance('No se pudo cargar el catálogo de eventos. Vuelve a consultar las invitaciones.');sync();
       listStatus.textContent='No se pudieron consultar las invitaciones. Vuelve a consultar.';
     }
@@ -231,7 +277,7 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   }
   async function send(body, locked=false) {
     if (!alive() || (busy&&!locked) || (!locked&&!ready)) return;
-    if(!locked){busy=true;++request;more.hidden=true;}
+    if(!locked){busy=true;++request;more.hidden=true;setCapacityState('loading');}
     sync();
     status.textContent='Validando solicitud…';
 

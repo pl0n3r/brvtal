@@ -10,12 +10,12 @@ const invite=(id=5,status='issued',mail_state='queued')=>({id,event_id:1,event_t
 const issued=(id=5,replayed=false)=>({ok:true,data:{invite_id:id,replayed,queued:true,sent:false,qr:null}});
 const action=(id=5,status='queued')=>({ok:true,data:{invite_id:id,status,queued:status==='queued',sent:false}});
 
-async function start(page,responder,{rows=[invite()],legacy=false,readResponder=null,beforeEmptyFix=false}={}) {
+async function start(page,responder,{rows=[invite()],legacy=false,readResponder=null,beforeEmptyFix=false,sourceOverride=null}={}) {
   await page.route('**/discadmin/t25-fixture.html',route=>route.fulfill({
     contentType:'text/html',body:'<!doctype html><html lang="es"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:16px;background:#050505;color:#f4f5f6;font:14px system-ui"><main class="ticketing"><div id="panel" data-ticketing-panel><section data-ticketing-records data-ticketing-csrf="synthetic-csrf"></section></div></main></body></html>'
   }));
   await page.route('**/discadmin/ticketing-courtesy.js',route=>route.fulfill({
-    contentType:'text/javascript',body:legacy?execFileSync('git',['show','d4970015449c59661369f4a8b17f5bcf1b4a8ba0:discadmin/ticketing-courtesy.js'],{encoding:'utf8'}):beforeEmptyFix?execFileSync('git',['show','b6b6965d34a2daa8456a190aada756db71cba0af:discadmin/ticketing-courtesy.js'],{encoding:'utf8'}):source
+    contentType:'text/javascript',body:sourceOverride??(legacy?execFileSync('git',['show','d4970015449c59661369f4a8b17f5bcf1b4a8ba0:discadmin/ticketing-courtesy.js'],{encoding:'utf8'}):beforeEmptyFix?execFileSync('git',['show','b6b6965d34a2daa8456a190aada756db71cba0af:discadmin/ticketing-courtesy.js'],{encoding:'utf8'}):source)
   }));
   await page.route('**/api/ticketing/admin-courtesy.php',responder);
   await page.route('**/api/ticketing/admin-promos.php?catalog=1',route=>route.fulfill({
@@ -222,7 +222,7 @@ for(const width of [390,1440]){
     await capture('antes');
     await start(page,responder,{readResponder:emptyRead});
     const form=page.locator('[data-ticketing-courtesy] form').first();
-    const empty=form.getByRole('status');
+    const empty=form.locator('[data-courtesy-guidance]');
     await expect(empty).toHaveText('Ningún evento tiene cupo de cortesías. Asígnalo en Eventos, dentro de las boletas del evento.');
     await expect(page.getByLabel('Evento',{exact:true})).toBeDisabled();
     await expect(page.getByLabel('Boleta',{exact:true})).toBeDisabled();
@@ -267,18 +267,18 @@ test('Cortesías #2382: error 503 distinto del vacío y recuperación del catál
     return reply(route,{ok:true,data:{rows:[],catalog,totals:{},has_more:false,next_cursor:null}});
   }});
   const form=page.locator('[data-ticketing-courtesy] form').first();
-  await expect(form.getByRole('status')).toContainText('Ningún evento');
+  await expect(form.locator('[data-courtesy-guidance]')).toContainText('Ningún evento');
   response='error';
   await page.getByRole('button',{name:'Consultar invitaciones'}).click();
-  await expect(form.getByRole('status')).toContainText('No se pudo cargar el catálogo');
-  await expect(form.getByRole('status')).not.toContainText('Ningún evento');
+  await expect(form.locator('[data-courtesy-guidance]')).toContainText('No se pudo cargar el catálogo');
+  await expect(form.locator('[data-courtesy-guidance]')).not.toContainText('Ningún evento');
   await expect(form.getByRole('button',{name:'Ir a Eventos'})).toBeHidden();
   await expect(page.getByRole('button',{name:'Emitir cortesía'})).toBeDisabled();
   response='valid';
   await page.getByRole('button',{name:'Consultar invitaciones'}).click();
   await expect(page.getByLabel('Evento',{exact:true})).toHaveValue('1');
   await expect(page.getByLabel('Boleta',{exact:true}).locator('option')).toHaveCount(2);
-  await expect(form.getByRole('status')).toBeHidden();
+  await expect(form.locator('[data-courtesy-guidance]')).toBeHidden();
   await expect(page.getByRole('button',{name:'Emitir cortesía'})).toBeEnabled();
 });
 test('Cortesías #2382: el servidor confirma que la boleta no tiene cupo',async({page})=>{
@@ -286,4 +286,129 @@ test('Cortesías #2382: el servidor confirma que la boleta no tiene cupo',async(
   await fill(page);
   await page.getByRole('button',{name:'Emitir cortesía'}).click();
   await expect(page.locator('[data-courtesy-status]')).toContainText('Sin cupo de cortesías disponible para esta boleta');
+});
+
+const allocation=(event_id,ticket_type_id,ticket_type_name,capacity,consumed,remaining,state)=>({
+  event_id,event_title:event_id===1?'Genesis':'Session fixture',ticket_type_id,ticket_type_name,
+  courtesy_capacity:capacity,courtesy_consumed:consumed,courtesy_remaining:remaining,courtesy_capacity_state:state
+});
+const allocationCatalog=[
+  allocation(1,11,'General',8,3,5,'known'),
+  allocation(1,12,'Prensa',2,4,-2,'overconsumed'),
+  allocation(1,13,'Artista',null,0,null,'unknown'),
+  allocation(1,14,'Inválida',10,4,9,'known'),
+  allocation(1,15,'Sin estado',4,1,3,'unexpected'),
+  {...catalog[0],ticket_type_id:16,ticket_type_name:'Legacy'},
+  allocation(2,21,'General',0,0,0,'known')
+];
+const allocationReply=(route,rows=allocationCatalog)=>reply(route,{ok:true,data:{
+  rows:[invite()],catalog:rows,totals:{issued:1},has_more:false,next_cursor:null
+}});
+const capacityView=page=>page.locator('[data-courtesy-capacity]');
+const eventSelect=page=>page.getByLabel('Evento',{exact:true});
+const typeSelect=page=>page.getByLabel('Boleta',{exact:true});
+
+for(const width of [390,1440]){
+  test('Cortesías #2476: proyección de asignación antes/después '+width+'px',async({page},info)=>{
+    await page.setViewportSize({width,height:900});
+    const baseline=execFileSync('git',['show','cefacc1f56d2f4143dcaf2870465f7c371806ee5:discadmin/ticketing-courtesy.js'],{encoding:'utf8'});
+    const readResponder=route=>allocationReply(route);
+    await start(page,route=>reply(route,issued()),{sourceOverride:baseline,readResponder});
+    await eventSelect(page).selectOption('1');await typeSelect(page).selectOption('11');
+    await expect(page.locator('[data-courtesy-invite="5"]')).toBeVisible();
+    await expect(capacityView(page)).toHaveCount(0);
+    await capture('before');
+    await start(page,route=>reply(route,issued()),{readResponder});
+    await eventSelect(page).selectOption('1');
+    await typeSelect(page).focus();
+    await page.keyboard.press('ArrowDown');await page.keyboard.press('Enter');
+    await expect(typeSelect(page)).toHaveValue('11');
+    await expect(typeSelect(page)).toHaveAttribute('aria-describedby','tk-courtesy-capacity');
+    await expect(capacityView(page)).toHaveText(/Asignado: 8 · Consumido: 3 · Restante de asignación: 5/);
+    await expect(capacityView(page)).not.toContainText('example.test');
+    // Dismiss the native picker before capturing the settled layout, not its popup.
+    await page.keyboard.press('Escape');
+    await typeSelect(page).selectOption('11');
+    await page.getByRole('heading',{name:'Cortesías · solo personal autorizado'}).click();
+    await expect(capacityView(page)).toBeVisible();
+    await expect(typeSelect(page)).toHaveValue('11');
+    await capture('after');
+    async function capture(stage){
+      expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      const png=await page.screenshot({fullPage:true});
+      await info.attach('2476-'+stage+'-'+width+'.png',{body:png,contentType:'image/png'});
+      if(process.env.GITHUB_HEAD_REF==='work/issue-2476'){
+        const chunks=png.toString('base64').match(/.{1,1200}/g)||[];
+        chunks.forEach((chunk,index)=>console.log('VISUAL-2476-'+stage+'-'+width+':'+index+':'+chunk));
+      }
+    }
+  });
+}
+
+test('Cortesías #2476: cero, negativo, desconocido, discrepancia y catálogo legacy',async({page})=>{
+  await start(page,route=>reply(route,issued()),{readResponder:route=>allocationReply(route)});
+  const view=capacityView(page);
+  await eventSelect(page).selectOption('1');
+  await typeSelect(page).selectOption('12');
+  await expect(view).toContainText('Restante de asignación: -2');
+  await expect(view).toContainText('Advertencia: consumo superior');
+  await typeSelect(page).selectOption('13');
+  await expect(view).toContainText('Asignado: Desconocido · Consumido: 0 · Restante de asignación: Desconocido');
+  await expect(view).toContainText('Asignación no verificable');
+  for(const id of ['14','15']){
+    await typeSelect(page).selectOption(id);
+    await expect(view).toContainText('Asignado: Desconocido · Consumido: Desconocido · Restante de asignación: Desconocido');
+    await expect(view).toContainText('datos de asignación inconsistentes');
+  }
+  await typeSelect(page).selectOption('16');
+  await expect(view).toContainText('Catálogo sin evidencia de cupos');
+  await eventSelect(page).selectOption('2');
+  await expect(typeSelect(page)).toHaveValue('');
+  await expect(view).toHaveText('Elige una boleta para consultar su cupo de cortesías.');
+  await typeSelect(page).selectOption('21');
+  await expect(view).toContainText('Asignado: 0 · Consumido: 0 · Restante de asignación: 0');
+  await expect(page.getByRole('button',{name:'Emitir cortesía'})).toBeEnabled();
+});
+
+test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',async({page})=>{
+  let releaseOld,releaseWrite;
+  const oldGate=new Promise(resolve=>{releaseOld=resolve;});
+  const writeGate=new Promise(resolve=>{releaseWrite=resolve;});
+  let oldStarted=false,postBody=null,mode='initial',revoked=false;
+  const freshRows=()=>allocationCatalog.map(row=>row.ticket_type_id===12
+    ?allocation(1,12,'Prensa',7,revoked?1:2,revoked?6:5,'known'):row);
+  await start(page,async route=>{
+    postBody=route.request().postDataJSON();await writeGate;revoked=true;
+    return reply(route,action(5,'revoked'));
+  },{readResponder:async route=>{
+    const params=new URL(route.request().url()).searchParams;
+    if(params.get('status')==='issued'&&mode==='race'){
+      oldStarted=true;await oldGate;return allocationReply(route);
+    }
+    if(mode==='error')return reply(route,{ok:false,error:'FORBIDDEN'},403);
+    return allocationReply(route,mode==='initial'?allocationCatalog:freshRows());
+  }});
+  const view=capacityView(page),search=page.getByRole('button',{name:'Consultar invitaciones'});
+  await eventSelect(page).selectOption('1');await typeSelect(page).selectOption('11');
+  await expect(view).toContainText('Asignado: 8');
+  mode='race';await page.getByLabel('Filtrar estado').selectOption('issued');await search.click();
+  await expect.poll(()=>oldStarted).toBe(true);
+  await expect(view).toHaveText('Consultando cupo de cortesías…');
+  await typeSelect(page).selectOption('12');
+  await page.getByLabel('Filtrar estado').selectOption('used');await search.click();
+  await expect(view).toContainText('Asignado: 7 · Consumido: 2 · Restante de asignación: 5');
+  const oldResponse=page.waitForResponse(res=>res.url().includes('status=issued'));
+  releaseOld();await oldResponse;
+  await expect(view).toContainText('Asignado: 7 · Consumido: 2 · Restante de asignación: 5');
+  mode='error';await search.click();
+  await expect(view).toContainText('no disponible');
+  await expect(view).not.toContainText('Asignado: 7');
+  mode='fresh';await search.click();
+  await expect(view).toContainText('Asignado: 7 · Consumido: 2 · Restante de asignación: 5');
+  await page.getByRole('button',{name:'Revocar'}).click();
+  await expect.poll(()=>postBody).toEqual({action:'revoke',invite_id:5});
+  await expect(view).toHaveText('Consultando cupo de cortesías…');
+  releaseWrite();
+  await expect(page.locator('[data-courtesy-status]')).toContainText('Cortesía revocada');
+  await expect(view).toContainText('Asignado: 7 · Consumido: 1 · Restante de asignación: 6');
 });
