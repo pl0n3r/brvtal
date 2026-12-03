@@ -167,6 +167,22 @@ brvtal_admin_require();
       <output id="e_share_feedback" role="status" aria-live="polite"></output>
     </div>
   </div>
+  <details class="event-insights-details" data-event-notices>
+    <summary>Comunicados del evento</summary>
+    <div data-notice-body style="margin-top:14px;overflow-wrap:anywhere" aria-label="Comunicados del evento">
+      <p role="status" data-notice-status>Guarda el evento para consultar su expediente.</p>
+      <div data-notice-content></div>
+      <div data-notice-actions class="event-share-links" style="display:none" hidden>
+        <button type="button" data-notice-refresh>Actualizar expediente</button>
+        <button type="button" data-notice-prepare hidden>Preparar borrador</button>
+        <button type="button" data-notice-confirm hidden>Confirmar revisión</button>
+      </div>
+      <div data-notice-links class="event-share-links" style="display:none" hidden>
+        <a href="/discadmin/?module=ticketing&amp;tab=mail">Historial de envíos</a>
+        <a href="/discadmin/?module=ticketing&amp;tab=finance">Finanzas y devoluciones</a>
+      </div>
+    </div>
+  </details>
   <details class="event-insights-details"><summary>Métricas del evento (solo lectura)</summary><div class="section" data-event-insights-panel data-state="idle">
     <div class="sectionhead">
       <strong>EVENT INSIGHTS</strong>
