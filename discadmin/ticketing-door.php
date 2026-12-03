@@ -71,6 +71,12 @@ try {
         $row['opens']=$start&&$start->format('Y-m-d H:i:s')===$raw ? $start->format(DATE_ATOM) : '';
     }
     unset($row);
+    $attendeesFixture = false;
+    if (getenv('BRVTAL_TICKET_ATTENDEES_FIXTURE') === '1') {
+        require_once __DIR__.'/../config/ticketing_attendees.php';
+        $attendeesFixture = brvtalAttendeesFixture($config['db']['name'] ?? null)
+            && brvtalAttendeesFixture($pdo->query('SELECT DATABASE()')->fetchColumn());
+    }
 } catch (Throwable) {
     http_response_code(503);
     header('Content-Type: text/plain; charset=utf-8');
@@ -103,4 +109,24 @@ $csrf=brvtal_admin_csrf_token();
 <section aria-labelledby="door-summary-title"><h2 id="door-summary-title">Asistencia del evento</h2>
 <output data-door-summary>Elige un evento para consultar la asistencia.</output>
 <div data-door-audit aria-label="Últimos intentos de ingreso"></div></section>
+<?php if ($attendeesFixture): ?>
+<section data-door-attendees aria-labelledby="door-attendees-title">
+<h2 id="door-attendees-title">Consulta de asistentes</h2>
+<p>Historial de solo lectura. Datos de prueba; no autoriza el ingreso.</p>
+<form data-attendees-filters autocomplete="off">
+<label for="door-attendee-folio">Folio de soporte (opcional)</label>
+<input id="door-attendee-folio" name="folio" maxlength="48" spellcheck="false" placeholder="E7-123">
+<label for="door-attendee-state">Estado</label>
+<select id="door-attendee-state" name="status">
+<option value="">Todos</option><option value="issued">Emitida</option>
+<option value="used">Usada</option><option value="revoked">Revocada</option>
+<option value="refunded">Reembolsada</option><option value="unknown">Desconocido</option>
+</select>
+<button type="submit" disabled>Consultar</button>
+</form>
+<output data-attendees-status aria-live="polite">Selecciona un evento para consultar.</output>
+<ul data-attendees-list aria-label="Registros de asistentes"></ul>
+<button type="button" data-attendees-next disabled>Siguiente página</button>
+</section>
+<?php endif; ?>
 </section>

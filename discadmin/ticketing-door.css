@@ -22,3 +22,13 @@
 .door h2{margin:0;font-size:1.2rem}
 .door [hidden]{display:none!important}
 @media(max-width:420px){.door .actions{grid-template-columns:1fr}.door form,.door section{padding:14px}}
+.door [data-door-attendees] p{color:#c6c9cc;text-wrap:pretty}
+.door [data-attendees-filters]{padding:0;border:0;background:transparent;margin:0}
+.door [data-attendees-filters] input::placeholder{color:#c6c9cc;opacity:1}
+.door [data-attendees-filters] button,.door [data-attendees-next]{width:100%;margin-top:12px;background:#283039;border-color:#67727c}
+.door [data-door-attendees] button:disabled{opacity:.55;cursor:not-allowed}
+.door [data-door-attendees] button:not(:disabled):hover{background:#38434c}
+.door [data-attendees-status]{display:block;margin:16px 0 8px;color:#c6c9cc}
+.door [data-attendees-list]{list-style:none;padding:0;margin:0;overflow-wrap:anywhere}
+.door [data-attendees-list] li{border-top:1px solid #424a50;padding:12px 0;line-height:1.5}
+.door [data-attendees-list] strong{display:block;font-variant-numeric:tabular-nums}
