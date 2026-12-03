@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 // @brvtal-ci database
-require_once __DIR__ . '/../../config/ticketing_recovery_consent.php';
+require_once __DIR__ . '/../../config/ticketing_recovery_unsubscribe.php';
 
 function recoveryConsentAssert(bool $ok, string $why): void
 {
@@ -109,11 +109,66 @@ try {
     recoveryConsentAssert(count($ledger()) === 3 && $otherEvent !== $otherBuyer && count($projection()) === 3,
         'independent buyer and event scopes');
     recoveryConsentAssert(!BrvtalRecoveryConsentFixture::revoke($db,2,1,$first), 'wrong buyer');
-    recoveryConsentAssert(BrvtalRecoveryConsentFixture::revoke($db,1,1,$first) && BrvtalRecoveryConsentFixture::read($db,1,1) === null,
+    // #2424: a sealed capability is read-only until explicit withdrawal, and scoped to one generation.
+    $material = random_bytes(32);
+    $wrongMaterial = random_bytes(32);
+    $issue = static fn(int $buyer, int $event, ?string ...$keys): ?string =>
+        BrvtalRecoveryUnsubscribeFixture::issue($db, $buyer, $event, $keys === [] ? $material : $keys[0]);
+    $valid = static fn(string $token, ?string ...$keys): bool =>
+        BrvtalRecoveryUnsubscribeFixture::validate($db, $token, $keys === [] ? $material : $keys[0]);
+    $withdraw = static fn(string $token, ?string ...$keys): bool =>
+        BrvtalRecoveryUnsubscribeFixture::revoke($db, $token, $keys === [] ? $material : $keys[0]);
+    $before = [$ledger(),$projection()];
+    $firstToken = $issue(1,1);
+    $eventToken = $issue(1,2);
+    $buyerToken = $issue(2,1);
+    recoveryConsentAssert(is_string($firstToken) && is_string($eventToken) && is_string($buyerToken)
+        && preg_match('/^ru1\.[A-Za-z0-9_-]{104}$/D', $firstToken) === 1
+        && $firstToken !== $issue(1,1) && $firstToken !== $eventToken && $firstToken !== $buyerToken
+        && $valid($firstToken) && $valid($eventToken) && $valid($buyerToken)
+        && [$ledger(),$projection()] === $before, 'opaque scoped capability, fresh nonce, validation read-only');
+    foreach ([null,'',str_repeat('x',31),str_repeat('x',33),str_repeat("\0",32)] as $invalidKey) {
+        recoveryConsentAssert($issue(1,1,$invalidKey) === null && !$valid($firstToken,$invalidKey)
+            && !$withdraw($firstToken,$invalidKey), 'invalid key fails closed');
+    }
+    recoveryConsentAssert($issue(9,1) === null && $issue(1,9) === null && $issue(3,1) === null
+        && $issue(1,3) === null && !$valid($firstToken,$wrongMaterial) && !$withdraw($firstToken,$wrongMaterial),
+        'no capability for absent grant or invalid buyer/event/key');
+    // Test a different authenticated purpose and a genuinely expired capability, not only malformed bytes.
+    $sealFixture = static function (string $domain, string $expiry, int $generation) use ($material): string {
+        $nonce = random_bytes(12);
+        $tag = '';
+        $cipher = openssl_encrypt(pack('J3',1,1,$generation) . $expiry,'aes-256-gcm',
+            hash_hkdf('sha256',$material,32,$domain),OPENSSL_RAW_DATA,$nonce,$tag,$domain,16);
+        return 'ru1.' . strtr(base64_encode($nonce . $tag . $cipher),'+/','-_');
+    };
+    $wrongPurpose = $sealFixture('brvtal-ticket-entry-secret-v1',$snapshot['expires_at_utc'],$first);
+    $expiredToken = $sealFixture('brvtal-recovery-unsubscribe-v1','2020-01-01 00:00:00.000000',$first);
+    $mismatchedGeneration = $sealFixture('brvtal-recovery-unsubscribe-v1',$snapshot['expires_at_utc'],$otherEvent);
+    $badDate = $sealFixture('brvtal-recovery-unsubscribe-v1',str_repeat("\0",26),$first);
+    $badId = $sealFixture('brvtal-recovery-unsubscribe-v1',$snapshot['expires_at_utc'],0);
+    $tampered = $firstToken;
+    $tampered[40] = $tampered[40] === 'A' ? 'B' : 'A';
+    foreach ([$tampered,substr($firstToken,0,-1),$firstToken . 'A','ru2.' . substr($firstToken,4),
+              $wrongPurpose,$expiredToken,$mismatchedGeneration,$badDate,$badId,str_repeat('A',4096)] as $invalidToken) {
+        recoveryConsentAssert(!$valid($invalidToken) && !$withdraw($invalidToken), 'invalid capability rejected');
+    }
+    putenv('BRVTAL_RECOVERY_CONSENT_FIXTURE=0');
+    recoveryConsentAssert($issue(1,1) === null && !$valid($firstToken) && !$withdraw($firstToken), 'fixture guard off');
+    putenv('BRVTAL_RECOVERY_CONSENT_FIXTURE=1');
+    putenv('BRVTAL_INTEGRATION_TESTS=0');
+    recoveryConsentAssert($issue(1,1) === null && !$valid($firstToken) && !$withdraw($firstToken), 'integration guard off');
+    putenv('BRVTAL_INTEGRATION_TESTS=1');
+    recoveryConsentAssert(BrvtalRecoveryUnsubscribeFixture::issue($server,1,1,$material) === null
+        && !BrvtalRecoveryUnsubscribeFixture::validate($server,$firstToken,$material)
+        && !BrvtalRecoveryUnsubscribeFixture::revoke($server,$firstToken,$material)
+        && [$ledger(),$projection()] === $before, 'wrong database and negative cases leave evidence untouched');
+    recoveryConsentAssert($withdraw($firstToken) && !$valid($firstToken) && $issue(1,1) === null
+        && BrvtalRecoveryConsentFixture::read($db,1,1) === null,
         'withdrawal');
     $withdrawn = $ledger()[0];
     recoveryConsentAssert($withdrawn['revoked_at_utc'] !== null && $withdrawn['active_slot'] === null
-        && BrvtalRecoveryConsentFixture::revoke($db,1,1,$first) && $ledger()[0] === $withdrawn, 'revoke replay');
+        && $withdraw($firstToken) && $ledger()[0] === $withdrawn, 'revoke replay');
     recoveryConsentAssert($grant(1,1,false) === null && $grant(1,1) === null && $ledger()[0] === $withdrawn, 'no implicit reconsent');
     recoveryConsentAssert(BrvtalRecoveryConsentFixture::inactiveGeneration($db,1,1) === $first, 'withdrawn fence');
     $second = $grant(1,1,true,'account',$first);
@@ -121,16 +176,26 @@ try {
         && $grant(1,1,true,'account',$first) === $second && $grant(1,1,true,'account',$second) === null
         && !BrvtalRecoveryConsentFixture::revoke($db,1,1,$first)
         && (int)BrvtalRecoveryConsentFixture::read($db,1,1)['id'] === $second, 'new generation survives stale revoke');
+    $before = [$ledger(),$projection()];
+    recoveryConsentAssert(!$valid($firstToken) && !$withdraw($firstToken) && $valid($eventToken) && $valid($buyerToken)
+        && [$ledger(),$projection()] === $before, 'stale token cannot revoke reconsent or other scope');
+    $secondToken = $issue(1,1);
+    recoveryConsentAssert(is_string($secondToken) && $valid($secondToken), 'new grant gets own capability');
 
     // Move both fixture copies into the past, then retire the slot without forging withdrawal.
     foreach (['ticket_recovery_consent_grants','ticket_recovery_consents'] as $table) {
         $db->exec("UPDATE $table SET consented_at_utc='2020-01-01',expires_at_utc='2020-01-31'
             WHERE buyer_id=1 AND event_id=2");
     }
-    recoveryConsentAssert(BrvtalRecoveryConsentFixture::read($db,1,2) === null, 'expired evidence never authorizes');
+    $before = [$ledger(),$projection()];
+    recoveryConsentAssert(BrvtalRecoveryConsentFixture::read($db,1,2) === null && !$valid($eventToken)
+        && $issue(1,2) === null && [$ledger(),$projection()] === $before, 'expired evidence never authorizes');
     recoveryConsentAssert($grant(1,2) === null && BrvtalRecoveryConsentFixture::inactiveGeneration($db,1,2) === $otherEvent,
         'expired replay cannot reconsent');
     $replacement = $grant(1,2,true,'checkout',$otherEvent);
+    $before = [$ledger(),$projection()];
+    recoveryConsentAssert(!$withdraw($eventToken) && !$valid($eventToken) && [$ledger(),$projection()] === $before,
+        'expired token cannot revoke replacement');
     $expired = $ledger()[1];
     recoveryConsentAssert($replacement > $otherEvent && $expired['active_slot'] === null
         && $expired['revoked_at_utc'] === null && (int)BrvtalRecoveryConsentFixture::read($db,2,1)['id'] === $otherBuyer,
@@ -172,7 +237,7 @@ try {
     }
     $db->exec("UPDATE events SET status='cancelled' WHERE id=1");
     recoveryConsentAssert($grant(1,1) === null && BrvtalRecoveryConsentFixture::read($db,1,1) === null
-        && BrvtalRecoveryConsentFixture::revoke($db,1,1,$second), 'cancelled event still permits withdrawal');
+        && !$valid($secondToken) && $withdraw($secondToken) && $withdraw($secondToken), 'cancelled event still permits withdrawal');
     $db->exec("UPDATE ticket_buyers SET status='blocked' WHERE id=2");
     recoveryConsentAssert(BrvtalRecoveryConsentFixture::read($db,2,1) === null
         && !BrvtalRecoveryConsentFixture::revoke($db,2,1,$otherBuyer), 'buyer revalidation');
