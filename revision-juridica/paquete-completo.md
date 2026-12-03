@@ -54,6 +54,7 @@ Estado: `documented_not_legally_approved` (sin aprobación jurídica).
 | staff_identity | identification | staff_id, name, role, status | staff_administration | review_required | review_required | ninguno_declarado | staff_account_lifecycle |
 | ticket_buyer_account | contact | public_id, email, full_name, email_verified_at, consent_version, consent_recorded_at, status, created_at, updated_at | ticket_buyer_account | review_required | review_required | ninguno_declarado | review_required |
 | ticket_buyer_authentication | authentication | password_hash, security_epoch, token_hash, purpose, expires_at_utc, consumed_at_utc, revoked_at_utc, session_hash, issued_epoch | ticket_buyer_authentication | review_required | review_required | ninguno_declarado | review_required |
+| ticket_event_notice_authorization | contact | notice_id, event_id, cause, decision_declared_at_utc, revision, created_by_admin_id, created_at_utc, template_scope, template_key, template_id, template_version_id, template_first_published_at_utc, audience_hmac, audience_hmac_version, audience_count, policy_version, confirmed, confirmed_by_admin_id, confirmed_at_utc, cancelled_by_admin_id, cancelled_at_utc, buyer_id, witness_order_id, recipient_hmac, intent_state, outbox_id | event_incident_notice_revision_and_recipient_authorization | review_required | review_required | ninguno_declarado | review_required |
 | ticket_mail_delivery | contact | message_key, payload_hash, related_ref, recipient_email, subject, body_text, state, attempts, first_attempt_at, next_attempt_at, locked_until, provider_message_id, last_error_code, accepted_at, created_at, updated_at | ticket_transactional_email_delivery | review_required | review_required | resend | review_required |
 | ticket_order_payment | financial | buyer_id, event_id, public_id, checkout_key_hash, status, total_cop, ticket_type_id, ticket_name_snapshot, quantity, unit_price_cop, subtotal_cop, provider, provider_reference, provider_transaction_id, gross_amount_cop, fee_amount_cop, fee_vat_cop, withheld_amount_cop, net_amount_cop, created_at_utc, updated_at_utc, payment_reference, note_text | ticket_order_payment_reconciliation | review_required | review_required | ninguno_declarado | review_required |
 | ticket_recovery_consent_grant | contact | id, buyer_id, event_id, policy_version, origin, consented_at_utc, expires_at_utc, revoked_at_utc, active_slot | event_scoped_recovery_consent_generation_history | review_required | review_required | ninguno_declarado | review_required |
@@ -145,6 +146,7 @@ El canal debe contemplar solicitudes de acceso, rectificación/corrección, actu
 | staff_identity | identification | staff_id, name, role, status | staff_administration | review_required | review_required | ninguno_declarado | staff_account_lifecycle |
 | ticket_buyer_account | contact | public_id, email, full_name, email_verified_at, consent_version, consent_recorded_at, status, created_at, updated_at | ticket_buyer_account | review_required | review_required | ninguno_declarado | review_required |
 | ticket_buyer_authentication | authentication | password_hash, security_epoch, token_hash, purpose, expires_at_utc, consumed_at_utc, revoked_at_utc, session_hash, issued_epoch | ticket_buyer_authentication | review_required | review_required | ninguno_declarado | review_required |
+| ticket_event_notice_authorization | contact | notice_id, event_id, cause, decision_declared_at_utc, revision, created_by_admin_id, created_at_utc, template_scope, template_key, template_id, template_version_id, template_first_published_at_utc, audience_hmac, audience_hmac_version, audience_count, policy_version, confirmed, confirmed_by_admin_id, confirmed_at_utc, cancelled_by_admin_id, cancelled_at_utc, buyer_id, witness_order_id, recipient_hmac, intent_state, outbox_id | event_incident_notice_revision_and_recipient_authorization | review_required | review_required | ninguno_declarado | review_required |
 | ticket_mail_delivery | contact | message_key, payload_hash, related_ref, recipient_email, subject, body_text, state, attempts, first_attempt_at, next_attempt_at, locked_until, provider_message_id, last_error_code, accepted_at, created_at, updated_at | ticket_transactional_email_delivery | review_required | review_required | resend | review_required |
 | ticket_order_payment | financial | buyer_id, event_id, public_id, checkout_key_hash, status, total_cop, ticket_type_id, ticket_name_snapshot, quantity, unit_price_cop, subtotal_cop, provider, provider_reference, provider_transaction_id, gross_amount_cop, fee_amount_cop, fee_vat_cop, withheld_amount_cop, net_amount_cop, created_at_utc, updated_at_utc, payment_reference, note_text | ticket_order_payment_reconciliation | review_required | review_required | ninguno_declarado | review_required |
 | ticket_recovery_consent_grant | contact | id, buyer_id, event_id, policy_version, origin, consented_at_utc, expires_at_utc, revoked_at_utc, active_slot | event_scoped_recovery_consent_generation_history | review_required | review_required | ninguno_declarado | review_required |
@@ -456,6 +458,16 @@ Producto: `pl0n3r/brvtal`
 - Proveedores: ninguno_declarado
 - Retención: `review_required`
 
+## ticket_event_notice_authorization
+
+- Categoría: `contact`
+- Campos de software: `notice_id`, `event_id`, `cause`, `decision_declared_at_utc`, `revision`, `created_by_admin_id`, `created_at_utc`, `template_scope`, `template_key`, `template_id`, `template_version_id`, `template_first_published_at_utc`, `audience_hmac`, `audience_hmac_version`, `audience_count`, `policy_version`, `confirmed`, `confirmed_by_admin_id`, `confirmed_at_utc`, `cancelled_by_admin_id`, `cancelled_at_utc`, `buyer_id`, `witness_order_id`, `recipient_hmac`, `intent_state`, `outbox_id`
+- Finalidad: `event_incident_notice_revision_and_recipient_authorization`
+- Base documentada: `review_required` (revisión jurídica requerida)
+- Consentimiento: `review_required`
+- Proveedores: ninguno_declarado
+- Retención: `review_required`
+
 ## ticket_mail_delivery
 
 - Categoría: `contact`
@@ -548,6 +560,7 @@ Producto: `pl0n3r/brvtal`
 | staff_identity | identification | staff_account_lifecycle | review_required |
 | ticket_buyer_account | contact | review_required | review_required |
 | ticket_buyer_authentication | authentication | review_required | review_required |
+| ticket_event_notice_authorization | contact | review_required | review_required |
 | ticket_mail_delivery | contact | review_required | review_required |
 | ticket_order_payment | financial | review_required | review_required |
 | ticket_recovery_consent_grant | contact | review_required | review_required |

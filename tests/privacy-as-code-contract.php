@@ -86,6 +86,7 @@ $expectedIds = [
     'staff_identity',
     'ticket_buyer_account',
     'ticket_buyer_authentication',
+    'ticket_event_notice_authorization',
     'ticket_mail_delivery',
     'ticket_order_payment',
     'ticket_recovery_consent_grant',
@@ -175,6 +176,16 @@ privacy_expect(
         && $buyerAuth['retention'] === 'review_required',
     'buyer auth map must document hash-only credentials and pending retention'
 );
+$noticeAuthorization = privacy_treatment($data, 'ticket_event_notice_authorization');
+privacy_expect($noticeAuthorization['category']==='contact' && $noticeAuthorization['fields']===[
+        'notice_id','event_id','cause','decision_declared_at_utc','revision','created_by_admin_id',
+        'created_at_utc','template_scope','template_key','template_id','template_version_id','template_first_published_at_utc',
+        'audience_hmac','audience_hmac_version','audience_count','policy_version','confirmed','confirmed_by_admin_id',
+        'confirmed_at_utc','cancelled_by_admin_id','cancelled_at_utc','buyer_id','witness_order_id','recipient_hmac',
+        'intent_state','outbox_id',
+    ] && $noticeAuthorization['purpose']==='event_incident_notice_revision_and_recipient_authorization'
+    && $noticeAuthorization['providers']===[] && $noticeAuthorization['retention']==='review_required',
+    'notice authorization is hash-only, scoped to a revision and not legally activated');
 $ticketMail = privacy_treatment($data, 'ticket_mail_delivery');
 privacy_expect(
     $ticketMail['category'] === 'contact'
