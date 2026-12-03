@@ -48,6 +48,8 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
+    # Rotate this immutable pin together with tests/test_factory_labels_permissions.py.
+    # Keep the PR-only permission boundary and the general v1 callers unchanged.
     uses: pl0n3r/factory/.github/workflows/etiquetas-pr.yml@a2a2350b8ce686fda5aa06f49cd0e9accaa9ed98
     with:
       mode: validate

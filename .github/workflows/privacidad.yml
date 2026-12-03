@@ -9,6 +9,9 @@ permissions:
 
 jobs:
   privacy:
+    # Rotate this pin and kit_ref together with the exact-SHA privacy contracts
+    # in tests/privacy-as-code-contract.php, test_privacy_workflow_adoption.py
+    # and test_ci_dependency_pins.py; never accept a uses-only bump.
     uses: pl0n3r/factory/.github/workflows/privacidad.yml@64e30344a1cd56e6d849552fd46ef13d2d0ecd24
     with:
       kit_ref: 64e30344a1cd56e6d849552fd46ef13d2d0ecd24
