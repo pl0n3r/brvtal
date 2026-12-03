@@ -43,14 +43,14 @@ memories_assert(str_contains($integrity, 'brvtal_media_memory_usage'), 'Media de
 
 memories_assert(str_contains($adminFragment, 'data-admin-module="memories"'), 'Memories must render as a DISCADMIN workspace module');
 memories_assert(str_contains($adminFragment, 'data-memories-add'), 'Memories workspace needs an ADD MEMORY action');
-memories_assert(str_contains($adminJs, "text:'MEMORIES'"), 'Memories must be reachable from the admin navigation');
+memories_assert(str_contains($adminJs, "text:'MEMORIAS'"), 'Memories must be reachable from the admin navigation');
 memories_assert(str_contains($adminJs, "url.searchParams.set('module','media')"), 'Memories must remain inside the canonical MEDIA route family');
 memories_assert(str_contains($adminJs, "url.searchParams.set('view','memories')"), 'Memories deep link must preserve the same shell');
 memories_assert(str_contains($adminJs, "api('available')"), 'ADD MEMORY must select from existing Media Library assets');
 memories_assert(!str_contains($adminJs, 'FormData('), 'Memories curation must not introduce a second upload path');
 memories_assert(!str_contains($adminJs, '.innerHTML'), 'admin Memories must not inject API data through innerHTML');
 memories_assert(str_contains($adminJs, 'replaceChildren'), 'admin Memories should render through DOM nodes');
-memories_assert(str_contains($adminJs, "type === 'audio' ? 'AUDIO SIGNAL' : 'MEDIA UNAVAILABLE'"), 'admin preview must distinguish unavailable non-audio media from audio assets');
+memories_assert(str_contains($adminJs, "type === 'audio' ? 'AUDIO' : 'ARCHIVO NO DISPONIBLE'"), 'admin preview must distinguish unavailable non-audio media from audio assets');
 
 memories_assert(str_contains($publicJs, 'event.detail?.memories'), 'Home Memories must consume the curated API collection');
 memories_assert(!str_contains($publicJs, 'event.detail?.media || []'), 'Home Memories must not fall back to the full Media Library collection');

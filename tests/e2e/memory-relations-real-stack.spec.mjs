@@ -83,7 +83,7 @@ test('E2E admin relates a curated Memory and the public boundary exposes the exp
     expect(memoryId).toBeGreaterThan(0);
 
     await page.goto(`${baseUrl}/discadmin/?module=media&view=memories`, {waitUntil:'domcontentloaded'});
-    await expect(page.getByRole('heading',{name:'MEMORIES',level:2})).toBeVisible({timeout:10_000});
+    await expect(page.getByRole('heading',{name:'MEMORIAS',level:2})).toBeVisible({timeout:10_000});
     const card = page.locator(`[data-memory-id="${memoryId}"]`);
     await expect(card).toBeVisible();
     await card.locator('.memory-relations-details > summary').click();
@@ -96,7 +96,7 @@ test('E2E admin relates a curated Memory and the public boundary exposes the exp
       && response.url().includes('/api/memories.php')
       && response.url().includes(`id=${memoryId}`)
     );
-    await card.getByRole('button',{name:'SAVE'}).click();
+    await card.getByRole('button',{name:'GUARDAR'}).click();
     const saveResponse = await saveResponsePromise;
     expect(saveResponse.ok()).toBeTruthy();
 
