@@ -47,6 +47,7 @@ async function mount(page,{width=1440,role='owner',data=preview(),deep=false}={}
   for(const script of ['admin-unsaved-changes','content-core','event-workflow'])await page.addScriptTag({url:origin+'/discadmin/'+script+'.js?v=2096'});
   await page.evaluate(()=>window.BRVTALContentCore.mount(document.querySelector('[data-admin-module="content-core"]')));
   await expect(page.locator('#eventsTable')).toContainText('Noche 42');
+  await expect(page.locator('.event-advanced > summary')).toHaveCount(1);
   return {writes,reads,state,eventWrites};
 }
 async function open(page,id=42){

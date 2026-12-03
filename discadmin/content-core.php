@@ -167,7 +167,7 @@ brvtal_admin_require();
       <output id="e_share_feedback" role="status" aria-live="polite"></output>
     </div>
   </div>
-  <details class="event-advanced" data-event-notices>
+  <details class="event-insights-details" data-event-notices>
     <summary>Comunicados del evento</summary>
     <div data-notice-body style="margin-top:14px;overflow-wrap:anywhere" aria-label="Comunicados del evento">
       <p role="status" data-notice-status>Guarda el evento para consultar su expediente.</p>

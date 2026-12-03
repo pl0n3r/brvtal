@@ -67,7 +67,7 @@ export function mount(panel,{event,csrf,modal}){
       ['Destinatarios en revisión',count(counts?.review_recipients)],['Pedidos sin identidad',count(counts?.orders_without_identity)],
       ['Pedidos examinados',count(counts?.orders_examined)]]));
     const details=node('details');
-    details.className='event-advanced';
+    details.className='event-insights-details';
     details.append(node('summary','Desglose de audiencia'),facts('Grupos (pueden coincidir)',Object.entries(groups).map(([key,label])=>[label,count(counts?.groups?.[key])])));
     content.append(details);
     if(typeof data.common?.subject==='string'&&typeof data.common?.text==='string'){
@@ -110,7 +110,7 @@ export function mount(panel,{event,csrf,modal}){
             ['Destinatarios',count(progress.recipient_count)],['Intentos',count(progress.attempt_count)],
             ['Estado local',tally(progress.recipients,'local',progress.recipient_count)],['Estado del proveedor',tally(progress.recipients,'provider',progress.recipient_count)],
             ['Aceptados por proveedor',count(progress.counts?.accepted)],['Entregados',count(progress.counts?.delivered)]]));
-          const breakdown=node('details',undefined,'event-advanced');
+          const breakdown=node('details',undefined,'event-insights-details');
           breakdown.append(node('summary','Desglose de estados'),facts('Estados exclusivos por destinatario',Object.entries(delivery).map(([key,label])=>[label,count(progress.counts?.[key])])));
           content.append(breakdown);
         }catch{
