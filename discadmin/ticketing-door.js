@@ -74,6 +74,105 @@ function auditInstant(raw) {
   const [, y, mo, d, h, mi, se] = match.map(Number);
   return new Date(Date.UTC(y, mo - 1, d, h, mi, se));
 }
+function mountAttendees(root, event) {
+  const panel = root.querySelector('[data-door-attendees]');
+  if (!panel) return () => {};
+  const form = panel.querySelector('form'), folio = form.elements.folio, status = form.elements.status;
+  const output = panel.querySelector('[data-attendees-status]');
+  const list = panel.querySelector('[data-attendees-list]');
+  const next = panel.querySelector('[data-attendees-next]');
+  const search = form.querySelector('button');
+  const life = new AbortController(), options = {signal: life.signal};
+  const states = {issued:'Emitida', used:'Usada', revoked:'Revocada', refunded:'Reembolsada', unknown:'Desconocido'};
+  const kinds = {purchase:'Compra', courtesy:'Cortesía', unknown:'Desconocido'};
+  const label = (values, value) => typeof value === 'string' && Object.hasOwn(values, value)
+    ? values[value] : 'Desconocido';
+  const scoped = (value, id) => typeof value === 'string' && value.length <= 48
+    && /^E[1-9][0-9]*-[1-9][0-9]*$/.test(value) && value.startsWith('E' + id + '-');
+  let generation = 0, controller = null, cursor = null;
+  function clear(message) {
+    generation++;
+    controller?.abort();
+    controller = null;
+    cursor = null;
+    list.replaceChildren();
+    next.disabled = true;
+    search.disabled = !event.value;
+    output.textContent = message;
+  }
+  async function load(after = null) {
+    const id = event.value;
+    clear(id ? 'Consultando asistentes…' : 'Selecciona un evento para consultar.');
+    if (!id) return;
+    const filter = folio.value.trim();
+    if (filter && !scoped(filter, id)) {
+      output.textContent = 'Introduce un folio del evento seleccionado (por ejemplo E' + id + '-123).';
+      return;
+    }
+    const query = new URLSearchParams({event_id:id, limit:'20'});
+    if (filter) query.set('folio', filter);
+    if (status.value) query.set('status', status.value);
+    if (after && !filter) query.set('cursor', after);
+    const request = ++generation;
+    const abort = new AbortController();
+    controller = abort;
+    const timer = setTimeout(() => abort.abort(), 8000);
+    search.disabled = true;
+    try {
+      const response = await fetch('/api/ticketing/admin-attendees.php?' + query, {
+        method:'GET', credentials:'same-origin', cache:'no-store', signal:abort.signal
+      });
+      if (request !== generation) return;
+      if (!response.ok) {
+        output.textContent = ({403:'Sin permiso para consultar asistentes.', 429:'Límite de consultas alcanzado. Intenta más tarde.',
+          422:'Filtros no válidos. Revisa el folio o el estado.'})[response.status] || 'No se pudo consultar. Intenta de nuevo.';
+        return;
+      }
+      const result = await response.json(), data = result?.data;
+      if (request !== generation) return;
+      if (result?.ok !== true || result.read_only !== true || !Array.isArray(data?.rows)
+        || data.rows.length > 20 || typeof data.has_more !== 'boolean'
+        || (!data.has_more && data.next_cursor !== null)
+        || (data.has_more && (filter || !scoped(data.next_cursor, id)
+          || (after && BigInt(data.next_cursor.split('-')[1]) >= BigInt(after.split('-')[1]))))
+        || data.rows.some(row => !scoped(row?.folio, id))) throw new Error('Invalid attendee page');
+      for (const row of data.rows) {
+        const item = document.createElement('li');
+        const ref = document.createElement('strong');
+        ref.textContent = row.folio;
+        const type = Number.isSafeInteger(row.ticket_type_id) && row.ticket_type_id > 0 ? row.ticket_type_id : 'No disponible';
+        item.append(ref, document.createTextNode('Tipo ID: ' + type + ' · Origen: ' + label(kinds, row.kind)
+          + ' · Estado: ' + label(states, row.status)));
+        list.append(item);
+      }
+      cursor = data.has_more ? data.next_cursor : null;
+      next.disabled = !cursor;
+      output.textContent = data.rows.length ? data.rows.length + ' registro(s) en esta página.'
+        : cursor ? 'Sin coincidencias en esta página. Puedes consultar la siguiente.' : 'Sin coincidencias.';
+    } catch {
+      if (request === generation) {
+        list.replaceChildren();
+        output.textContent = 'No se pudo consultar. Intenta de nuevo.';
+      }
+    } finally {
+      clearTimeout(timer);
+      if (request === generation) search.disabled = false;
+    }
+  }
+  function reset() {
+    form.reset();
+    void load();
+  }
+  event.addEventListener('change', reset, options);
+  form.addEventListener('input', () => clear('Filtros modificados. Pulsa Consultar.'), options);
+  form.addEventListener('submit', e => { e.preventDefault(); void load(); }, options);
+  next.addEventListener('click', () => { if (cursor) void load(cursor); }, options);
+  window.addEventListener('pagehide', () => clear('Consulta cerrada.'), options);
+  window.addEventListener('pageshow', e => { if (e.persisted) reset(); }, options);
+  reset();
+  return () => { clear('Consulta cerrada.'); life.abort(); };
+}
+
 export function mount(root) {
   if (!root || root.dataset.doorMounted === 'true') return () => {};
   root.dataset.doorMounted = 'true';
@@ -426,6 +525,7 @@ export function mount(root) {
   window.addEventListener('pagehide', onPageHide);
   updateWindow();
   restoreAttempt();
+  const disposeAttendees = mountAttendees(root, event);
   if (attempt) void refresh();
   return () => {
     if (closed) return;
@@ -434,6 +534,7 @@ export function mount(root) {
     generation++;
     stopCamera();
     window.removeEventListener('pagehide', onPageHide);
+    disposeAttendees();
     receiptButton.remove();
     delete root.dataset.doorMounted;
   };

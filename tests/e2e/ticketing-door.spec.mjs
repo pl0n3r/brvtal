@@ -446,3 +446,125 @@ for (const width of [390,1440]) {
     await expect(page.locator('#door-qr')).toBeDisabled();
     await expect(result).not.toHaveAttribute('data-state','allow');
   });
+
+// Render the actual checked-out PHP fragment with synthetic event options and the
+// guard's two outcomes; never recreate the before/after markup in the spec.
+function attendeeDocument(source, style, enabled) {
+  let markup = source.slice(source.indexOf('<section class="door"'), source.lastIndexOf('</section>') + 10);
+  markup = markup.replace("<?= htmlspecialchars($csrf, ENT_QUOTES, 'UTF-8') ?>", 'synthetic-csrf')
+    .replace(/<\?php foreach \(\$events as \$event\): \?>[\s\S]*?<\?php endforeach; \?>/,
+      '<option value="7">Evento A</option><option value="9">Evento B</option>')
+    .replace(/<\?php if \(\$attendeesFixture\): \?>([\s\S]*?)<\?php endif; \?>/, (_, content) => enabled ? content : '');
+  expect(markup).not.toContain('<?');
+  return '<!doctype html><html lang="es"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<style>body{margin:8px;background:#07090b}' + style + '</style>' + markup
+    + '<script type="module">import {mount} from "/discadmin/ticketing-door.js";mount(document.querySelector("[data-door]"));</script></html>';
+}
+function attendeePage(route, rows, next = null) {
+  return route.fulfill({json:{ok:true, read_only:true,data:{rows,has_more:next !== null,next_cursor:next}}});
+}
+const attendeeFixture = (id, n, status = 'issued', kind = 'purchase') =>
+  ({folio:'E'+id+'-'+n,ticket_type_id:2,status,kind,email:'private@example.test',qr:'SYNTHETIC_PRIVATE_QR'});
+for (const width of [390,1440]) {
+  test('#2421 consulta histórica, guard, filtros y paginación a '+width+'px', async ({page}) => {
+    await page.setViewportSize({width,height:900});
+    await page.context().addCookies([{name:'BRVTAL_ADMIN',value:'synthetic',url:'https://www.brvtal.com.co'}]);
+    const requests = [];
+    let error = 0, writes = 0;
+    await page.route('**/api/ticketing/admin-attendees.php?*', async route => {
+      const q = Object.fromEntries(new URL(route.request().url()).searchParams);
+      requests.push({q,method:route.request().method(),cookie:(await route.request().allHeaders()).cookie});
+      if (error) return route.fulfill({status:error,json:{ok:false}});
+      if (q.cursor === 'E7-40') return attendeePage(route, [], 'E7-39');
+      if (q.cursor === 'E7-39') return attendeePage(route,[attendeeFixture(7,38,'used','courtesy')]);
+      if (q.folio) return attendeePage(route,[attendeeFixture(7,42,'unknown','unknown')]);
+      if (q.status) return attendeePage(route,[{...attendeeFixture(7,22,'unexpected','unexpected'),ticket_type_id:null}]);
+      return attendeePage(route,[attendeeFixture(q.event_id,42),attendeeFixture(q.event_id,41,'revoked','courtesy')],'E'+q.event_id+'-40');
+    });
+    const scan = route => { writes++; return route.fulfill({status:500,json:{ok:false}}); };
+    const base = process.env.BRVTAL_DOOR_VISUAL_BASE_DIR, evidence = process.env.BRVTAL_DOOR_VISUAL_EVIDENCE;
+    if (base && evidence) {
+      const beforePhp=readFileSync(base+'/discadmin/ticketing-door.php','utf8');
+      const beforeJs=readFileSync(base+'/discadmin/ticketing-door.js','utf8');
+      const beforeCss=readFileSync(base+'/discadmin/ticketing-door.css','utf8');
+      await setup(page,scan,beforeJs,jsqrRoute,attendeeDocument(beforePhp,beforeCss,false));
+      await page.screenshot({path:evidence+'/door-2421-before-'+width+'.png',fullPage:true});
+    }
+    expect(php).toContain("brvtalAttendeesFixture($config['db']['name'] ?? null)");
+    expect(php).toContain("brvtalAttendeesFixture($pdo->query('SELECT DATABASE()')->fetchColumn())");
+    await setup(page,scan,script,jsqrRoute,attendeeDocument(php,css,false));
+    await expect(page.locator('[data-door-attendees]')).toHaveCount(0);
+    expect(requests).toHaveLength(0);
+    await setup(page,scan,script,jsqrRoute,attendeeDocument(php,css,true));
+    const panel=page.locator('[data-door-attendees]'), rows=panel.locator('li'), feedback=panel.locator('[data-attendees-status]');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.first()).toContainText('E7-42');
+    await expect(rows.first()).toContainText('Tipo ID: 2 · Origen: Compra · Estado: Emitida');
+    await expect(rows.last()).toContainText('Cortesía · Estado: Revocada');
+    await expect(panel).toContainText('no autoriza el ingreso');
+    await expect(panel).not.toContainText('private@example.test');
+    await expect(panel).not.toContainText('SYNTHETIC_PRIVATE_QR');
+    expect(requests[0].q).toEqual({event_id:'7',limit:'20'});
+    expect(requests[0].cookie).toContain('BRVTAL_ADMIN=synthetic');
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+    if (base && evidence) await page.screenshot({path:evidence+'/door-2421-after-'+width+'.png',fullPage:true});
+    const next=panel.getByRole('button',{name:'Siguiente página'});
+    await next.focus(); await next.press('Enter');
+    await expect(feedback).toContainText('Sin coincidencias en esta página');
+    await expect(rows).toHaveCount(0); await expect(next).toBeEnabled();
+    expect(requests.at(-1).q.cursor).toBe('E7-40');
+    await next.click(); await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText('Cortesía · Estado: Usada'); await expect(next).toBeDisabled();
+    const filter=panel.getByLabel('Estado',{exact:true});
+    await filter.selectOption('unknown'); await expect(rows).toHaveCount(0);
+    await panel.getByRole('button',{name:'Consultar',exact:true}).click();
+    await expect(rows.first()).toContainText('Tipo ID: No disponible · Origen: Desconocido · Estado: Desconocido');
+    expect(requests.at(-1).q).toEqual({event_id:'7',limit:'20',status:'unknown'});
+    const folio=panel.getByLabel('Folio de soporte (opcional)');
+    await folio.fill('E7-42'); await folio.press('Enter');
+    await expect(rows.first()).toContainText('E7-42');
+    expect(requests.at(-1).q).toEqual({event_id:'7',limit:'20',folio:'E7-42',status:'unknown'});
+    for (const [code,message] of [[403,'Sin permiso'],[429,'Límite de consultas'],[503,'No se pudo consultar']]) {
+      error=code;
+      await panel.getByRole('button',{name:'Consultar',exact:true}).click();
+      await expect(feedback).toContainText(message); await expect(rows).toHaveCount(0);
+      await expect(next).toBeDisabled();
+    }
+    error=0; await page.locator('[data-door-event]').selectOption('9');
+    await expect(rows.first()).toContainText('E9-42');
+    expect(requests.at(-1).q).toEqual({event_id:'9',limit:'20'});
+    expect(requests.every(r=>r.method==='GET')).toBe(true);
+    expect(writes).toBe(0);
+    expect(await page.evaluate(()=>JSON.stringify({...sessionStorage,...localStorage}))).not.toContain('E7-42');
+    await expect(page.locator('[data-door-result]')).not.toHaveAttribute('data-state','allow');
+  });
+}
+test('#2421 descarta respuesta de evento anterior incluso si la red ignora abort', async ({page}) => {
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    window.fetch = (url, init) => String(url).includes('/api/ticketing/admin-attendees.php')
+      ? real(url,{...init,signal:undefined}) : real(url,init);
+  });
+  let release, started;
+  const hold = new Promise(resolve=>{release=resolve;});
+  const requested = new Promise(resolve=>{started=resolve;});
+  await page.route('**/api/ticketing/admin-attendees.php?*', async route => {
+    const id=new URL(route.request().url()).searchParams.get('event_id');
+    if (id==='9') {started(); await hold;}
+    return attendeePage(route,[attendeeFixture(id,99)]);
+  });
+  await setup(page,route=>route.fulfill({status:500,json:{ok:false}}),script,jsqrRoute,attendeeDocument(php,css,true));
+  const rows=page.locator('[data-attendees-list] li');
+  await expect(rows.first()).toContainText('E7-99');
+  const event=page.locator('[data-door-event]');
+  try {
+    await event.selectOption('9'); await requested;
+    await expect(rows).toHaveCount(0);
+    await event.selectOption('7'); await expect(rows.first()).toContainText('E7-99');
+    const returned=page.waitForResponse(r=>r.url().includes('admin-attendees.php?event_id=9'));
+    release(); await returned;
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    await expect(rows.first()).toContainText('E7-99');
+    await expect(rows).toHaveCount(1);
+  } finally {release();}
+});
