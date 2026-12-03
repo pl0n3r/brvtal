@@ -1,6 +1,5 @@
 <?php
 declare(strict_types=1);
-// @brvtal-ci database
 require_once __DIR__.'/../../config/ticketing_admin_courtesy.php';
 require_once __DIR__.'/../../config/ticketing_inventory.php';
 function courtesyReadAssert(bool $ok, string $why): void {
@@ -257,4 +256,3 @@ try {
     $root->exec('DROP DATABASE IF EXISTS '.$name);
 }
 echo "BRVTAL courtesy admin read MariaDB PASS.\n";
-echo "BRVTAL_MARKED_DATABASE_PASS: ticketing-admin-courtesy.php\n";
