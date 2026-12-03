@@ -842,6 +842,27 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Run mandatory isolated event notice real stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$(mktemp)"
+          trap 'rm -f "$receipt"' EXIT
+          bash tests/e2e/run-event-notices-real-stack.sh | tee "$receipt"
+          grep -Fxq 'NOTICE_STACK_RECEIPT: isolated real event notice lifecycle verified' "$receipt"
+
+      - name: Upload event notice synthetic screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: event-notices-2097-real-stack
+          path: |
+            artifacts/notices-2097/draft-390.png
+            artifacts/notices-2097/draft-1440.png
+            artifacts/notices-2097/delivered-390.png
+            artifacts/notices-2097/delivered-1440.png
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Verify buyer login and reset over real HTTP with disposable MariaDB
         env:
           BRVTAL_INTEGRATION_TESTS: '1'
