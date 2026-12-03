@@ -58,10 +58,19 @@ try {
         exit;
     }
     $active=brvtal_public_event_statuses()['active'];
-    $eventsQ=$pdo->prepare('SELECT id, title FROM events WHERE status IN ('
+    $eventsQ=$pdo->prepare('SELECT id, title, event_date FROM events WHERE status IN ('
         .implode(',',array_fill(0,count($active),'?')).') ORDER BY event_date DESC, id DESC LIMIT 100');
     $eventsQ->execute($active);
     $events=$eventsQ->fetchAll(PDO::FETCH_ASSOC);
+    // event_date is Bogotá wall time; the door opens at that instant (see
+    // brvtalTicketCheckinEventEligible). Only used to explain a rejection.
+    $doorTz=new DateTimeZone('America/Bogota');
+    foreach ($events as &$row) {
+        $raw=trim((string)($row['event_date']??''));
+        $start=DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $raw, $doorTz);
+        $row['opens']=$start&&$start->format('Y-m-d H:i:s')===$raw ? $start->format(DATE_ATOM) : '';
+    }
+    unset($row);
 } catch (Throwable) {
     http_response_code(503);
     header('Content-Type: text/plain; charset=utf-8');
@@ -78,8 +87,9 @@ $csrf=brvtal_admin_csrf_token();
 <select id="door-event" data-door-event required>
 <option value="">Selecciona un evento publicado</option>
 <?php foreach ($events as $event): ?>
-<option value="<?= (int)$event['id'] ?>"><?= htmlspecialchars((string)$event['title'], ENT_QUOTES, 'UTF-8') ?></option>
+<option value="<?= (int)$event['id'] ?>" data-door-opens="<?= htmlspecialchars($event['opens'], ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars((string)$event['title'], ENT_QUOTES, 'UTF-8') ?></option>
 <?php endforeach; ?></select>
+<p data-door-window hidden></p>
 <label for="door-qr">Código QR de entrada</label>
 <input id="door-qr" name="qr" maxlength="256" autocomplete="off" autocapitalize="off"
  spellcheck="false" placeholder="Escanea o pega el código" required>

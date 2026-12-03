@@ -51,6 +51,29 @@ async function createQrReader(video) {
     return code && typeof code.data === 'string' && code.data !== '' ? code.data : null;
   };
 }
+const doorTimeZone = 'America/Bogota';
+const openingDay = new Intl.DateTimeFormat('es-CO', {timeZone: doorTimeZone,
+  weekday: 'long', day: 'numeric', month: 'long'});
+const openingTime = new Intl.DateTimeFormat('es-CO', {timeZone: doorTimeZone, hour: 'numeric', minute: '2-digit'});
+const opening = instant => openingDay.format(instant).replace(',', '') + ' a las ' + openingTime.format(instant);
+const auditFormat = new Intl.DateTimeFormat('es-CO', {timeZone: doorTimeZone,
+  day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', second: '2-digit'});
+const auditReasons = {
+  already_used: 'entrada ya usada',
+  entry_revoked: 'entrada anulada o reembolsada',
+  credential_revoked: 'código anterior o revocado',
+  wrong_event: 'entrada de otro evento',
+  malformed_qr: 'código QR inválido',
+  unknown_credential: 'código no reconocido',
+  event_closed: 'evento cerrado',
+  payment_unverified: 'pago sin verificar'
+};
+function auditInstant(raw) {
+  const match = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.\d+)? UTC$/.exec(String(raw));
+  if (!match) return null;
+  const [, y, mo, d, h, mi, se] = match.map(Number);
+  return new Date(Date.UTC(y, mo - 1, d, h, mi, se));
+}
 export function mount(root) {
   if (!root || root.dataset.doorMounted === 'true') return () => {};
   root.dataset.doorMounted = 'true';
@@ -64,6 +87,8 @@ export function mount(root) {
   const stopButton = root.querySelector('[data-door-stop]');
   const cameraStatus = root.querySelector('[data-door-camera-status]');
   const video = root.querySelector('[data-door-video]');
+  const windowNote = root.querySelector('[data-door-window]');
+  const idleCameraText = cameraStatus.textContent.trim() || 'También puedes ingresar el código manualmente.';
   const deviceKey = 'brvtal-door-device';
   const attemptKey = 'brvtal-door-attempt';
   const submitButton = root.querySelector('[data-door-submit]');
@@ -94,6 +119,31 @@ export function mount(root) {
     event_closed: 'Evento cerrado. Acceso denegado.',
     payment_unverified: 'Pago sin verificar. Acceso denegado.'
   };
+  function doorOpens() {
+    const raw = event.selectedOptions[0]?.dataset.doorOpens || '';
+    const opens = raw ? new Date(raw) : null;
+    return opens && !Number.isNaN(opens.getTime()) ? opens : null;
+  }
+  function updateWindow() {
+    if (!windowNote) return;
+    const opens = doorOpens();
+    windowNote.hidden = !opens;
+    windowNote.textContent = opens ? 'La puerta abre el ' + opening(opens)
+      + ' y cierra 24 horas después.' : '';
+  }
+  function rejection(reason) {
+    const opens = doorOpens();
+    if (reason === 'event_closed' && opens && Date.now() < opens.getTime()) {
+      return 'La puerta de este evento todavía no abre: abre el ' + opening(opens)
+        + ' Acceso denegado.';
+    }
+    return messages[reason];
+  }
+  function auditReason(item, at) {
+    const opens = doorOpens();
+    if (item.reason === 'event_closed' && opens && at && at < opens) return 'antes de abrir la puerta';
+    return auditReasons[item.reason] || 'motivo no reconocido';
+  }
   function feedback(state, text) {
     result.dataset.state = state;
     result.textContent = text;
@@ -179,6 +229,7 @@ export function mount(root) {
     video.pause();
     video.srcObject = null;
     video.hidden = true;
+    cameraStatus.textContent = idleCameraText;
     stopButton.hidden = true;
     cameraButton.hidden = false;
   }
@@ -203,9 +254,10 @@ export function mount(root) {
         + ' · Rechazos: ' + Number(data.summary.rejected || 0);
       for (const item of data.recent || []) {
         const p = document.createElement('p');
-        p.textContent = String(item.at) + ' · Operador ' + Number(item.operator)
+        const at = auditInstant(item.at);
+        p.textContent = (at ? auditFormat.format(at) : 'Hora no disponible') + ' · Operador ' + Number(item.operator)
           + ' · Dispositivo ' + String(item.device) + ' · '
-          + (item.outcome === 'accepted' ? 'Ingreso confirmado' : 'Rechazado: ' + String(item.reason));
+          + (item.outcome === 'accepted' ? 'Ingreso confirmado' : 'Rechazado: ' + auditReason(item, at));
         audit.appendChild(p);
       }
     } catch {
@@ -250,7 +302,7 @@ export function mount(root) {
       } else if (data.ok) {
         feedback('allow', 'ENTRADA VÁLIDA · Acceso confirmado por el servidor.');
       } else {
-        feedback('deny', messages[data.reason]);
+        feedback('deny', rejection(data.reason));
       }
     } catch {
       if (!closed) {
@@ -290,6 +342,7 @@ export function mount(root) {
   });
   event.addEventListener('change', () => {
     if (closed) return;
+    updateWindow();
     eventRevision++;
     stopCamera();
     if (attempt || storageFault) unknown();
@@ -371,6 +424,7 @@ export function mount(root) {
     syncControls();
   }
   window.addEventListener('pagehide', onPageHide);
+  updateWindow();
   restoreAttempt();
   if (attempt) void refresh();
   return () => {
