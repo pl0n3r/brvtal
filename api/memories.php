@@ -110,7 +110,9 @@ function brvtal_memories_is_youtube_thumbnail(?string $filePath, ?string $youtub
 function brvtal_memories_youtube_cover(PDO $pdo, string $youtubeId, callable $audit): int
 {
     $url = brvtal_memories_youtube_thumbnail_url($youtubeId);
-    $find = $pdo->prepare("SELECT id FROM media WHERE file_path=? AND type='image' AND status='published' ORDER BY id ASC LIMIT 1");
+    $find = $pdo->prepare(
+        "SELECT id FROM media WHERE file_path=? AND type='image' AND status='published' ORDER BY id ASC LIMIT 1"
+    );
     $find->execute([$url]);
     $existing = $find->fetchColumn();
     if ($existing !== false) {
@@ -312,7 +314,8 @@ try {
             $pdo->beginTransaction();
             if ($linkOnly) {
                 $youtubeId = (string)brvtal_memories_youtube_id($input['youtube_url']);
-                $input['media_id'] = brvtal_memories_youtube_cover($pdo, $youtubeId, brvtal_memories_record_cover($pdo));
+                $audit = brvtal_memories_record_cover($pdo);
+                $input['media_id'] = brvtal_memories_youtube_cover($pdo, $youtubeId, $audit);
                 brvtal_memories_assert_youtube_free($pdo, (int)$input['media_id']);
                 if (trim((string)($input['title'] ?? '')) === '') {
                     $input['title'] = 'Video de YouTube';
@@ -377,7 +380,8 @@ try {
         try {
             $pdo->beginTransaction();
             if ($swapCover) {
-                $input['media_id'] = brvtal_memories_youtube_cover($pdo, (string)$nextYoutubeId, brvtal_memories_record_cover($pdo));
+                $audit = brvtal_memories_record_cover($pdo);
+                $input['media_id'] = brvtal_memories_youtube_cover($pdo, (string)$nextYoutubeId, $audit);
                 brvtal_memories_assert_youtube_free($pdo, (int)$input['media_id'], $id);
                 $data = brvtal_memories_validate($pdo, $input, $existing);
             }

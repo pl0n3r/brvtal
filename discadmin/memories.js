@@ -38,9 +38,12 @@
   const normalizePath = value => {
     const raw = String(value || '').trim();
     if (!raw) return '';
-    if (isYoutubeThumbnail(raw)) return raw;
     try {
       const url = new URL(raw, location.origin);
+      // Rebuilt from a constant origin plus a validated path, never echoed verbatim.
+      if (url.origin === 'https://i.ytimg.com' && isYoutubeThumbnail(`https://i.ytimg.com${url.pathname}`) && !url.search && !url.hash) {
+        return `https://i.ytimg.com${url.pathname}`;
+      }
       if (url.origin !== location.origin || !url.pathname.startsWith('/uploads/')) return '';
       return `${url.pathname}${url.search}`;
     } catch (error) {
@@ -432,9 +435,9 @@
     if (pickerYoutubeState() !== 'valid') return '';
     const url = new URL(picker.querySelector('[data-memories-picker-youtube]').value.trim());
     const host = url.hostname.toLowerCase().replace(/^www\./, '');
-    return host === 'youtu.be' ? url.pathname.slice(1).replace(/\/$/, '')
-      : url.pathname === '/watch' ? url.searchParams.get('v') || ''
-        : /^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})/.exec(url.pathname)?.[1] || '';
+    if (host === 'youtu.be') return url.pathname.slice(1).replace(/\/$/, '');
+    if (url.pathname === '/watch') return url.searchParams.get('v') || '';
+    return /^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})/.exec(url.pathname)?.[1] || '';
   }
   function updateYoutubeReady() {
     const ready = picker?.querySelector('[data-memories-youtube-ready]');
@@ -479,8 +482,8 @@
     picker.querySelector('[data-memories-picker-search]')?.addEventListener('input', event => renderPicker(event.target.value));
     const youtubeField = picker.querySelector('[data-memories-picker-youtube]');
     youtubeField?.addEventListener('input', () => renderPicker(picker.querySelector('[data-memories-picker-search]')?.value));
-    youtubeField?.addEventListener('keydown', event => { if (event.key === 'Enter' && pickerYoutubeId()) { event.preventDefault(); createMemory(0); } });
-    picker.querySelector('[data-memories-youtube-create]')?.addEventListener('click', () => createMemory(0));
+    youtubeField?.addEventListener('keydown', event => { if (event.key === 'Enter' && pickerYoutubeId()) { event.preventDefault(); void createMemory(0); } });
+    picker.querySelector('[data-memories-youtube-create]')?.addEventListener('click', () => { void createMemory(0); });
     picker.addEventListener('click', event => { if (event.target === picker) closePicker(); });
     window.BRVTALAdminModalAccessibility?.sync?.(); requestAnimationFrame(() => picker?.querySelector('[data-memories-picker-search]')?.focus());
   }
