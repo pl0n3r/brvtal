@@ -420,7 +420,13 @@ function brvtal_ticket_mail_deliver_one(PDO $pdo, ?callable $request = null): st
     }
     $state = (string)($result['state'] ?? 'uncertain');
     $attempts = (int)$job['attempts'];
-    if (!in_array($state, ['accepted', 'retry', 'failed', 'uncertain'], true)) {
+    // Only the adapter's exact pre-transport denial is a definite local suppression.
+    $testSuppression = ($result['state'] ?? null) === 'suppressed_test'
+        && ($result['code'] ?? null) === 'recipient_not_allowlisted';
+    if ($testSuppression) {
+        // A previous request might have reached Resend, even after a 5xx.
+        $state = $attempts === 1 ? 'suppressed' : 'uncertain';
+    } elseif (!in_array($state, ['accepted', 'retry', 'failed', 'uncertain'], true)) {
         $state = 'uncertain';
     }
     if ($state === 'retry' && $attempts >= 5) {
@@ -438,7 +444,9 @@ function brvtal_ticket_mail_deliver_one(PDO $pdo, ?callable $request = null): st
     $allowedCodes = ['rate_limited','provider_5xx','network_unknown',
         'receipt_unknown','provider_rejected','invalid_configuration',
         'transport_disabled','transport_unavailable','waitlist_seal_invalid'];
-    $code = in_array($code, $allowedCodes, true) ? $code : 'unspecified';
+    $code = $testSuppression
+        ? ($attempts === 1 ? 'recipient_not_allowlisted' : 'receipt_unknown')
+        : (in_array($code, $allowedCodes, true) ? $code : 'unspecified');
     $accepted = $state === 'accepted';
     $providerId = $accepted ? (string)($result['id'] ?? '') : '';
     if ($accepted && preg_match('/^[A-Za-z0-9_-]{1,128}$/D', $providerId) !== 1) {
@@ -452,6 +460,10 @@ function brvtal_ticket_mail_deliver_one(PDO $pdo, ?callable $request = null): st
             locked_until=NULL,last_error_code=?,provider_message_id=?,
             accepted_at=IF(?=1,UTC_TIMESTAMP(),accepted_at),updated_at=UTC_TIMESTAMP()
         WHERE id=? AND attempts=? AND state='sending'";
+    if ($testSuppression) {
+        // Do not let a local denial erase a receipt already recorded by another worker.
+        $sql .= ' AND provider_message_id IS NULL AND accepted_at IS NULL';
+    }
     $pdo->beginTransaction();
     try {
         $stmt = $pdo->prepare($sql);
