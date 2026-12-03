@@ -424,8 +424,11 @@ function brvtal_ticket_mail_deliver_one(PDO $pdo, ?callable $request = null): st
     $testSuppression = ($result['state'] ?? null) === 'suppressed_test'
         && ($result['code'] ?? null) === 'recipient_not_allowlisted';
     if ($testSuppression) {
-        // A previous request might have reached Resend, even after a 5xx.
-        $state = $attempts === 1 ? 'suppressed' : 'uncertain';
+        // Claim returns the pre-claim timestamp and last error. A manual redrive
+        // resets attempts/window, but retains its previous failure evidence.
+        $firstDelivery = $attempts === 1 && $job['first_attempt_at'] === null
+            && $job['last_error_code'] === null;
+        $state = $firstDelivery ? 'suppressed' : 'uncertain';
     } elseif (!in_array($state, ['accepted', 'retry', 'failed', 'uncertain'], true)) {
         $state = 'uncertain';
     }
@@ -445,7 +448,7 @@ function brvtal_ticket_mail_deliver_one(PDO $pdo, ?callable $request = null): st
         'receipt_unknown','provider_rejected','invalid_configuration',
         'transport_disabled','transport_unavailable','waitlist_seal_invalid'];
     $code = $testSuppression
-        ? ($attempts === 1 ? 'recipient_not_allowlisted' : 'receipt_unknown')
+        ? ($state === 'suppressed' ? 'recipient_not_allowlisted' : 'receipt_unknown')
         : (in_array($code, $allowedCodes, true) ? $code : 'unspecified');
     $accepted = $state === 'accepted';
     $providerId = $accepted ? (string)($result['id'] ?? '') : '';
@@ -515,9 +518,11 @@ function brvtal_ticket_mail_redrive(PDO $pdo, int $id): bool
         WHERE id=? AND state='failed' AND attempts>1 AND message_key REGEXP ?");
     $ambiguous->execute([$id, $pattern]);
     if ($ambiguous->rowCount() === 1) return false;
+    // Preserve the previous failure code until the new attempt is classified.
+    // Resetting the retry window is not evidence of a first-ever delivery.
     $stmt = $pdo->prepare("UPDATE ticket_mail_outbox
         SET state='queued',attempts=0,first_attempt_at=NULL,
-            next_attempt_at=UTC_TIMESTAMP(),locked_until=NULL,last_error_code=NULL
+            next_attempt_at=UTC_TIMESTAMP(),locked_until=NULL
         WHERE id=? AND state='failed' AND NOT (attempts>1 AND message_key REGEXP ?) AND
           last_error_code IN ('transport_disabled','invalid_configuration',
               'provider_rejected','transport_unavailable')");

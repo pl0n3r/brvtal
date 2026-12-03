@@ -266,6 +266,35 @@ try {
         'existing provider receipt remains intact');
     mail_assert($suppressionCalls === 1 && !brvtal_ticket_mail_redrive($pdo, $retrySuppressionId),
         'only original ambiguous request used transport; uncertainty is not redrivable');
+
+    // A redrive resets the retry generation, not the fact of earlier attempts.
+    $GLOBALS['config']['ticketing']['mail']['mode'] = 'mock';
+    $redrivenId = $enqueueSuppression('redrive');
+    $redriveCalls = 0;
+    $redriveTransport = static function () use (&$redriveCalls): array {
+        return ['status' => ++$redriveCalls === 1 ? 503 : 400];
+    };
+    mail_assert(brvtal_ticket_mail_deliver_one($pdo, $redriveTransport) === 'retry',
+        'redrive regression starts with ambiguous provider response');
+    $pdo->prepare("UPDATE ticket_mail_outbox SET next_attempt_at=DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 SECOND)
+        WHERE id=?")->execute([$redrivenId]);
+    mail_assert(brvtal_ticket_mail_deliver_one($pdo, $redriveTransport) === 'failed',
+        'ordinary job retains existing definitive rejection behavior');
+    mail_assert(brvtal_ticket_mail_redrive($pdo, $redrivenId), 'existing redrive eligibility unchanged');
+    $readSuppression->execute([$redrivenId]);
+    $row = $readSuppression->fetch();
+    mail_assert($row['state'] === 'queued' && (int)$row['attempts'] === 0
+        && $row['last_error_code'] === 'provider_rejected', 'redrive retains failure evidence');
+    $GLOBALS['config']['ticketing']['mail']['mode'] = 'test';
+    mail_assert(brvtal_ticket_mail_deliver_one($pdo, $redriveTransport) === 'uncertain',
+        'redriven job cannot claim first-ever suppression');
+    $readSuppression->execute([$redrivenId]);
+    $row = $readSuppression->fetch();
+    mail_assert($row['state'] === 'uncertain' && (int)$row['attempts'] === 1
+        && $row['last_error_code'] === 'receipt_unknown' && $row['locked_until'] === null
+        && $row['provider_message_id'] === null && $row['accepted_at'] === null
+        && $redriveCalls === 2 && !brvtal_ticket_mail_redrive($pdo, $redrivenId),
+        'redrive denial preserves uncertainty without a third transport call');
 } finally {
     if ($hadSuppressionConfig) $GLOBALS['config'] = $oldSuppressionConfig;
     else unset($GLOBALS['config']);
