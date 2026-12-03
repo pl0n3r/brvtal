@@ -126,7 +126,7 @@ WITH target AS (
  FROM target t JOIN ticket_payment_attempts a ON a.order_id=t.id GROUP BY a.order_id
 ), courtesy AS (
  SELECT c.order_id,COUNT(*) AS courtesy_count,
- SUM(CASE WHEN c.event_id=t.event_id AND c.origin='courtesy' AND c.recipient_digest=SHA2(LOWER(TRIM(t.email)),256)
+ SUM(CASE WHEN c.event_id=t.event_id AND c.origin='courtesy' AND BINARY c.recipient_digest=BINARY SHA2(LOWER(TRIM(t.email)),256)
  AND e.id IS NOT NULL AND i.id IS NOT NULL AND h.id IS NOT NULL AND c.status IN ('issued','used')
  AND e.status=c.status THEN 1 ELSE 0 END) AS courtesy_verified
  FROM target t JOIN ticket_courtesy_invites c ON c.order_id=t.id

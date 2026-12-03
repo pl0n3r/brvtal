@@ -50,7 +50,7 @@ try {
         'ticket_entries'=>'id BIGINT PRIMARY KEY,order_item_id BIGINT,event_id INT,ticket_type_id INT,unit_number INT,status VARCHAR(20)',
         'ticket_payment_attempts'=>'id BIGINT PRIMARY KEY,order_id BIGINT,status VARCHAR(20),provider VARCHAR(20),gross_amount_cop BIGINT,provider_reference VARCHAR(190),provider_transaction_id VARCHAR(190)',
         'ticket_payment_webhook_events'=>'attempt_id BIGINT,provider_transaction_id VARCHAR(190),signed_status VARCHAR(20)',
-        'ticket_courtesy_invites'=>'id BIGINT PRIMARY KEY,order_id BIGINT,event_id INT,origin VARCHAR(20),recipient_digest CHAR(64),entry_id BIGINT,ticket_type_id INT,status VARCHAR(20)',
+        'ticket_courtesy_invites'=>'id BIGINT PRIMARY KEY,order_id BIGINT,event_id INT,origin VARCHAR(20),recipient_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin,entry_id BIGINT,ticket_type_id INT,status VARCHAR(20)',
         'ticket_inventory_holds'=>'id BIGINT PRIMARY KEY,order_id BIGINT,event_id INT,ticket_type_id INT,kind VARCHAR(20),status VARCHAR(20),quantity INT,expires_at_utc DATETIME',
         'ticket_pos_sales'=>'id BIGINT PRIMARY KEY,order_id BIGINT,shift_id BIGINT,event_id INT,operator_admin_id INT,ticket_type_id INT,quantity INT,unit_price_cop BIGINT,amount_cop BIGINT,method VARCHAR(20),status VARCHAR(20),completed_at_utc DATETIME',
         'ticket_pos_shifts'=>'id BIGINT PRIMARY KEY,event_id INT,operator_admin_id INT',
@@ -132,6 +132,13 @@ try {
     catch (DomainException $e) {noticeAssert($e->getMessage()==='NOTICE_SANDBOX_ONLY'&&$db->inTransaction(),'snapshot fixture gate');}
     finally {putenv('BRVTAL_INTEGRATION_TESTS=1');$db->rollBack();}
     noticeAssert($fingerprint()===$before&&!$db->inTransaction(),'no persisted change or transaction leak');
+    // The stored lowercase hex digest is byte-exact, not case-insensitive.
+    $db->exec('UPDATE ticket_courtesy_invites SET recipient_digest=UPPER(recipient_digest) WHERE id=4');
+    $wrongCase=brvtalNoticePreview($db,7,'owner');
+    noticeAssert($wrongCase['state']==='known'&&$wrongCase['counts']['candidate_recipients']===3
+        &&$wrongCase['counts']['groups']['courtesy']===0,'uppercase digest is not authentic evidence');
+    $db->exec('UPDATE ticket_courtesy_invites SET recipient_digest=LOWER(recipient_digest) WHERE id=4');
+    noticeAssert(brvtalNoticePreview($db,7,'owner')===$p,'restore exact lowercase digest');
     // #2131: a discounted Wompi order has a gross line and a lower collected total.
     $db->exec('UPDATE ticket_order_items SET subtotal_cop=120,unit_price_cop=120 WHERE order_id=14');
     noticeAssert(brvtalNoticePreview($db,8,'owner')['counts']['groups']['ambiguous_review']===1,'discount without redemption');
