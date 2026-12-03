@@ -28,10 +28,12 @@ try {
         json_response(['ok'=>true,'data'=>$result]);
     }
     if (($_GET['operation']??null)==='progress') {
-        if (count($_GET)!==3) throw new InvalidArgumentException('INVALID_FILTER');
+        if (count($_GET)!==3) {
+            throw new InvalidArgumentException('INVALID_FILTER');
+        }
         $event=brvtalNoticeEventId(['event_id'=>$_GET['event_id']??null]);
         $revision=brvtalNoticeEventId(['event_id'=>$_GET['revision']??null]);
-        $progress=brvtalNoticeProgress($db,$event,$revision,(int)($_SESSION['admin_id']??0));
+        $progress=brvtalNoticeProgress($db, $event, $revision, (int)($_SESSION['admin_id']??0));
         json_response(['ok'=>true,'data'=>$progress,'read_only'=>true]);
     }
     $event=brvtalNoticeEventId($_GET);

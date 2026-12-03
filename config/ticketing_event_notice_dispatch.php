@@ -231,12 +231,16 @@ function brvtalNoticeProgress(PDO $db, int $event, int $revision, int $actor): a
     try {
         $admin = brvtalNoticeRow($db, 'SELECT staff_role FROM admins WHERE id=? AND is_active=1', [$actor]);
         brvtalNoticeRequireFixture($db, (string)($admin['staff_role'] ?? ''));
-        $r = brvtalNoticeRow($db, 'SELECT r.notice_id,r.audience_count,r.template_key,v.version_number
+        $r = brvtalNoticeRow(
+            $db,
+            'SELECT r.notice_id,r.audience_count,r.template_key,v.version_number
             FROM ticket_event_notice_revisions r JOIN ticket_event_notices n ON n.id=r.notice_id
             JOIN ticket_refund_event_decisions d ON d.event_id=n.event_id AND d.cause=n.cause
                 AND d.declared_at_utc=n.decision_declared_at_utc
             JOIN mail_template_versions v ON v.id=r.template_version_id AND v.template_id=r.template_id
-            WHERE r.event_id=? AND r.revision=? AND r.confirmed=1', [$event, $revision]);
+            WHERE r.event_id=? AND r.revision=? AND r.confirmed=1',
+            [$event, $revision]
+        );
         if (!$r || (int)$r['audience_count'] > BRVTAL_NOTICE_ORDER_LIMIT) {
             throw new DomainException('NOTICE_CONFLICT');
         }
@@ -270,13 +274,17 @@ function brvtalNoticeProgress(PDO $db, int $event, int $revision, int $actor): a
                 $local = 'unknown';
                 $provider = 'unknown';
                 if ($row['mail_id'] !== null && $row['history_id'] !== null
-                    && in_array($row['local_state'], ['queued','retry','sending','uncertain','failed','suppressed','accepted'], true)) {
+                    && in_array($row['local_state'],
+                        ['queued','retry','sending','uncertain','failed','suppressed','accepted'], true)
+                ) {
                     $tries = (int)$row['attempts'];
                     $local = $row['local_state'];
                     $receipt = $row['provider_message_id'];
                     if (is_string($receipt) && $receipt !== '' && $receipt === $row['resend_email_id']
                         && $row['accepted_at'] !== null
-                        && in_array($row['delivery_state'], ['accepted','deferred','delivered','bounced','failed'], true)) {
+                        && in_array($row['delivery_state'],
+                            ['accepted','deferred','delivered','bounced','failed'], true)
+                    ) {
                         $provider = $row['delivery_state'];
                         $state = $provider;
                     } elseif ($receipt === null && $row['resend_email_id'] === null && $row['accepted_at'] === null
