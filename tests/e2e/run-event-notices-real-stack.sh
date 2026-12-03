@@ -27,7 +27,7 @@ DOCKERFILE
     -e HTTPS_PROXY= -e HTTP_PROXY= -e ALL_PROXY= -e NO_PROXY='*' \
     -e https_proxy= -e http_proxy= -e all_proxy= -e no_proxy='*' \
     -e BRVTAL_NOTICE_ISOLATED=1 "$image" bash /source/tests/e2e/run-event-notices-real-stack.sh --inside
-  target="artifacts/notices-2097"
+  target="artifacts/forms-2078/notices-2097"
   mkdir -p "$target"
   for width in 390 1440; do
     for stage in draft delivered; do

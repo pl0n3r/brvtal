@@ -216,7 +216,9 @@ window.BRVTALAdminModules = (() => {
     const mutating = sameOrigin && ['POST','PUT','PATCH','DELETE'].includes(method);
     const authRequest = /\/(?:api\/index\.php\/)?auth(?:$|[/?])/.test(url.pathname + url.search);
     // Door check-in reports its own verdict; a 409 rejection is a normal answer, not a failure.
-    const selfReporting = url.pathname.endsWith('/media-permissions.php') || url.pathname.endsWith('/api/ticketing/checkin.php');
+    // Memories shows its own Spanish notices; a second generic toast would repeat them in English.
+    const selfReporting = url.pathname.endsWith('/media-permissions.php') || url.pathname.endsWith('/api/ticketing/checkin.php')
+      || url.pathname.endsWith('/api/memories.php');
     const track = mutating && !authRequest && !selfReporting;
     const [working, done] = mutationLabels(url, method);
     if (track) Feedback.progress(working,'mutation');

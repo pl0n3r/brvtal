@@ -851,10 +851,10 @@ jobs:
             artifacts/forms-2078/cms-v2-1440.png
             artifacts/forms-2078/cms-history-390.png
             artifacts/forms-2078/cms-history-1440.png
-            artifacts/notices-2097/draft-390.png
-            artifacts/notices-2097/draft-1440.png
-            artifacts/notices-2097/delivered-390.png
-            artifacts/notices-2097/delivered-1440.png
+            artifacts/forms-2078/notices-2097/draft-390.png
+            artifacts/forms-2078/notices-2097/draft-1440.png
+            artifacts/forms-2078/notices-2097/delivered-390.png
+            artifacts/forms-2078/notices-2097/delivered-1440.png
           if-no-files-found: error
           retention-days: 14
 

@@ -164,7 +164,7 @@ async function run(){
     const rows=db("SELECT recipient_email,provider_message_id,template_version,subject,SHA2(body_text,256) FROM ticket_mail_outbox WHERE message_key LIKE 'event_notice:%' ORDER BY recipient_email").split('\n').map(r=>r.split('\t'));
     check(rows.length===3&&rows.every(r=>r[1].startsWith('notice-fixture-')&&r[2]===String(v2.version_id)&&r[3]===draft.data.common.subject&&r[4]===createHash('sha256').update(r[0]===emails[2]?bd.common.text:draft.data.common.text).digest('hex')),'pinned version and receipts');
     const mails=readFileSync('/fixture/mail.jsonl','utf8').trim().split('\n').map(JSON.parse).filter(m=>m.key.includes('event_notice:'));
-    check(mails.length===6&&rows.every(r=>{const pair=mails.filter(m=>m.payload.to[0]===r[0]);return pair.length===2&&JSON.stringify(pair[0])===JSON.stringify(pair[1])}),'same idempotency and payload per retry');
+    check(mails.length===6&&rows.every(r=>{const pair=mails.filter(m=>m.payload.to[0]===r[0]);return pair.length===2&&pair.every(m=>JSON.stringify(m.payload.to)===JSON.stringify([r[0]]))&&JSON.stringify(pair[0])===JSON.stringify(pair[1])}),'same idempotency and payload per retry');
     check((await call(staff,progress(a.id,2))).status===403,'staff progress denied');
     const pre=await ok(owner,progress(a.id,2));
     check(pre.recipient_count===2&&pre.counts.accepted===2&&pre.counts.delivered===0,'accepted is not delivered');
@@ -174,8 +174,16 @@ async function run(){
       const body={type:'email.delivered',created_at:new Date(at*1000).toISOString(),data:{email_id:row[1]}};
       const sig='v1,'+createHmac('sha256',Buffer.alloc(32,115)).update(id+'.'+at+'.'+JSON.stringify(body)).digest('base64');
       const headers={'svix-id':id,'svix-timestamp':String(at),'svix-signature':sig};
-      check(await request('/api/ticketing/webhook-resend.php',body,{...headers,'svix-signature':'v1,invalid'})!==200,'invalid signature rejected');
-      for(let n=0;n<2;n++)check(await request('/api/ticketing/webhook-resend.php',body,headers)===200,'signed replay');
+      check(/^notice-fixture-[a-f0-9]{64}$/.test(row[1]),'fixture provider identity');
+      const receipts=()=>Number(db(`SELECT COUNT(*) FROM ticket_mail_provider_events WHERE webhook_id='${id}' OR resend_email_id='${row[1]}'`));
+      const delivery=()=>db(`SELECT delivery_state FROM ticket_mail_history WHERE resend_email_id='${row[1]}'`);
+      check(receipts()===0&&delivery()==='accepted','pre-webhook history');
+      check(await request('/api/ticketing/webhook-resend.php',body,{...headers,'svix-signature':'v1,invalid'})===401,'invalid signature rejected');
+      check(receipts()===0&&delivery()==='accepted','invalid signature no receipt or transition');
+      for(let n=0;n<2;n++){
+        check(await request('/api/ticketing/webhook-resend.php',body,headers)===200,'signed replay');
+        check(receipts()===1&&delivery()==='delivered','signed delivery recorded once');
+      }
     }
     const after=await ok(owner,progress(a.id,2)),other=await ok(owner,progress(b.id,1));
     check(after.counts.delivered===2&&after.attempt_count===4&&other.counts.delivered===1&&other.attempt_count===2,'scoped history');
