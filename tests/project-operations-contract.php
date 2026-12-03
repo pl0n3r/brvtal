@@ -83,8 +83,109 @@ $assert(!str_contains($agents, '## 4. Recent product decisions that must not be 
 $assert(!str_contains($agents, 'After v0.1.22 is merged'), 'AGENTS must not retain the obsolete v0.1.22 coordination bootstrap condition');
 $assert(!str_contains($agents, 'PR #571 is the one-time bootstrap'), 'AGENTS must not retain historical reservation bypasses');
 $assert(!str_contains($agents, '## 9. Current priorities'), 'AGENTS must not duplicate roadmap priorities outside Issue #533');
-$assert(strlen($agents) < 30000, 'AGENTS must stay compact and below 30 KB');
-$assert(substr_count($agents, "\n") + 1 <= 360, 'AGENTS must stay below 360 lines');
+// The approved Factory #1082 block is generated, not local operating prose.
+// Keep the original total-byte budget and apply the original line budget to
+// every byte outside the exact, authenticated managed block.
+$agentsBudgetError = static function (string $document): ?string {
+    if (strlen($document) >= 30000) {
+        return 'total_bytes';
+    }
+    if (preg_match('//u', $document) !== 1
+        || preg_match('/[\x00\x0B\x0C\x0D\x1C-\x1E\x{0085}\x{2028}\x{2029}]/u', $document) !== 0) {
+        return 'invalid_document';
+    }
+
+    $begin = '<!-- factory-principios-sync:start -->';
+    $end = '<!-- factory-principios-sync:end -->';
+    $lines = explode("\n", $document);
+    $start = null;
+    $finish = null;
+    $fence = null;
+    $commentOpen = false;
+    foreach ($lines as $index => $line) {
+        if (stripos($line, 'factory-principios-sync') !== false) {
+            if ($fence !== null || $commentOpen) {
+                return 'invalid_markers';
+            }
+            if ($line === $begin && $start === null && $finish === null) {
+                $start = $index;
+            } elseif ($line === $end && $start !== null && $finish === null) {
+                $finish = $index;
+            } else {
+                return 'invalid_markers';
+            }
+            continue;
+        }
+        // Match the published planner's fence semantics; a literal example
+        // is not a generated block, even when its marker lines look valid.
+        if ($fence !== null) {
+            if (preg_match('/^ {0,3}(' . $fence[0] . '{' . strlen($fence) . ',})[ \t]*$/D', $line) === 1) {
+                $fence = null;
+            }
+            continue;
+        }
+        if (!$commentOpen && preg_match('/^ {0,3}(' . '\x60{3,}|~{3,})/', $line, $match) === 1) {
+            $fence = $match[1];
+            continue;
+        }
+        preg_match_all('/<!--|-->/', $line, $commentTokens);
+        foreach ($commentTokens[0] as $token) {
+            $commentOpen = $token === '<!--';
+        }
+    }
+    if ($start === null || $finish === null || $fence !== null || $commentOpen) {
+        return 'invalid_markers';
+    }
+
+    $body = implode("\n", array_slice($lines, $start + 1, $finish - $start - 1));
+    // Same exact UTF-8 body (without delimiter lines or trailing LF) as
+    // Factory's published plan_sync_agentes_consumidores.py.
+    if (hash('sha256', $body) !== '38febb092ddc0cc86d4e89dcf37f20399488f0cee1498df795b07d7c5af2be3f') {
+        return 'invalid_digest';
+    }
+    $local = $start === 0 ? '' : implode("\n", array_slice($lines, 0, $start)) . "\n";
+    $local .= implode("\n", array_slice($lines, $finish + 1));
+    if (str_contains($local, '## Principios de construcción de la fábrica')) {
+        return 'invalid_markers';
+    }
+    return substr_count($local, "\n") + 1 <= 360 ? null : 'local_lines';
+};
+
+$agentsBudgetResult = $agentsBudgetError($agents);
+$assert($agentsBudgetResult === null, 'AGENTS managed-block and local budget contract: ' . ($agentsBudgetResult ?? 'ok'));
+
+// Derive fixtures only from the real block after its pinned digest is verified.
+$beginMarker = '<!-- factory-principios-sync:start -->';
+$endMarker = '<!-- factory-principios-sync:end -->';
+$managedStart = strpos($agents, $beginMarker);
+$managedEnd = strpos($agents, $endMarker);
+$managed = substr($agents, $managedStart, $managedEnd + strlen($endMarker) - $managedStart) . "\n";
+$local359 = str_repeat("local\n", 359);
+$assert($agentsBudgetError($local359 . $managed) === null, 'AGENTS must allow exactly 360 local lines');
+$assert($agentsBudgetError($managed . $local359) === null, 'AGENTS must count local suffix lines');
+$assert($agentsBudgetError($local359 . rtrim($managed, "\n")) === null, 'AGENTS must handle a standalone end marker at EOF');
+$assert($agentsBudgetError(str_repeat('x', 29999 - strlen($managed) - 1) . "\n" . $managed) === null, 'AGENTS must allow 29999 total bytes');
+foreach ([
+    'local prefix overflow' => [$local359 . "extra\n" . $managed, 'local_lines'],
+    'local suffix overflow' => [$managed . $local359 . "extra\n", 'local_lines'],
+    'combined local overflow' => [str_repeat("local\n", 180) . $managed . str_repeat("local\n", 180), 'local_lines'],
+    'total byte overflow' => [str_repeat('x', 30000 - strlen($managed) - 1) . "\n" . $managed, 'total_bytes'],
+    'changed digest' => [str_replace($beginMarker, $beginMarker . "\nextra", $managed), 'invalid_digest'],
+    'duplicate block' => [$managed . $managed, 'invalid_markers'],
+    'missing end' => [str_replace($endMarker, '', $managed), 'invalid_markers'],
+    'missing start' => [str_replace($beginMarker, '', $managed), 'invalid_markers'],
+    'reversed delimiters' => [$endMarker . "\n" . $managed, 'invalid_markers'],
+    'non-standalone marker' => [str_replace($beginMarker, ' ' . $beginMarker, $managed), 'invalid_markers'],
+    'truncated marker' => [$managed . "<!-- factory-principios-sync:start\n", 'invalid_markers'],
+    'no managed block' => ["local\n", 'invalid_markers'],
+    'literal fence' => ["\x60\x60\x60markdown\n" . $managed . "\x60\x60\x60\n", 'invalid_markers'],
+    'literal tilde fence' => ["~~~markdown\n" . $managed . "~~~\n", 'invalid_markers'],
+    'nested comment' => ["<!--\n" . $managed . "-->\n", 'invalid_markers'],
+    'ambiguous heading' => [$managed . "## Principios de construcción de la fábrica\n", 'invalid_markers'],
+    'alternate line separator' => [$managed . "local\x0Bextra", 'invalid_document'],
+] as $fixture => [$document, $expectedError]) {
+    $assert($agentsBudgetError($document) === $expectedError, "AGENTS budget fixture must reject {$fixture}");
+}
 
 // Multi-agent work-coordination contract.
 $assert(str_contains($agents, '## 4. Multi-agent work coordination'), 'AGENTS must document canonical multi-agent coordination');
