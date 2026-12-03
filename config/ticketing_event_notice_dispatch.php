@@ -233,7 +233,7 @@ function brvtalNoticeProgress(PDO $db, int $event, int $revision, int $actor): a
         brvtalNoticeRequireFixture($db, (string)($admin['staff_role'] ?? ''));
         $r = brvtalNoticeRow(
             $db,
-            'SELECT r.notice_id,r.audience_count,r.template_key,v.version_number
+            'SELECT r.notice_id,r.audience_count,r.template_key,r.template_version_id
             FROM ticket_event_notice_revisions r JOIN ticket_event_notices n ON n.id=r.notice_id
             JOIN ticket_refund_event_decisions d ON d.event_id=n.event_id AND d.cause=n.cause
                 AND d.declared_at_utc=n.decision_declared_at_utc
@@ -254,7 +254,7 @@ function brvtalNoticeProgress(PDO $db, int $event, int $revision, int $actor): a
                 AND h.event_id=i.event_id AND h.buyer_id=i.buyer_id AND h.order_id IS NULL AND h.ticket_id IS NULL
                 AND h.template_key=o.template_key
             WHERE i.notice_id=? AND i.revision=? AND i.event_id=? ORDER BY i.buyer_id LIMIT 201");
-        $q->execute([$r['template_key'], $r['version_number'], $r['notice_id'], $revision, $event]);
+        $q->execute([$r['template_key'], $r['template_version_id'], $r['notice_id'], $revision, $event]);
         $rows = $q->fetchAll(PDO::FETCH_ASSOC);
         if (count($rows) !== (int)$r['audience_count']) {
             throw new DomainException('NOTICE_CONFLICT');
