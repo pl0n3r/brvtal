@@ -26,11 +26,21 @@ try {
     $db->exec("UPDATE events SET status='cancelled' WHERE id=9");
     $db->exec("UPDATE events SET event_date=DATE_SUB(NOW(),INTERVAL 1 DAY) WHERE id=10");
     $db->exec("UPDATE events SET status='archived' WHERE id=11");
+    // Minimal real editor schema, only in the disposable _submit_ database.
+    $db->exec("ALTER TABLE events ADD title VARCHAR(180) NOT NULL DEFAULT 'Fixture', ADD slug VARCHAR(190) NOT NULL DEFAULT ''");
+    $db->exec("CREATE TABLE admins (id INT UNSIGNED PRIMARY KEY, is_active TINYINT NOT NULL, credential_epoch INT NOT NULL,
+        staff_role VARCHAR(30), name VARCHAR(120), email VARCHAR(190)) ENGINE=InnoDB");
+    $db->exec("INSERT INTO admins VALUES (1,1,1,'owner','Fixture owner','owner@example.invalid'),
+        (2,1,1,'admin','Fixture admin','admin@example.invalid'),(3,1,1,'superadmin','Fixture superadmin','super@example.invalid')");
+    $db->exec("CREATE TABLE event_ticket_types (id INT UNSIGNED PRIMARY KEY,event_id INT UNSIGNED,sort_order INT) ENGINE=InnoDB");
+    $db->exec("CREATE TABLE event_artists (event_id INT UNSIGNED,artist_id INT UNSIGNED,lineup_order INT,role VARCHAR(80)) ENGINE=InnoDB");
+    $db->exec("CREATE TABLE event_timetable_items (id INT UNSIGNED PRIMARY KEY,event_id INT UNSIGNED,artist_id INT UNSIGNED,
+        label VARCHAR(180),starts_at_utc DATETIME,ends_at_utc DATETIME,timezone VARCHAR(64),status VARCHAR(16),sort_order INT) ENGINE=InnoDB");
     require_once __DIR__.'/../../config/public_visibility.php';
     $unlisted=$db->query('SELECT * FROM events WHERE id=1')->fetch(PDO::FETCH_ASSOC);
     submitCheck(brvtal_public_event_is_visible($unlisted) && !brvtal_public_event_is_listed($unlisted),
         'direct access does not enable discovery');
-    foreach (['migration_forms_entries_01.sql','migration_forms_registry_01.sql','migration_forms_rsvp_01.sql'] as $file) {
+    foreach (['migration_forms_entries_01.sql','migration_forms_registry_01.sql','migration_forms_rsvp_01.sql','migration_admin_activity_01.sql'] as $file) {
         $sql=preg_replace('/^\h*--[^\r\n]*$/m','',(string)file_get_contents(__DIR__.'/../../database/'.$file));
         foreach(explode(';',$sql) as $stmt) if(trim($stmt)!=='') $db->exec($stmt);
     }
@@ -56,12 +66,32 @@ try {
     mkdir($root,0700); foreach (['api','config'] as $dir) mkdir($root.'/'.$dir,0700);
     foreach (['api/forms.php','config/bootstrap.php','config/public_health.php','config/db_connect_recovery.php',
         'config/form_entries.php','config/form_schema.php','config/public_abuse_guard.php','config/public_contact.php','config/public_visibility.php',
-        'config/password_rate_limit.php','config/rate_limit_store.php'] as $file) submitCheck(copy(dirname(__DIR__,2).'/'.$file,$root.'/'.$file),'fixture copy');
+        'config/password_rate_limit.php','config/rate_limit_store.php',
+        'api/event-workflow.php','api/event-workflow-lib.php','api/content-validation.php','config/admin_auth.php',
+        'config/admin_session_revalidation.php','config/admin_activity.php','config/artist_collective_lifecycle.php',
+        'config/artist_collective_membership.php','config/indexnow.php','config/public_settings.php','config/public_routes.php',
+        'config/event_lifecycle.php','config/media.php','config/form_definition_store.php'] as $file) submitCheck(copy(dirname(__DIR__,2).'/'.$file,$root.'/'.$file),'fixture copy');
     file_put_contents($root.'/config/config.php','<?php return '.var_export($config,true).';',LOCK_EX); chmod($root.'/config/config.php',0600);
-    file_put_contents($root.'/router.php','<?php $_SERVER["HTTPS"]="on"; require __DIR__."/api/forms.php";');
+    mkdir($root.'/sessions',0700);
+    // Fixture-only session issuance, unavailable in the repository's real router.
+    file_put_contents($root.'/router.php', <<<'PHP'
+<?php
+$_SERVER['HTTPS']='on';
+$path=parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+if ($path==='/fixture-login') {
+    require __DIR__.'/config/admin_auth.php';
+    $actor=(int)($_GET['actor']??0);
+    if (!in_array($actor,[1,2,3],true)) json_response(['ok'=>false],403);
+    brvtal_admin_login_session($actor);
+    json_response(['csrf'=>brvtal_admin_csrf_token()]);
+}
+if ($path==='/api/event-workflow.php') require __DIR__.'/api/event-workflow.php';
+else require __DIR__.'/api/forms.php';
+PHP
+    );
     $socket=stream_socket_server('tcp://127.0.0.1:0'); submitCheck(is_resource($socket),'socket');
     $address=stream_socket_get_name($socket,false); fclose($socket);
-    $proc=proc_open([PHP_BINARY,'-d','sendmail_path=/bin/false','-S',$address,$root.'/router.php'],
+    $proc=proc_open([PHP_BINARY,'-d','sendmail_path=/bin/false','-d','session.save_path='.$root.'/sessions','-S',$address,$root.'/router.php'],
         [0=>['pipe','r'],1=>['file',$root.'/http.log','a'],2=>['file',$root.'/http.log','a']],$pipes);
     submitCheck(is_resource($proc),'HTTP fixture'); fclose($pipes[0]);
     for($i=0;$i<50;$i++){ $probe=@stream_socket_client('tcp://'.$address,$eno,$err,0.2); if(is_resource($probe)){fclose($probe);break;} usleep(100000); }
@@ -207,6 +237,67 @@ try {
     $confirmed=(int)$db->query('SELECT COUNT(*) FROM event_rsvp_entries WHERE event_id=2')->fetchColumn();
     submitCheck(($results===[0,3]&&$confirmed===1&&$read(2)['capacity']===1)
         || ($results===[3,0]&&$confirmed===2&&$read(2)['capacity']===2),'concurrent reduction cannot overbook');
+    // Exercise actual HTTP, including the production auth/CSRF boundary and real persistence.
+    $login=static function(int $actor)use($address):array{
+        $raw=file_get_contents('http://'.$address.'/fixture-login?actor='.$actor);
+        $headers=http_get_last_response_headers();
+        $cookie=null;
+        foreach($headers as $header) if(preg_match('/^Set-Cookie: (BRVTAL_ADMIN=[^;]+)/i',$header,$m)) $cookie=$m[1];
+        $csrf=json_decode((string)$raw,true,flags:JSON_THROW_ON_ERROR)['csrf'];
+        submitCheck(is_string($cookie)&&is_string($csrf)&&strlen($csrf)===64,'auth fixture session');
+        return ['Cookie'=>$cookie,'X-CSRF-Token'=>$csrf];
+    };
+    $editor=static function(string $method,string $query,int $status,array $headers=[],array|string $data=[])use($address):array{
+        $lines=['Content-Type: application/json'];
+        foreach($headers as $key=>$value)$lines[]=$key.': '.$value;
+        $raw=file_get_contents('http://'.$address.'/api/event-workflow.php?'.$query,false,
+            stream_context_create(['http'=>['method'=>$method,'header'=>implode("\r\n",$lines),
+                'content'=>$method==='POST'?(is_string($data)?$data:json_encode($data,JSON_THROW_ON_ERROR)):'',
+                'ignore_errors'=>true,'timeout'=>10]]));
+        $response=http_get_last_response_headers();
+        submitCheck(preg_match('/^HTTP\/\S+ '.$status.' /',$response[0]??'')===1,'editor HTTP '.$status.' got '.($response[0]??'none').' '.$raw);
+        return json_decode((string)$raw,true,flags:JSON_THROW_ON_ERROR);
+    };
+    $owner=$login(1); $admin=$login(2); $super=$login(3);
+    $get=static fn(int $event,int $status=200,?array $auth=null)=>$editor('GET','operation=rsvp&id='.$event,$status,$auth??$owner);
+    $post=static fn(array|string $data,int $status=200,?array $auth=null)=>$editor('POST','operation=rsvp',$status,$auth??$owner,$data);
+    $setup=['action'=>'configure','event_id'=>4,'public_id'=>$id,'version'=>1,'capacity'=>2];
+    // Event 4 is already linked via the earlier public fixture, despite being draft.
+    submitCheck($get(4)['data']===['public_id'=>$id,'capacity'=>1],'HTTP GET round-trip existing');
+    submitCheck($get(4,200,$super)['data']===['public_id'=>$id,'capacity'=>1],'superadmin read');
+    $get(4,401,[]); $get(4,403,$admin); $get(99,404);
+    $post($setup,401,[]); $post($setup,403,$admin); $post($setup,419,['Cookie'=>$owner['Cookie']]);
+    submitCheck($read(4)['capacity']===1,'denied requests do not mutate');
+    submitCheck($post($setup)===['ok'=>true]&&$get(4)['data']===['public_id'=>$id,'capacity'=>2],'HTTP configure and reread');
+    $post($setup,200,$super);
+    foreach ([0,-1,'2',true,[],4294967296] as $bad) $post(array_replace($setup,['capacity'=>$bad]),422);
+    $post(array_replace($setup,['event_id'=>1,'capacity'=>1]),409);
+    $post(array_replace($setup,['version'=>2]),409);
+    $post(array_replace($setup,['public_id'=>$other]),409);
+    $post($setup+['event'=>['id'=>4]],422);
+    $post(substr(json_encode($setup,JSON_THROW_ON_ERROR),0,-1).',"capacity":3}',422);
+    submitCheck($read(4)['capacity']===2,'negative requests preserve configuration');
+    $normal=$editor('GET','id=4',200,$admin);
+    submitCheck(array_keys($normal['data'])===['event','ticket_types','lineup','timetable'],'ordinary GET contract unchanged');
+    $normal=$editor('POST','',200,$owner,['event'=>['id'=>4,'title'=>'Updated fixture']]);
+    submitCheck($normal['data']['event']['title']==='Updated fixture'&&$get(4)['data']['capacity']===2,'ordinary save isolated from RSVP');
+    file_put_contents($root.'/config/config.php','<?php return '.var_export($disabled,true).';',LOCK_EX);
+    try {
+        $get(4,403); $post($setup,403);
+        $editor('GET','id=4',200,$admin);
+    } finally {
+        file_put_contents($root.'/config/config.php','<?php return '.var_export($config,true).';',LOCK_EX);
+    }
+    $db->exec('UPDATE admins SET credential_epoch=2 WHERE id=3');
+    $post($setup,401,$super);
+    $beforeUnlink=[$count('event_rsvp_entries'),$count('form_entries'),$count('form_notification_intents')];
+    $unlink=array_replace($setup,['action'=>'unlink','version'=>null,'capacity'=>null]);
+    $post($unlink); $post($unlink,409);
+    submitCheck($get(4)['data']===null&&$beforeUnlink===[$count('event_rsvp_entries'),$count('form_entries'),$count('form_notification_intents')],
+        'explicit unlink preserves history and safe replay');
+    // Restore the original fixture link for the existing service unlink regression below.
+    $post($setup);
+    echo "BRVTAL_RSVP_EDITOR_HTTP_PASS: session, role, CSRF, configuration, replay, guard, ordinary editor and unlink\n";
     $history=$count('event_rsvp_entries'); $entries=$count('form_entries'); $intents=$count('form_notification_intents');
     foreach ([1,2,3,4,6,8,9,10,11] as $event) $write($event,$id,null,null);
     submitCheck($read(1)===null&&$count('event_rsvp_entries')===$history&&$count('form_entries')===$entries
