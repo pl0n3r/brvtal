@@ -33,12 +33,12 @@ function brvtalNoticeHmac(string $domain,array $data,string $key): string
 
 /** Bind the exact immutable publication and validated common output; later dispatch
  * must reconstruct from the pinned version, never latest, and reject any mismatch. */
-function brvtalNoticeFrozen(PDO $db,array $event,array $incident,int $notice,int $revision,string $role,string $key): array
+function brvtalNoticePublication(PDO $db,array $event,array $incident,bool $readOnly=false): array
 {
     $kind=$incident['cause']==='cancelled'?'event_cancelled':'event_postponed';
     $template=brvtalNoticeRow($db,"SELECT r.id AS template_id,v.id AS version_id,v.first_published_at,v.document_json
         FROM mail_template_registry r JOIN mail_template_versions v ON v.id=r.published_version_id AND v.template_id=r.id
-        WHERE r.scope='ticketing' AND r.template_key=? AND v.first_published_at IS NOT NULL AND v.discarded_at IS NULL FOR UPDATE",[$kind]);
+        WHERE r.scope='ticketing' AND r.template_key=? AND v.first_published_at IS NOT NULL AND v.discarded_at IS NULL".($readOnly?'':' FOR UPDATE'),[$kind]);
     if (!$template) throw new DomainException('NOTICE_CONFLICT');
     // No mutable media references in this slice. Reject instead of pretending to freeze asset bytes.
     $document=json_decode($template['document_json'],true,64,JSON_THROW_ON_ERROR);
@@ -49,7 +49,14 @@ function brvtalNoticeFrozen(PDO $db,array $event,array $incident,int $notice,int
     $render=brvtal_mail_delivery_render($db,$kind,['event'=>$title,'link'=>'https://www.brvtal.com.co/buyer/']);
     if ($render['template_source']!=='published'||$render['template_version']!==(int)$template['version_id'])
         throw new DomainException('NOTICE_CONFLICT');
-    $snapshot=brvtalNoticeSnapshot($db,(int)$event['id'],$role);
+    return ['identity'=>[$kind,(int)$template['template_id'],(int)$template['version_id'],$template['first_published_at']],
+        'render'=>$render];
+}
+
+/** One canonical audience commitment for both read-only editor and locked commands. */
+function brvtalNoticeFreezeAudience(array $event,array $incident,int $notice,int $revision,string $role,string $key,
+    array $publication,array $snapshot): array
+{
     if ($snapshot['preview']['state']!=='known'||$snapshot['preview']['cause']!==$incident['cause'])
         throw new DomainException('NOTICE_CONFLICT');
     $rows=[];
@@ -59,13 +66,105 @@ function brvtalNoticeFrozen(PDO $db,array $event,array $incident,int $notice,int
         $rows[]=['buyer_id'=>$candidate['buyer_id'],'order_id'=>$candidate['witness_order_id'],
             'hmac'=>bin2hex(brvtalNoticeHmac('recipient',[(int)$event['id'],$notice,$revision,$candidate['mailbox']],$key))];
     }
-    $identity=[$kind,(int)$template['template_id'],(int)$template['version_id'],$template['first_published_at']];
+    $identity=$publication['identity'];
+    $render=$publication['render'];
     // Only authorized witnesses are committed, not transient excluded-group counts.
     // The future dispatcher can verify the commitment with persisted witnesses and pinned content.
     $hmac=brvtalNoticeHmac('audience',[$event,$incident,$notice,$revision,BRVTAL_NOTICE_POLICY,$role,$identity,
         hash('sha256',json_encode($render,JSON_THROW_ON_ERROR)),$rows],$key);
     return ['identity'=>$identity,'hmac'=>$hmac,'rows'=>$rows,'counts'=>$snapshot['preview']['counts'],
         'common'=>['subject'=>$render['subject'],'text'=>$render['text']]];
+}
+
+function brvtalNoticeFrozen(PDO $db,array $event,array $incident,int $notice,int $revision,string $role,string $key): array
+{
+    $publication=brvtalNoticePublication($db,$event,$incident);
+    return brvtalNoticeFreezeAudience($event,$incident,$notice,$revision,$role,$key,$publication,
+        brvtalNoticeSnapshot($db,(int)$event['id'],$role));
+}
+
+function brvtalNoticeMatches(array $prior,array $frozen): bool
+{
+    [, $template, $version, $published]=$frozen['identity'];
+    return hash_equals($prior['audience_hmac'],$frozen['hmac'])
+        && (int)$prior['audience_hmac_version']===BRVTAL_NOTICE_HMAC_VERSION
+        && $prior['policy_version']===BRVTAL_NOTICE_POLICY && (int)$prior['template_id']===$template
+        && (int)$prior['template_version_id']===$version && $prior['template_first_published_at_utc']===$published
+        && (int)$prior['audience_count']===count($frozen['rows']);
+}
+
+/** Coherent editor read. This never creates a series, confirms, or returns recipient witnesses. */
+function brvtalNoticeEditor(PDO $db,int $eventId,int $actor,int $epoch): array
+{
+    $key=brvtalNoticeDispatchKey($db);
+    if ($eventId<1 || $db->inTransaction()) {
+        throw new InvalidArgumentException('INVALID_FILTER');
+    }
+    $result=['state'=>'unknown','cause'=>null,'revision'=>null,'audience_state'=>'unknown','counts'=>null,
+        'template_key'=>null,'template_version_id'=>null,'pinned_template_version_id'=>null,'common'=>null,
+        'can_prepare'=>false,'can_confirm'=>false,'send_authorized'=>false];
+    $db->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+    $db->beginTransaction();
+    try {
+        $admin=brvtalNoticeRow($db,'SELECT staff_role,is_active,credential_epoch FROM admins WHERE id=?',[$actor]);
+        $role=(string)($admin['staff_role']??'');
+        brvtalNoticeRequireFixture($db,$role);
+        if ((int)($admin['is_active']??0)!==1 || $epoch<1 || $epoch!==(int)$admin['credential_epoch']) {
+            throw new DomainException('FORBIDDEN');
+        }
+        $event=brvtalNoticeRow($db,'SELECT id,title,event_date,venue,venue_address,city,status,visibility,updated_at
+            FROM events WHERE id=?',[$eventId]);
+        $incident=brvtalNoticeRow($db,'SELECT cause,declared_at_utc,owner_admin_id
+            FROM ticket_refund_event_decisions WHERE event_id=?',[$eventId]);
+        if (!$event || !$incident || !in_array($incident['cause'],['cancelled','postponed'],true)) {
+            return $result;
+        }
+        $result['cause']=$incident['cause'];
+        $result['template_key']=$incident['cause']==='cancelled'?'event_cancelled':'event_postponed';
+        $series=brvtalNoticeRow($db,'SELECT id,decision_declared_at_utc FROM ticket_event_notices WHERE event_id=? AND cause=?',
+            [$eventId,$incident['cause']]);
+        if ($series && $series['decision_declared_at_utc']!==$incident['declared_at_utc']) {
+            return $result;
+        }
+        $notice=(int)($series['id']??0);
+        $prior=$series?brvtalNoticeRow($db,'SELECT * FROM ticket_event_notice_revisions
+            WHERE notice_id=? ORDER BY revision DESC LIMIT 1',[$notice]):null;
+        if ($series && (!$prior || (int)$prior['revision']<1 || (int)$prior['event_id']!==$eventId
+            || $prior['cause']!==$incident['cause'])) {
+            return $result;
+        }
+        $revision=(int)($prior['revision']??0);
+        $result['revision']=$revision;
+        $result['state']=!$prior?'absent':($prior['cancelled_at_utc']!==null?'cancelled':
+            ((int)$prior['confirmed']===1?'confirmed':'draft'));
+        $result['pinned_template_version_id']=isset($prior['template_version_id'])?(int)$prior['template_version_id']:null;
+        $snapshot=brvtalNoticeSnapshot($db,$eventId,$role);
+        $result['audience_state']=$snapshot['preview']['state'];
+        $result['counts']=$snapshot['preview']['counts'];
+        try {
+            $publication=brvtalNoticePublication($db,$event,$incident,true);
+            $result['template_version_id']=$publication['identity'][2];
+            $frozen=brvtalNoticeFreezeAudience($event,$incident,$notice,$revision,$role,$key,$publication,$snapshot);
+        } catch (DomainException $error) {
+            if ($error->getMessage()==='NOTICE_SANDBOX_ONLY') {
+                throw $error;
+            }
+            return $result;
+        } catch (InvalidArgumentException|JsonException|RuntimeException|TypeError) {
+            return $result;
+        }
+        $result['can_prepare']=($prior===null || (int)$prior['confirmed']===0) && $revision<4294967294;
+        if (in_array($result['state'],['absent','draft'],true)) {
+            $result['common']=$frozen['common'];
+        }
+        if ($result['state']==='draft' && $revision<4294967295 && brvtalNoticeMatches($prior,$frozen)) {
+            $result['can_confirm']=true;
+            $result['audience_hmac']=bin2hex($frozen['hmac']);
+        }
+        return $result;
+    } finally {
+        $db->rollBack();
+    }
 }
 
 function brvtalNoticeMutate(PDO $db,int $actor,int $epoch,array $raw): array
@@ -122,10 +221,7 @@ function brvtalNoticeMutate(PDO $db,int $actor,int $epoch,array $raw): array
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')->execute([$notice,$revision,$cmd['event_id'],$incident['cause'],$actor,
                 $kind,$template,$version,$published,$frozen['hmac'],BRVTAL_NOTICE_HMAC_VERSION,$count,BRVTAL_NOTICE_POLICY]);
         } else {
-            if (!hash_equals($prior['audience_hmac'],$frozen['hmac'])||(int)$prior['audience_hmac_version']!==BRVTAL_NOTICE_HMAC_VERSION
-                ||$prior['policy_version']!==BRVTAL_NOTICE_POLICY||(int)$prior['template_id']!==$template
-                ||(int)$prior['template_version_id']!==$version||$prior['template_first_published_at_utc']!==$published
-                ||(int)$prior['audience_count']!==$count) throw new DomainException('NOTICE_CONFLICT');
+            if (!brvtalNoticeMatches($prior,$frozen)) throw new DomainException('NOTICE_CONFLICT');
             if ((int)$prior['confirmed']===0) {
                 $db->prepare('UPDATE ticket_event_notice_revisions SET confirmed=1,confirmed_by_admin_id=?,confirmed_at_utc=UTC_TIMESTAMP(6)
                     WHERE notice_id=? AND revision=? AND confirmed=0')->execute([$actor,$notice,$revision]);
