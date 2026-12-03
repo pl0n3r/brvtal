@@ -235,6 +235,36 @@ window.BRVTALContentCore = {mount(root) {
 
 const API='/api/index.php';let events=[],artists=[],currentEvent=null,currentStep=1,csrf='',ticketRowSeq=0;
 const $=s=>root.querySelector(s), $$=s=>[...root.querySelectorAll(s)];
+const noticePanel=$('[data-event-notices]');
+let noticeSession=null,noticeGeneration=0;
+function resetEventNotices(){
+  ++noticeGeneration;
+  noticeSession?.dispose();
+  noticeSession=null;
+  if(noticePanel){
+    noticePanel.open=false;
+    noticePanel.querySelector('[data-notice-content]').replaceChildren();
+    noticePanel.querySelector('[data-notice-status]').textContent='Guarda el evento para consultar su expediente.';
+    noticePanel.querySelector('[data-notice-actions]').hidden=true;
+    noticePanel.querySelector('[data-notice-links]').hidden=true;
+  }
+}
+if(noticePanel)noticePanel.ontoggle=async()=>{
+  const generation=++noticeGeneration;
+  noticeSession?.dispose();noticeSession=null;
+  if(!noticePanel.open||!$('#eventModal').classList.contains('open'))return;
+  const event=currentEvent;
+  if(!event?.id)return;
+  const status=noticePanel.querySelector('[data-notice-status]');
+  status.textContent='Cargando expediente…';
+  try{
+    const module=await import('/discadmin/event-notices.js'+(BRVTAL_CONTENT_CORE_SCRIPT_SRC?new URL(BRVTAL_CONTENT_CORE_SCRIPT_SRC).search:''));
+    if(generation!==noticeGeneration||!noticePanel.isConnected||!noticePanel.open||currentEvent?.id!==event.id)return;
+    noticeSession=module.mount(noticePanel,{event,csrf,modal:$('#eventModal')});
+  }catch{
+    if(generation===noticeGeneration)status.textContent='No se pudo abrir Comunicados. Cierra y vuelve a abrir la sección.';
+  }
+};
 async function api(path,opts={}){const {headers:optHeaders,...rest}=opts;const r=await fetch(API+path,{credentials:'same-origin',...rest,headers:{'Content-Type':'application/json',...optHeaders}});let j;try{j=await r.json()}catch(_){throw new Error(`API ${r.status} returned invalid JSON`)}if(r.status===401){location.href='/discadmin/';throw new Error(j?.error||'Authentication required')}if(!r.ok||j?.ok===false)throw new Error(j?.error||`API request failed (${r.status})`);return j}
 function msg(text,ok=true,target='cc-notice'){const n=$('#'+target);n.textContent=text;n.className='notice show '+(ok?'ok':'err');setTimeout(()=>n.classList.remove('show'),5000)}
 function esc(v){return String(v??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
@@ -914,6 +944,7 @@ let eventEditorReady=Promise.resolve(null);
     $('#eventArtists').dataset.loadState=lineupState;
     const timetableRequestId=++timetableRequest;
     timetableState=id&&timetableEditor()?'loading':'ready';
+    resetEventNotices();
     originalOpenEvent(id);
     refreshTicketInventory(id);
     const insightsRequestId=++insightsRequest;
@@ -968,6 +999,7 @@ let eventEditorReady=Promise.resolve(null);
     if(result===true&&wasOpen&&!modal.classList.contains('open')){
       insightsRequest+=1;
       window.BRVTALEventInsights?.reset?.();
+      resetEventNotices();
     }
     return result;
   };
@@ -1016,5 +1048,15 @@ let eventEditorReady=Promise.resolve(null);
 
 $('#e_status')?.addEventListener('change',syncEventPublishScheduleControl);
 Object.assign(window.BRVTALContentCore, {openEvent,closeEvent,openEventHistory,syncEventPublishScheduleControl,loadEvents,loadArtists,addTicket,addTimetableRow,step,jumpStep,eventEditorRefresh,saveEvent,previewEvent,getCurrentEvent:()=>currentEvent,whenEventReady:()=>eventEditorReady,stageEventVersionRestore});
-return ready;
+return ready.then(async()=>{
+  const params=new URLSearchParams(location.search);
+  const id=Number(params.get('event_id'));
+  if(noticePanel&&root.isConnected&&params.get('module')==='events'&&params.get('view')==='notices'&&
+    Number.isSafeInteger(id)&&id>0&&events.some(event=>Number(event.id)===id)){
+    await window.BRVTALContentCore.openEvent(id);
+    if(root.isConnected&&Number(currentEvent?.id)===id&&$('#eventModal').classList.contains('open')){
+      jumpStep(4);noticePanel.open=true;noticePanel.querySelector('summary').focus();
+    }
+  }
+});
 }};
