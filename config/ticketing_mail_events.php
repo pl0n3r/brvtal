@@ -148,18 +148,49 @@ function brvtal_mail_history_list(PDO $pdo, array $filters, int $adminId): array
         if (isset($filters[$key])) {
             $value=filter_var($filters[$key],FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]);
             if ($value===false) throw new InvalidArgumentException('MAIL_INVALID_FILTER');
-            $where[]=$key.'=?';$values[]=$value;
+            $where[]='h.'.$key.'=?';$values[]=$value;
         }
     }
     if (!$where) throw new InvalidArgumentException('MAIL_FILTER_REQUIRED');
     $limit=filter_var($filters['limit'] ?? 25,FILTER_VALIDATE_INT,['options'=>['min_range'=>1,'max_range'=>100]]);
     $cursor=filter_var($filters['before_id'] ?? PHP_INT_MAX,FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]);
     if ($limit===false || $cursor===false) throw new InvalidArgumentException('MAIL_INVALID_PAGE');
-    $sql='SELECT id,message_key,template_key,recipient_hint,event_id,buyer_id,order_id,ticket_id,
-      actor_kind,resend_email_id,delivery_state,state_at,created_at,redacted_at
-      FROM ticket_mail_history WHERE id<? AND '.implode(' AND ',$where).' ORDER BY id DESC LIMIT '.(int)$limit;
+    // The outbox is local processing evidence, not provider delivery evidence.
+    // Keep the historical scope, receipt and delivery state unchanged. The
+    // binary key comparison also rejects case changes and trailing-space drift.
+    $sql="SELECT h.id,h.message_key,h.template_key,h.recipient_hint,h.event_id,h.buyer_id,h.order_id,h.ticket_id,
+      h.actor_kind,h.resend_email_id,h.delivery_state,h.state_at,h.created_at,h.redacted_at,
+      o.state AS local_state,o.last_error_code AS local_reason,
+      TIMESTAMPDIFF(SECOND,o.updated_at,UTC_TIMESTAMP()) AS local_age_seconds
+      FROM ticket_mail_history h LEFT JOIN ticket_mail_outbox o
+        ON o.id=h.outbox_id AND BINARY o.message_key=BINARY h.message_key
+        AND (o.provider_message_id IS NULL OR h.resend_email_id IS NULL
+             OR BINARY o.provider_message_id=BINARY h.resend_email_id)
+      WHERE h.id<? AND ".implode(' AND ',$where).' ORDER BY h.id DESC LIMIT '.(int)$limit;
     $stmt=$pdo->prepare($sql);$stmt->execute([$cursor,...$values]);
-    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    $states=['queued','retry','sending','suppressed','failed','uncertain','accepted'];
+    // Fixed codes emitted by the worker and its pre-dispatch domain fences.
+    // Never pass arbitrary persisted error text through to the history API.
+    $reasons=['rate_limited','provider_5xx','network_unknown','receipt_unknown','provider_rejected',
+        'invalid_configuration','transport_disabled','transport_unavailable','waitlist_seal_invalid',
+        'recipient_not_allowlisted','unspecified','waitlist_disabled','waitlist_ineligible',
+        'consent_revoked','waitlist_buyer_ineligible','waitlist_event_closed','waitlist_token_stale',
+        'waitlist_expired','recovery_relation_invalid','legacy_reminder_undetermined','recovery_disabled',
+        'window_unavailable','recovery_recipient_changed','recovery_generation_unbound','order_not_pending',
+        'checkout_expired','outside_window','consent_unavailable','payment_confirmed'];
+    $items=$stmt->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($items as &$item) {
+        $known=in_array($item['local_state'],$states,true);
+        if (!$known) $item['local_state']='unknown';
+        $item['local_reason']=$known && in_array($item['local_reason'],$reasons,true)
+            ? $item['local_reason'] : null;
+        // Age measures the last local outbox update, not provider delivery or
+        // time spent in this state; no timestamp is guessed for unknown rows.
+        $age=$item['local_age_seconds'];
+        $item['local_age_seconds']=$known && $age!==null && (int)$age>=0 ? (int)$age : null;
+    }
+    unset($item);
+    return $items;
 }
 /** Redact the minimised recipient on retention expiry; keep status and ids. */
 function brvtal_mail_history_redact_expired(PDO $pdo): int {

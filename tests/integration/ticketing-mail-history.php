@@ -135,6 +135,95 @@ catch (RuntimeException $e) {mail_t11_assert($e->getMessage()==='MAIL_PRIVACY_NO
 // It runs within the existing T11 database gate, without any provider or production account.
 putenv('BRVTAL_TICKET_MAIL_TESTING=1');
 putenv('BRVTAL_TICKET_MAIL_WEBHOOK_SECRET='.$secret);
+// #2439: local processing evidence is an additive, read-only projection.
+$localFixtures=[
+    'suppressed'=>'recipient_not_allowlisted','queued'=>null,'retry'=>'provider_5xx','sending'=>null,
+    'failed'=>'provider_rejected',
+    'uncertain'=>'receipt_unknown','accepted'=>null,
+    'unknown_code'=>'private_error@example.test',
+    'missing'=>null,'mismatch'=>'recipient_not_allowlisted','provider_mismatch'=>null,
+    'future'=>null,'invalid_state'=>null,
+];
+$localIds=[];
+$insertLocal=$pdo->prepare("INSERT INTO ticket_mail_outbox
+    (message_key,payload_hash,related_ref,recipient_email,subject,body_text,state,last_error_code,provider_message_id)
+    VALUES (?,REPEAT('d',64),'entry:50','private-fixture@example.test','PRIVATE_SUBJECT','PRIVATE_BODY',?,?,?)");
+foreach ($localFixtures as $name=>$reason) {
+    $state=match($name) {
+        'unknown_code'=>'failed','missing','mismatch','future','suppressed'=>'queued',
+        'provider_mismatch'=>'accepted','invalid_state'=>'unrecognized',default=>$name,
+    };
+    $provider=match($name) {'uncertain'=>'synthetic-late-2439','accepted'=>'synthetic-accepted-2439',
+        'provider_mismatch'=>'synthetic-old-2439',default=>null};
+    $insertLocal->execute(['fixture:2439:'.$name,$state,$name==='suppressed'?null:$reason,$provider]);
+    $outbox=(int)$pdo->lastInsertId();
+    $localIds[$name]=brvtal_mail_history_record($pdo,$outbox,['event_id'=>50,'buyer_id'=>60,'order_id'=>70,'ticket_id'=>80]);
+    if ($name==='suppressed') {
+        require_once __DIR__.'/../../config/ticketing_mail_outbox.php';
+        $hadConfig=array_key_exists('config',$GLOBALS);$savedConfig=$GLOBALS['config']??null;
+        $GLOBALS['config']=['ticketing'=>['mail'=>['testing'=>'1','mode'=>'test','test_recipients'=>'allowed@example.test']]];
+        $transportCalls=0;
+        try {
+            $transport=static function () use (&$transportCalls): array {
+                ++$transportCalls;return ['status'=>503,'body'=>'{}'];
+            };
+            mail_t11_assert(brvtal_ticket_mail_deliver_one($pdo,$transport)==='suppressed'
+                && $transportCalls===0,'actual local denial never reaches transport');
+        } finally {
+            if ($hadConfig) $GLOBALS['config']=$savedConfig;
+            else unset($GLOBALS['config']);
+        }
+    }
+    if ($name==='missing') $pdo->prepare('DELETE FROM ticket_mail_outbox WHERE id=?')->execute([$outbox]);
+    if ($name==='mismatch') {
+        // Same key on another ID must not match; case-only mismatch on the old ID must not match either.
+        $pdo->prepare('UPDATE ticket_mail_outbox SET message_key=? WHERE id=?')->execute(['Fixture:2439:mismatch',$outbox]);
+        $insertLocal->execute(['fixture:2439:mismatch','suppressed','recipient_not_allowlisted',null]);
+    }
+    if ($name==='provider_mismatch') $pdo->prepare('UPDATE ticket_mail_outbox SET provider_message_id=? WHERE id=?')
+        ->execute(['synthetic-other-2439',$outbox]);
+    $pdo->prepare('UPDATE ticket_mail_outbox SET updated_at=DATE_ADD(UTC_TIMESTAMP(),INTERVAL ? SECOND) WHERE id=?')
+        ->execute([$name==='future'?300:-120,$outbox]);
+}
+$late=json_encode(['type'=>'email.delivered','created_at'=>gmdate('c',$now),
+    'data'=>['email_id'=>'synthetic-late-2439']],JSON_THROW_ON_ERROR);
+mail_t11_assert(brvtal_mail_webhook_process($pdo,$late,$sign('msg_late_2439',$late,$now),$secret,$now)===200,'late receipt');
+$snapshot=static function () use ($pdo): string {
+    $rows=[];
+    foreach (['ticket_mail_outbox','ticket_mail_history','ticket_mail_provider_events'] as $table) {
+        $rows[]=$pdo->query('SELECT * FROM '.$table.' ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
+    }
+    return hash('sha256',serialize($rows));
+};
+$beforeLocalReads=$snapshot();
+$localRows=brvtal_mail_history_list($pdo,['event_id'=>50],1);
+$byId=array_column($localRows,null,'id');
+mail_t11_assert(count($byId)===count($localFixtures),'left join retains all history rows');
+foreach ($localFixtures as $name=>$reason) {
+    $row=$byId[$localIds[$name]];
+    $expected=match($name) {
+        'unknown_code'=>'failed','future'=>'queued',
+        'missing','mismatch','provider_mismatch','invalid_state'=>'unknown',default=>$name,
+    };
+    mail_t11_assert($row['local_state']===$expected,'local state '.$name);
+    mail_t11_assert($row['local_reason']===($expected==='unknown'||$name==='unknown_code'?null:$reason),'safe reason '.$name);
+    $age=$row['local_age_seconds'];
+    mail_t11_assert($expected==='unknown'||$name==='future' ? $age===null : is_int($age)&&$age>=120,'age '.$name);
+    mail_t11_assert(!array_key_exists('recipient_email',$row)&&!array_key_exists('body_text',$row)
+        &&!array_key_exists('subject',$row)&&!array_key_exists('last_error_code',$row)
+        &&!array_key_exists('provider_message_id',$row)&&!array_key_exists('recipient_digest',$row),'no extra PII '.$name);
+}
+mail_t11_assert($byId[$localIds['suppressed']]['delivery_state']==='queued'
+    && $byId[$localIds['suppressed']]['resend_email_id']===null,'local suppression without delivery');
+mail_t11_assert($byId[$localIds['accepted']]['delivery_state']==='accepted','accepted not delivered');
+mail_t11_assert($byId[$localIds['uncertain']]['delivery_state']==='delivered'
+    && $byId[$localIds['uncertain']]['resend_email_id']==='synthetic-late-2439','late receipt independent of uncertainty');
+foreach (['event_id'=>50,'buyer_id'=>60,'order_id'=>70,'ticket_id'=>80] as $filter=>$value) {
+    $first=brvtal_mail_history_list($pdo,[$filter=>$value,'limit'=>2],2);
+    $second=brvtal_mail_history_list($pdo,[$filter=>$value,'limit'=>2,'before_id'=>(int)$first[1]['id']],2);
+    mail_t11_assert(array_column([...$first,...$second],'id')===array_slice(array_column($localRows,'id'),0,4),'cursor '.$filter);
+}
+mail_t11_assert($snapshot()===$beforeLocalReads,'projection does not mutate history, outbox or receipts');
 $httpDir=sys_get_temp_dir().'/brvtal-mail-history-http-'.bin2hex(random_bytes(6));
 mail_t11_assert(mkdir($httpDir,0700),'create isolated HTTP fixture');
 $fixtureConfig=$httpDir.'/config.php';
@@ -199,7 +288,7 @@ try {
         $opts=['http'=>['method'=>$method,'ignore_errors'=>true,'timeout'=>8,
             'header'=>implode("\r\n",$headers),'content'=>$body]];
         $response=file_get_contents($url,false,stream_context_create($opts));
-        $responseHeaders=$http_response_header;
+        $responseHeaders=http_get_last_response_headers()??[];
         mail_t11_assert($response!==false && count($responseHeaders)>0,'HTTP transport');
         preg_match('/^HTTP\/[0-9.]+ ([0-9]{3})/',(string)$responseHeaders[0],$match);
         return [(int)($match[1]??0),(string)$response,$responseHeaders];
@@ -240,6 +329,22 @@ try {
         [$invalidStatus]=$request('GET',$origin.'/api/ticketing/webhook-resend.php?event_id=invalid',
             ['Cookie: '.$cookie]);
         mail_t11_assert($invalidStatus===422,'HTTP filter check');
+        [$localStatus,$localBody]=$request('GET',$origin.'/api/ticketing/webhook-resend.php?event_id=50',
+            ['Cookie: '.$cookie]);
+        $httpItems=json_decode($localBody,true,flags:JSON_THROW_ON_ERROR)['items']??[];
+        $httpById=array_column($httpItems,null,'id');
+        mail_t11_assert($localStatus===200 && count($httpById)===count($localFixtures)
+            && $httpById[$localIds['suppressed']]['local_state']==='suppressed'
+            && $httpById[$localIds['uncertain']]['delivery_state']==='delivered'
+            && $httpById[$localIds['mismatch']]['local_state']==='unknown','HTTP local projection');
+        foreach (['PRIVATE_BODY','PRIVATE_SUBJECT','private-fixture@example.test','private_error@example.test'] as $secretMarker)
+            mail_t11_assert(!str_contains($localBody,$secretMarker),'HTTP no raw local data');
+        mail_t11_assert($snapshot()===$beforeLocalReads,'HTTP GET is read-only');
+        $pdo->prepare("UPDATE admins SET staff_role='door' WHERE id=?")->execute([$authorizedId]);
+        [$denied,$deniedBody]=$request('GET',$origin.'/api/ticketing/webhook-resend.php?event_id=50',
+            ['Cookie: '.$cookie]);
+        mail_t11_assert($denied===403&&!str_contains($deniedBody,'"items"'),'HTTP role revoked');
+        $pdo->prepare('UPDATE admins SET staff_role=? WHERE id=?')->execute([$authorizedId===1?'admin':'owner',$authorizedId]);
     }
     $httpRaw=json_encode(['type'=>'email.delivered','created_at'=>gmdate('c',$now),
         'data'=>['email_id'=>'synthetic-http-2107','to'=>['safe@example.test']]],
