@@ -57,7 +57,9 @@ function brvtalWorkerBacklogAggregate(PDO $db, string $sql, string $clock): arra
  */
 function brvtalWorkerBacklogIssue(PDO $db, DateTimeImmutable $utc): array
 {
-    return brvtalWorkerBacklogAggregate($db, "
+    return brvtalWorkerBacklogAggregate(
+        $db,
+        "
         SELECT COUNT(*) AS total_rows,
             COUNT(CASE WHEN state IS NULL OR state NOT IN ('pending','failed','processing','done')
                 OR attempts IS NULL OR attempts < 0
@@ -79,7 +81,9 @@ function brvtalWorkerBacklogIssue(PDO $db, DateTimeImmutable $utc): array
         FROM (SELECT state, attempts, created_at_utc, next_attempt_at_utc
             FROM ticket_issue_outbox LIMIT 100001) AS jobs
         CROSS JOIN (SELECT CAST(? AS DATETIME(6)) AS clock) AS snapshot
-        ", $utc->format('Y-m-d H:i:s.u'));
+        ",
+        $utc->format('Y-m-d H:i:s.u')
+    );
 }
 
 /** Same strict lease/window bounds as mail claim and stale reconciliation.
@@ -95,7 +99,9 @@ function brvtalWorkerBacklogMail(PDO $db, DateTimeImmutable $utc): array
         AND ((state='sending' AND locked_until IS NOT NULL AND locked_until < clock)
             OR (state IN ('queued','retry') AND
                 (attempts >= 5 OR first_attempt_at <= DATE_SUB(clock, INTERVAL 23 HOUR))))";
-    return brvtalWorkerBacklogAggregate($db, "
+    return brvtalWorkerBacklogAggregate(
+        $db,
+        "
         SELECT COUNT(*) AS total_rows,
             COUNT(CASE WHEN state IS NULL OR state NOT IN
                 ('queued','retry','sending','accepted','failed','uncertain','suppressed')
@@ -121,7 +127,9 @@ function brvtalWorkerBacklogMail(PDO $db, DateTimeImmutable $utc): array
                 locked_until, provider_message_id, accepted_at
             FROM ticket_mail_outbox LIMIT 100001) AS jobs
         CROSS JOIN (SELECT CAST(? AS DATETIME) AS clock) AS snapshot
-        ", $utc->format('Y-m-d H:i:s'));
+        ",
+        $utc->format('Y-m-d H:i:s')
+    );
 }
 
 /**
