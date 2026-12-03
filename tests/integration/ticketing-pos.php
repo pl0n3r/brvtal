@@ -1,9 +1,12 @@
 <?php
 declare(strict_types=1);
+// @brvtal-ci database
 require_once __DIR__.'/../../config/ticketing_pos.php';
 require_once __DIR__.'/../../config/ticketing_checkin.php';
 require_once __DIR__.'/../../config/migrations.php';
 require_once __DIR__.'/../../config/migration_reconcile.php';
+define('BRVTAL_T19_LIBRARY_ONLY',true);
+require_once __DIR__.'/../../api/ticketing/admin-entries.php';
 function posAssert(bool $v,string $why): void {
     if (!$v) throw new RuntimeException('T24 POS: '.$why);
 }
@@ -219,7 +222,7 @@ $ddl=[
       UNIQUE KEY uq_t03_ticket_type_event(id,event_id)) ENGINE=InnoDB",
   "CREATE TABLE ticket_buyers (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
       public_id BINARY(16),email VARCHAR(190) NULL UNIQUE,full_name VARCHAR(120),
-      status VARCHAR(24)) ENGINE=InnoDB",
+      status VARCHAR(24),consent_version VARCHAR(40) NULL,consent_recorded_at DATETIME NULL) ENGINE=InnoDB",
   "CREATE TABLE ticket_orders (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
       public_id BINARY(16),buyer_id BIGINT UNSIGNED,event_id INT UNSIGNED,
       checkout_key_hash CHAR(64) UNIQUE,status VARCHAR(24),currency CHAR(3),total_cop BIGINT UNSIGNED,
@@ -238,7 +241,7 @@ $ddl=[
   "CREATE TABLE ticket_entry_credentials(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
       entry_id BIGINT UNSIGNED,version INT UNSIGNED,token_hash BINARY(32),
       created_at_utc DATETIME(6) NOT NULL,
-      status VARCHAR(24) NOT NULL DEFAULT 'active') ENGINE=InnoDB",
+      status VARCHAR(24) NOT NULL DEFAULT 'active',revoked_at_utc DATETIME(6) NULL) ENGINE=InnoDB",
   "CREATE TABLE ticket_payment_attempts (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
       order_id BIGINT UNSIGNED,provider VARCHAR(24),status VARCHAR(24),
       provider_transaction_id VARCHAR(120)) ENGINE=InnoDB",
@@ -257,6 +260,8 @@ $ddl=[
       credential_version INT UNSIGNED NULL,operator_admin_id INT UNSIGNED,
       device_id VARCHAR(96),outcome VARCHAR(24),reason_code VARCHAR(40) NULL,
       attempted_at_utc DATETIME(6)) ENGINE=InnoDB",
+  "CREATE TABLE ticket_mail_outbox(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,message_key VARCHAR(128) UNIQUE,payload_hash CHAR(64),related_ref VARCHAR(128),recipient_email VARCHAR(190),subject VARCHAR(255),body_text TEXT,next_attempt_at DATETIME,created_at DATETIME,updated_at DATETIME,provider_message_id VARCHAR(128) NULL,state VARCHAR(20) DEFAULT 'queued') ENGINE=InnoDB",
+  "CREATE TABLE ticket_mail_history(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,outbox_id BIGINT UNSIGNED UNIQUE,message_key VARCHAR(128),template_key VARCHAR(64),recipient_hint VARCHAR(190),recipient_digest CHAR(64),event_id INT,buyer_id BIGINT,order_id BIGINT,ticket_id BIGINT,actor_kind VARCHAR(12),resend_email_id VARCHAR(128),delivery_state VARCHAR(20),retention_until DATETIME,state_at DATETIME NULL,created_at DATETIME DEFAULT CURRENT_TIMESTAMP,redacted_at DATETIME NULL) ENGINE=InnoDB",
 ];
 foreach($ddl as $sql) $db->exec($sql);
 foreach(['migration_ticketing_reservations_01.sql','migration_ticketing_pos_01.sql','migration_ticketing_pos_receipts_01.sql'] as $path) {
@@ -503,6 +508,109 @@ try {
         'verified wallet order QR accepted at door');
     posAssert(brvtal_ticket_issue_consume($db,(int)$job['id'])['state']==='duplicate',
         'issuance idempotency does not duplicate QR');
+    // #2441: use the other genuinely issued entry of this same offline order.
+    // No new issuer, no Wompi charge, no inferred consent or real recipient.
+    $secondTicket=$issued['tickets'][1];
+    $entryQuery=$db->prepare('SELECT id,order_item_id FROM ticket_entries WHERE public_id=UNHEX(?)');
+    $entryQuery->execute([$secondTicket['public_id']]);
+    $entryRow=$entryQuery->fetch(PDO::FETCH_ASSOC);
+    posAssert(is_array($entryRow),'offline entry identity');
+    $entryId=(int)$entryRow['id'];
+    $itemId=(int)$entryRow['order_item_id'];
+    $oldQr='BRVTAL:T1:'.$secondTicket['public_id'].':'.$secondTicket['token'];
+    $mutate=static fn(string $key,string $role='superadmin')=>brvtalTicketAdminEntryMutation(
+        $db,$entryId,1,$role,'reissue','lost','t24-reissue-fixture-'.$key);
+    posDenies(static fn()=>$mutate('flag-off'),'PAYMENT_UNVERIFIED');
+    putenv('BRVTAL_INTEGRATION_TESTS=1');
+    putenv('BRVTAL_TICKET_MAIL_TESTING=1');
+    $GLOBALS['config']['security']['encryption_key']=str_repeat('P',48);
+    try {
+        $db->exec((string)file_get_contents(__DIR__.'/../../database/migration_ticket_entry_secret_01.sql'));
+        $db->prepare("UPDATE ticket_buyers b JOIN ticket_orders o ON o.buyer_id=b.id
+            SET b.consent_version='fixture-v1',b.consent_recorded_at=UTC_TIMESTAMP() WHERE o.id=?")
+            ->execute([$created['order_id']]);
+        $state=static function()use($db,$entryId):array {
+            $q=$db->prepare('SELECT version,status,token_hash,token_encrypted,revoked_at_utc
+                FROM ticket_entry_credentials WHERE entry_id=? ORDER BY version');
+            $q->execute([$entryId]);
+            return [$q->fetchAll(PDO::FETCH_ASSOC),
+                (int)$db->query('SELECT COUNT(*) FROM ticket_checkins')->fetchColumn(),
+                (int)$db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn(),
+                (int)$db->query('SELECT COUNT(*) FROM ticket_mail_history')->fetchColumn()];
+        };
+        $baseline=$state();
+        posDenies(static fn()=>$mutate('wrong-role','door'),'FORBIDDEN');
+        $outboxState=$db->prepare('UPDATE ticket_issue_outbox SET state=? WHERE id=?');
+        $outboxState->execute(['pending',$job['id']]);
+        posDenies(static fn()=>$mutate('not-issued'),'PAYMENT_UNVERIFIED');
+        $outboxState->execute(['done',$job['id']]);
+        $lineEvent=$db->prepare('UPDATE ticket_order_items SET event_id=? WHERE id=?');
+        $lineEvent->execute([999,$itemId]);
+        posDenies(static fn()=>$mutate('wrong-event'),'PAYMENT_UNVERIFIED');
+        $lineEvent->execute([6,$itemId]);
+        $entryType=$db->prepare('UPDATE ticket_entries SET ticket_type_id=? WHERE id=?');
+        $entryType->execute([999,$entryId]);
+        posDenies(static fn()=>$mutate('wrong-type'),'PAYMENT_UNVERIFIED');
+        $entryType->execute([10,$entryId]);
+        // Even valid signed Wompi evidence must not authorize a mixed channel.
+        $db->prepare("INSERT INTO ticket_payment_attempts(order_id,provider,status,provider_transaction_id)
+            VALUES (?,'wompi','approved','synthetic-mixed')")->execute([$created['order_id']]);
+        $attemptId=(int)$db->lastInsertId();
+        $db->prepare("INSERT INTO ticket_payment_webhook_events(attempt_id,provider_transaction_id,signed_status)
+            VALUES (?,'synthetic-mixed','APPROVED')")->execute([$attemptId]);
+        $bindAttempt=$db->prepare('UPDATE ticket_issue_outbox SET payment_attempt_id=? WHERE id=?');
+        $bindAttempt->execute([$attemptId,$job['id']]);
+        posDenies(static fn()=>$mutate('mixed-proof'),'PAYMENT_UNVERIFIED');
+        $bindAttempt->execute([null,$job['id']]);
+        posDenies(static fn()=>$mutate('mixed-attempt'),'PAYMENT_UNVERIFIED');
+        $db->prepare('DELETE FROM ticket_payment_webhook_events WHERE attempt_id=?')->execute([$attemptId]);
+        $db->prepare('DELETE FROM ticket_payment_attempts WHERE id=?')->execute([$attemptId]);
+        $email=$db->prepare('UPDATE ticket_buyers b JOIN ticket_orders o ON o.buyer_id=b.id
+            SET b.email=? WHERE o.id=?');
+        $email->execute([null,$created['order_id']]);
+        posDenies(static fn()=>$mutate('missing-email'),'BUYER_CONSENT_REQUIRED');
+        $email->execute([$manual['buyer_email'],$created['order_id']]);
+        posAssert($state()===$baseline,'all failed proof/permission/contact paths preserve state');
+
+        $db->exec("CREATE TRIGGER t24_reissue_fail_mail BEFORE INSERT ON ticket_mail_outbox
+            FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic reissue rollback'");
+        try {
+            try {$mutate('retry');posAssert(false,'expected mail rollback');}
+            catch (PDOException $error) {posAssert($error->getCode()==='45000','mail queue failure');}
+            posAssert($state()===$baseline,'rollback restores credential and no audit/mail');
+        } finally {$db->exec('DROP TRIGGER t24_reissue_fail_mail');}
+        $rotation=$mutate('retry');
+        $newQr=$rotation['qr'];
+        $parsed=brvtalTicketCheckinQr($newQr);
+        $after=$state();
+        posAssert(is_array($parsed) && $newQr!==$oldQr && count($after[0])===2
+            && $after[0][0]['status']==='revoked' && $after[0][0]['revoked_at_utc']!==null
+            && $after[0][1]['status']==='active' && (int)$after[0][1]['version']===2,
+            'single replacement and original revoked');
+        $secret=brvtal_ticket_issue_open_token($after[0][1]['token_encrypted'],hex2bin($secondTicket['public_id']));
+        posAssert(hash_equals($parsed['hash'],$after[0][1]['token_hash'])
+            && hash_equals($parsed['hash'],hash('sha256',$secret,true)),
+            'stored encrypted credential recovers exactly the new QR');
+        posAssert($after[1]===$baseline[1]+1 && $after[2]===$baseline[2]+1
+            && $after[3]===$baseline[3]+1,'one audit and one notification with history');
+        $replayRotation=$mutate('retry');
+        posAssert($replayRotation['replayed'] && $replayRotation['qr']===null && $state()===$after,
+            'lost response replay preserves ciphertext and side effects');
+        posAssert(brvtalTicketCheckinConsume($db,6,2,'offline-reader',$oldQr,$doorClock)['reason']==='credential_revoked',
+            'old POS QR revoked');
+        posAssert(brvtalTicketCheckinConsume($db,6,2,'offline-reader',$newQr,$doorClock)['ok'],
+            'reissued POS QR admits once');
+        posAssert(brvtalTicketCheckinConsume($db,6,2,'offline-reader',$newQr,$doorClock)['reason']==='already_used',
+            'reissued POS QR cannot be reused');
+        posAssert(!str_contains((string)$db->query('SELECT body_text FROM ticket_mail_outbox')->fetchColumn(),$newQr),
+            'notification contains no QR plaintext');
+        posAssert((int)$db->query('SELECT COUNT(*) FROM ticket_payment_attempts')->fetchColumn()===0,
+            'offline reissue creates no Wompi proof');
+    } finally {
+        unset($GLOBALS['config']['security']['encryption_key']);
+        putenv('BRVTAL_TICKET_MAIL_TESTING');
+        putenv('BRVTAL_INTEGRATION_TESTS=0');
+    }
 } finally {putenv('BRVTAL_INTEGRATION_TESTS=1');}
 putenv('BRVTAL_INTEGRATION_TESTS=0');
 try {
@@ -730,3 +838,4 @@ try {
     $server->exec("DROP DATABASE `$negativeName`");
 }
 echo "T24 POS quote snapshot DDL twice, historical NULLs, proof and negative drift OK.\n";
+echo "BRVTAL_MARKED_DATABASE_PASS: ticketing-pos.php\n";
