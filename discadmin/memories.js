@@ -32,7 +32,7 @@
 
   // The only external cover allowed: YouTube's own thumbnail for an 11-character video ID.
   const youtubeThumbnail = id => /^[A-Za-z0-9_-]{11}$/.test(String(id || ''))
-    ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : '';
+    ? `https://i.ytimg.com/vi/${encodeURIComponent(String(id))}/hqdefault.jpg` : '';
   const isYoutubeThumbnail = value => /^https:\/\/i\.ytimg\.com\/vi\/[A-Za-z0-9_-]{11}\/hqdefault\.jpg$/.test(String(value || ''));
 
   const normalizePath = value => {
