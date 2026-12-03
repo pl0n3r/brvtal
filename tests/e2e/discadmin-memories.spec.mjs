@@ -40,6 +40,7 @@ async function mount(page) {
     release:{state:'ready',items:[]},
   };
 
+  await page.route('https://i.ytimg.com/**', route => route.fulfill({status:200,contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64')}));
   await page.route('**/uploads/media/**', route => route.fulfill({status:200,contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64')}));
   await page.route('**/api/memories.php**', async route => {
     const request = route.request();
@@ -54,6 +55,19 @@ async function mount(page) {
     if (method === 'GET' && action === 'list') return route.fulfill({contentType:'application/json',body:JSON.stringify({ok:true,data:memories,relations_ready:true})});
     if (method === 'GET' && action === 'available') return route.fulfill({contentType:'application/json',body:JSON.stringify({ok:true,data:available})});
     if (method === 'GET' && action === 'catalog') return route.fulfill({contentType:'application/json',body:JSON.stringify({ok:true,data:relationCatalog,relations_ready:true})});
+    if (method === 'POST' && action === 'create' && !Number(body.media_id)) {
+      // Server contract: a YouTube link alone registers its thumbnail as a published cover.
+      const ytId = /(?:v=|live\/|youtu\.be\/)([A-Za-z0-9_-]{11})/.exec(body.youtube_url || '')?.[1] || '';
+      const cover = `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
+      if (memories.some(item => item.file_path === cover)) return route.fulfill({status:422,contentType:'application/json',body:JSON.stringify({ok:false,error:'YOUTUBE_ALREADY_CURATED'})});
+      const next = {
+        id:22,media_id:30,youtube_id:ytId,title:body.title || 'Video de YouTube',context:body.context,status:body.status,sort_order:body.sort_order,
+        media_type:'image',media_title:'YouTube '+ytId,file_path:cover,mime_type:'image/jpeg',file_size:0,
+        alt_text:'Miniatura de YouTube',media_status:'published',relations:[],
+      };
+      memories.push(next);
+      return route.fulfill({status:201,contentType:'application/json',body:JSON.stringify({ok:true,data:next})});
+    }
     if (method === 'POST' && action === 'create') {
       const source = available.find(item => item.id === Number(body.media_id));
       const next = {
@@ -209,13 +223,13 @@ test('#2443 Memorias en español: la vista previa de video pinta su primer cuadr
   await expect(page.locator('[data-memories-status]')).toHaveText('2 MEMORIAS');
 });
 
-test('#2443 un enlace de transmisión de YouTube (live) se guarda eligiendo una imagen de portada', async ({ page }) => {
+test('#2443 un enlace de transmisión de YouTube (live) acepta además una imagen propia de portada', async ({ page }) => {
   const state = await mount(page);
   await page.getByRole('button', {name:'MEMORIAS'}).click();
   await page.getByRole('button', {name:'+ AGREGAR MEMORIA'}).click();
   const link = 'https://www.youtube.com/live/QBb7zKo6Ljk?si=iddWLCbkbPa';
   await page.locator('[data-memories-picker-youtube]').fill(link);
-  await expect(page.locator('[data-memories-picker-hint]')).toHaveText('Ahora toca una imagen: será la portada del video de YouTube. La memoria se crea al tocarla.');
+  await expect(page.locator('[data-memories-picker-hint]')).toHaveText('Si prefieres otra portada, toca una imagen de la lista.');
   await expect(page.getByRole('button', {name:/New floor clip/})).toBeDisabled();
   await expect(page.getByRole('button', {name:/New floor clip/})).toContainText('NO SIRVE DE PORTADA');
   await page.getByRole('button', {name:/Cover libre/}).click();
@@ -235,4 +249,42 @@ test('#2443 un enlace que no es de YouTube se explica y no crea nada', async ({ 
   await page.getByRole('button', {name:/Cover libre/}).click();
   await expect(hint).toHaveText('El enlace de YouTube no es válido. Copia el enlace del video desde YouTube.');
   expect(state.requests.filter(entry => entry.method === 'POST')).toHaveLength(0);
+});
+
+test('#2478 con solo el enlace de YouTube se crea la memoria con su miniatura, sin elegir imagen', async ({ page }) => {
+  const state = await mount(page);
+  await page.getByRole('button', {name:'MEMORIAS'}).click();
+  await page.getByRole('button', {name:'+ AGREGAR MEMORIA'}).click();
+  const ready = page.locator('[data-memories-youtube-ready]');
+  await expect(ready).toBeHidden();
+  const link = 'https://www.youtube.com/watch?v=khhwetNaEkU';
+  await page.locator('[data-memories-picker-youtube]').fill(link);
+  await expect(ready).toBeVisible();
+  await expect(ready.locator('img')).toHaveAttribute('src', 'https://i.ytimg.com/vi/khhwetNaEkU/hqdefault.jpg');
+  await page.getByRole('button', {name:'CREAR MEMORIA'}).click();
+  await expect(page.getByRole('dialog', {name:'Elegir archivo para una memoria'})).toHaveCount(0);
+  const create = state.requests.find(entry => entry.method === 'POST' && entry.action === 'create');
+  expect(create.body).toMatchObject({media_id:0, youtube_url:link, title:'', status:'draft'});
+  const card = page.locator('[data-memory-id="22"]');
+  await expect(card.locator('.memory-admin-preview img')).toHaveAttribute('src', 'https://i.ytimg.com/vi/khhwetNaEkU/hqdefault.jpg');
+  await expect(card.locator('.memory-admin-badge')).toHaveText('YOUTUBE');
+  await expect(card.locator('.memory-admin-meta')).toHaveText('PORTADA: MINIATURA DE YOUTUBE');
+  await expect(card.locator('[data-memory-title]')).toHaveValue('Video de YouTube');
+  await expect(card.locator('[data-memory-youtube-url]')).toHaveValue(link);
+});
+
+test('#2478 Enter en el enlace crea la memoria y un video repetido avisa una sola vez en español', async ({ page }) => {
+  const state = await mount(page);
+  await page.getByRole('button', {name:'MEMORIAS'}).click();
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await page.getByRole('button', {name:'+ AGREGAR MEMORIA'}).click();
+    await page.locator('[data-memories-picker-youtube]').fill('https://youtu.be/khhwetNaEkU');
+    await page.locator('[data-memories-picker-youtube]').press('Enter');
+  }
+  const hint = page.locator('[data-memories-picker-hint]');
+  await expect(hint).toHaveText('Ese video de YouTube ya está en Memorias.');
+  await expect(hint).toHaveAttribute('data-kind', 'error');
+  expect(await page.evaluate(() => window.__error)).toBe('Ese video de YouTube ya está en Memorias.');
+  expect(state.requests.filter(entry => entry.method === 'POST')).toHaveLength(2);
+  await expect(page.locator('[data-memory-id="22"]')).toHaveCount(1);
 });

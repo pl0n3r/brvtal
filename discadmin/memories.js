@@ -20,6 +20,9 @@
     INVALID_YOUTUBE_URL:'El enlace de YouTube no es válido. Copia el enlace del video desde YouTube.',
     YOUTUBE_COVER_MUST_BE_IMAGE:'La portada de un video de YouTube tiene que ser una imagen.',
     MEDIA_NOT_PUBLIC:'El archivo está en borrador en la Biblioteca de medios. Publícalo primero.',
+    YOUTUBE_ALREADY_CURATED:'Ese video de YouTube ya está en Memorias.',
+    MEDIA_ALREADY_CURATED:'Ese archivo ya está en Memorias.',
+    MEMORIES_YOUTUBE_MIGRATION_REQUIRED:'Falta actualizar la base de datos para usar videos de YouTube.',
     INVALID_STATUS:'Estado no válido.',
   };
   const readableError = error => {
@@ -27,9 +30,15 @@
     return errorMessages[code] || 'No se pudo completar: ' + code.replaceAll('_',' ').toLowerCase() + '.';
   };
 
+  // The only external cover allowed: YouTube's own thumbnail for an 11-character video ID.
+  const youtubeThumbnail = id => /^[A-Za-z0-9_-]{11}$/.test(String(id || ''))
+    ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : '';
+  const isYoutubeThumbnail = value => /^https:\/\/i\.ytimg\.com\/vi\/[A-Za-z0-9_-]{11}\/hqdefault\.jpg$/.test(String(value || ''));
+
   const normalizePath = value => {
     const raw = String(value || '').trim();
     if (!raw) return '';
+    if (isYoutubeThumbnail(raw)) return raw;
     try {
       const url = new URL(raw, location.origin);
       if (url.origin !== location.origin || !url.pathname.startsWith('/uploads/')) return '';
@@ -309,10 +318,12 @@
     const preview = create('div', {className:'memory-admin-preview'});
     preview.append(previewNode(item));
     const mediaType = String(item.media_type || '').toLowerCase();
-    preview.append(create('span', {className:'memory-admin-badge', text:mediaTypeLabels[mediaType] || mediaType.toUpperCase()}));
+    const autoCover = Boolean(item.youtube_id) && isYoutubeThumbnail(item.file_path);
+    preview.append(create('span', {className:'memory-admin-badge', text:item.youtube_id ? 'YOUTUBE' : (mediaTypeLabels[mediaType] || mediaType.toUpperCase())}));
     const form = create('div', {className:'memory-admin-form'});
     const meta = create('div', {className:'memory-admin-meta'});
-    meta.append(create('span', {text:`ARCHIVO #${Number(item.media_id)||0}`}),create('span', {text:mediaStatusLabels[item.media_status] || item.media_status || ''}),create('span', {text:item.mime_type || ''}));
+    if (autoCover) meta.append(create('span', {text:'PORTADA: MINIATURA DE YOUTUBE'}));
+    else meta.append(create('span', {text:`ARCHIVO #${Number(item.media_id)||0}`}),create('span', {text:mediaStatusLabels[item.media_status] || item.media_status || ''}),create('span', {text:item.mime_type || ''}));
     const title = create('input', {attrs:{maxlength:'180'}}); title.dataset.memoryTitle = ''; title.value = String(item.title || '');
     const context = create('textarea', {attrs:{maxlength:'320',placeholder:'Texto opcional que se muestra en el sitio'}}); context.dataset.memoryContext = ''; context.value = String(item.context || '');
     const youtubeUrl = create('input', {attrs:{type:'url',maxlength:'2048',placeholder:'https://www.youtube.com/watch?v=...'}});
@@ -417,13 +428,30 @@
       return url.protocol === 'https:' && /^[A-Za-z0-9_-]{11}$/.test(id) ? 'valid' : 'invalid';
     } catch { return 'invalid'; }
   }
+  function pickerYoutubeId() {
+    if (pickerYoutubeState() !== 'valid') return '';
+    const url = new URL(picker.querySelector('[data-memories-picker-youtube]').value.trim());
+    const host = url.hostname.toLowerCase().replace(/^www\./, '');
+    return host === 'youtu.be' ? url.pathname.slice(1).replace(/\/$/, '')
+      : url.pathname === '/watch' ? url.searchParams.get('v') || ''
+        : /^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})/.exec(url.pathname)?.[1] || '';
+  }
+  function updateYoutubeReady() {
+    const ready = picker?.querySelector('[data-memories-youtube-ready]');
+    if (!ready) return;
+    const id = pickerYoutubeId();
+    ready.hidden = !id;
+    const thumb = ready.querySelector('img');
+    if (id && thumb && thumb.dataset.youtubeId !== id) { thumb.dataset.youtubeId = id; thumb.src = youtubeThumbnail(id); }
+  }
   function updatePickerHint() {
     const hint = picker?.querySelector('[data-memories-picker-hint]');
     if (!hint) return;
     const state = pickerYoutubeState();
+    updateYoutubeReady();
     hint.dataset.kind = state === 'invalid' ? 'error' : '';
     hint.textContent = state === 'valid'
-      ? 'Ahora toca una imagen: será la portada del video de YouTube. La memoria se crea al tocarla.'
+      ? 'Si prefieres otra portada, toca una imagen de la lista.'
       : state === 'invalid'
         ? 'Ese enlace no parece de un video de YouTube. Copia el enlace del video desde YouTube.'
         : 'Toca un archivo para agregarlo como memoria. Para un video de YouTube, pega primero su enlace.';
@@ -435,20 +463,32 @@
     const tools = create('div', {className:'memories-picker-tools'}), search = create('input', {attrs:{type:'search',placeholder:'Buscar en la Biblioteca de medios…',autocomplete:'off'}}); search.dataset.memoriesPickerSearch = '';
     const youtube = create('input', {attrs:{type:'url',maxlength:'2048',placeholder:'https://www.youtube.com/watch?v=...'}}); youtube.dataset.memoriesPickerYoutube = '';
     tools.append(labeledControl('BUSCAR', search), labeledControl('VIDEO DE YOUTUBE (ENLACE) · OPCIONAL', youtube));
+    const ready = create('div', {className:'memories-youtube-ready', attrs:{hidden:true}}); ready.dataset.memoriesYoutubeReady = '';
+    const thumb = create('img', {attrs:{alt:'Miniatura del video de YouTube',loading:'eager'}});
+    const readyCopy = create('div', {className:'memories-youtube-ready-copy'});
+    readyCopy.append(create('strong', {text:'Portada: miniatura de YouTube'}), create('span', {text:'Se crea como borrador. Luego la publicas desde su tarjeta.'}));
+    const createButton = create('button', {className:'btn red', text:'CREAR MEMORIA', attrs:{type:'button'}}); createButton.dataset.memoriesYoutubeCreate = '';
+    ready.append(thumb, readyCopy, createButton);
     const hint = create('p', {className:'memories-admin-status', attrs:{role:'status','aria-live':'polite'}}); hint.dataset.memoriesPickerHint = '';
-    tools.append(hint);
+    tools.append(ready, hint);
     const grid = create('div', {className:'memories-picker-grid'}); grid.dataset.memoriesPickerGrid = ''; card.append(head, tools, grid); overlay.append(card); return overlay;
   }
   function openPicker() {
     closePicker(); picker = buildPicker(); document.body.appendChild(picker); renderPicker();
     picker.querySelector('[data-memories-picker-close]')?.addEventListener('click', closePicker);
     picker.querySelector('[data-memories-picker-search]')?.addEventListener('input', event => renderPicker(event.target.value));
-    picker.querySelector('[data-memories-picker-youtube]')?.addEventListener('input', () => renderPicker(picker.querySelector('[data-memories-picker-search]')?.value));
+    const youtubeField = picker.querySelector('[data-memories-picker-youtube]');
+    youtubeField?.addEventListener('input', () => renderPicker(picker.querySelector('[data-memories-picker-search]')?.value));
+    youtubeField?.addEventListener('keydown', event => { if (event.key === 'Enter' && pickerYoutubeId()) { event.preventDefault(); createMemory(0); } });
+    picker.querySelector('[data-memories-youtube-create]')?.addEventListener('click', () => createMemory(0));
     picker.addEventListener('click', event => { if (event.target === picker) closePicker(); });
     window.BRVTALAdminModalAccessibility?.sync?.(); requestAnimationFrame(() => picker?.querySelector('[data-memories-picker-search]')?.focus());
   }
+  let creating = false;
   async function createMemory(mediaId) {
-    const asset = availableItems.find(item => Number(item.id) === Number(mediaId)); if (!asset) return;
+    // mediaId 0 = YouTube link alone: the server uses the video's thumbnail as cover.
+    const asset = mediaId ? availableItems.find(item => Number(item.id) === Number(mediaId)) : {type:'image', title:''};
+    if (!asset || creating) return;
     const maxOrder = currentItems.reduce((max,item) => Math.max(max, Number(item.sort_order || 0)), -1);
     const youtubeUrl = picker?.querySelector('[data-memories-picker-youtube]')?.value?.trim() || '';
     const hint = picker?.querySelector('[data-memories-picker-hint]');
@@ -457,9 +497,14 @@
       window.BRVTALFeedback?.error?.(message,'memories');
     };
     if (youtubeUrl && pickerYoutubeState() !== 'valid') { fail(errorMessages.INVALID_YOUTUBE_URL); return; }
+    if (!mediaId && !youtubeUrl) { fail(errorMessages.MEDIA_REQUIRED); return; }
     if (youtubeUrl && asset.type !== 'image') { fail(errorMessages.YOUTUBE_COVER_MUST_BE_IMAGE); return; }
-    try { await api('create', {method:'POST',body:{media_id:mediaId,youtube_url:youtubeUrl,title:asset.title || 'Memoria',context:'',status:'draft',sort_order:maxOrder + 1}}); closePicker(); await refresh(); window.BRVTALFeedback?.success?.('Memoria agregada como borrador. Cámbiala a PUBLICADA y guarda para mostrarla en el sitio.','memories'); }
+    const button = picker?.querySelector('[data-memories-youtube-create]');
+    creating = true; if (button) button.disabled = true;
+    const title = mediaId ? (asset.title || 'Memoria') : '';
+    try { await api('create', {method:'POST',body:{media_id:mediaId,youtube_url:youtubeUrl,title,context:'',status:'draft',sort_order:maxOrder + 1}}); closePicker(); await refresh(); window.BRVTALFeedback?.success?.('Memoria agregada como borrador. Cámbiala a PUBLICADA y guarda para mostrarla en el sitio.','memories'); }
     catch (error) { fail(readableError(error)); }
+    finally { creating = false; if (button?.isConnected) button.disabled = false; }
   }
 
   function setNavActive(active) {
@@ -487,7 +532,7 @@
   function buildWorkspace() {
     const section = create('section', {className:'memories-admin'}); section.dataset.adminModule = 'memories';
     const head = create('div', {className:'memories-admin-head'}), copy = create('div');
-    copy.append(create('div', {className:'eyebrow', text:'SITIO WEB / MULTIMEDIA'}),create('h2', {text:'MEMORIAS'}),create('p', {text:'Elige fotos, videos o audios de la Biblioteca de medios para la sección Memorias del sitio. Quitar una memoria nunca borra el archivo.'}));
+    copy.append(create('div', {className:'eyebrow', text:'SITIO WEB / MULTIMEDIA'}),create('h2', {text:'MEMORIAS'}),create('p', {text:'Elige fotos, videos o audios de la Biblioteca de medios, o pega un enlace de YouTube, para la sección Memorias del sitio. Quitar una memoria nunca borra el archivo.'}));
     const add = create('button', {className:'btn red', text:'+ AGREGAR MEMORIA', attrs:{type:'button'}}); add.dataset.memoriesAdd = ''; head.append(copy, add);
     const statusNode = create('div', {className:'memories-admin-status', attrs:{role:'status','aria-live':'polite'}}); statusNode.dataset.memoriesStatus = '';
     const grid = create('div', {className:'memories-admin-grid', attrs:{'aria-live':'polite'}}); grid.dataset.memoriesGrid = '';

@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/../config/admin_auth.php';
 require_once __DIR__ . '/../config/memory_relations.php';
 require_once __DIR__ . '/../config/indexnow.php';
+require_once __DIR__ . '/../config/admin_activity.php';
 
 brvtal_admin_require();
 header('X-Content-Type-Options: nosniff');
@@ -84,6 +85,64 @@ function brvtal_memories_media(PDO $pdo, int $mediaId): ?array
     return is_array($row) ? $row : null;
 }
 
+/** Public YouTube thumbnail for a validated 11-character video ID (fixed host, never fetched by the server). */
+function brvtal_memories_youtube_thumbnail_url(string $youtubeId): string
+{
+    if (!preg_match('/\A[A-Za-z0-9_-]{11}\z/', $youtubeId)) {
+        throw new InvalidArgumentException('INVALID_YOUTUBE_URL');
+    }
+    return 'https://i.ytimg.com/vi/' . $youtubeId . '/hqdefault.jpg';
+}
+
+/** True when a Media row is the automatic YouTube thumbnail of $youtubeId. */
+function brvtal_memories_is_youtube_thumbnail(?string $filePath, ?string $youtubeId): bool
+{
+    return is_string($youtubeId) && $youtubeId !== '' && is_string($filePath)
+        && preg_match('/\A[A-Za-z0-9_-]{11}\z/', $youtubeId) === 1
+        && hash_equals(brvtal_memories_youtube_thumbnail_url($youtubeId), $filePath);
+}
+
+/**
+ * Find or register the published external Media row that holds a YouTube
+ * thumbnail, so a Memory can be created from a link alone. Must run inside
+ * the caller's transaction; $audit receives the new Media row.
+ */
+function brvtal_memories_youtube_cover(PDO $pdo, string $youtubeId, callable $audit): int
+{
+    $url = brvtal_memories_youtube_thumbnail_url($youtubeId);
+    $find = $pdo->prepare("SELECT id FROM media WHERE file_path=? AND type='image' AND status='published' ORDER BY id ASC LIMIT 1");
+    $find->execute([$url]);
+    $existing = $find->fetchColumn();
+    if ($existing !== false) {
+        return (int)$existing;
+    }
+    $insert = $pdo->prepare(
+        'INSERT INTO media(type,title,file_path,mime_type,file_size,alt_text,status) VALUES(?,?,?,?,?,?,?)'
+    );
+    $insert->execute(['image', 'YouTube ' . $youtubeId, $url, 'image/jpeg', 0, 'Miniatura de YouTube', 'published']);
+    $mediaId = (int)$pdo->lastInsertId();
+    $row = brvtal_memories_media($pdo, $mediaId);
+    $audit($mediaId, $row);
+    return $mediaId;
+}
+
+/** A YouTube video may appear in Memories only once. */
+function brvtal_memories_assert_youtube_free(PDO $pdo, int $coverId, int $memoryId = 0): void
+{
+    $st = $pdo->prepare('SELECT id FROM memories WHERE media_id=? AND id<>? LIMIT 1');
+    $st->execute([$coverId, $memoryId]);
+    if ($st->fetchColumn() !== false) {
+        throw new InvalidArgumentException('YOUTUBE_ALREADY_CURATED');
+    }
+}
+
+function brvtal_memories_record_cover(PDO $pdo): callable
+{
+    return static function (int $mediaId, ?array $row) use ($pdo): void {
+        brvtal_activity_record($pdo, 'upload', 'media', $mediaId, null, $row, ['source' => 'memories_youtube']);
+    };
+}
+
 function brvtal_memories_validate(PDO $pdo, array $input, ?array $existing = null): array
 {
     $mediaId = (int)($input['media_id'] ?? $existing['media_id'] ?? 0);
@@ -126,7 +185,7 @@ function brvtal_memories_validation_error(InvalidArgumentException $error): stri
 {
     return match ($error->getMessage()) {
         'MEDIA_REQUIRED','MEDIA_NOT_FOUND','MEDIA_TYPE_NOT_ALLOWED','INVALID_STATUS','MEDIA_NOT_PUBLIC',
-        'INVALID_YOUTUBE_URL','YOUTUBE_COVER_MUST_BE_IMAGE',
+        'INVALID_YOUTUBE_URL','YOUTUBE_COVER_MUST_BE_IMAGE','YOUTUBE_ALREADY_CURATED',
         'INVALID_MEMORY_RELATION','INVALID_MEMORY_RELATIONS','TOO_MANY_MEMORY_RELATIONS',
         'MEMORY_RELATION_NOT_FOUND','INVALID_MEMORY_ID' => $error->getMessage(),
         default => 'INVALID_REQUEST',
@@ -235,13 +294,31 @@ try {
         if ($relationsProvided && !brvtal_memory_relations_ready($pdo)) {
             brvtal_memories_json(['ok'=>false,'error'=>'MEMORY_RELATIONS_SCHEMA_MISSING'], 409);
         }
-        $data = brvtal_memories_validate($pdo, $input);
         $youtubeReady = brvtal_memories_youtube_schema_ready($pdo);
-        if (!$youtubeReady && $data['youtube_id'] !== null) {
+        // A YouTube link alone is enough: its thumbnail becomes the cover.
+        $linkOnly = (int)($input['media_id'] ?? 0) < 1
+            && brvtal_memories_youtube_id($input['youtube_url'] ?? null) !== null;
+        if ($linkOnly && !$youtubeReady) {
             brvtal_memories_json(['ok'=>false,'error'=>'MEMORIES_YOUTUBE_MIGRATION_REQUIRED'], 503);
+        }
+        $data = [];
+        if (!$linkOnly) {
+            $data = brvtal_memories_validate($pdo, $input);
+            if (!$youtubeReady && $data['youtube_id'] !== null) {
+                brvtal_memories_json(['ok'=>false,'error'=>'MEMORIES_YOUTUBE_MIGRATION_REQUIRED'], 503);
+            }
         }
         try {
             $pdo->beginTransaction();
+            if ($linkOnly) {
+                $youtubeId = (string)brvtal_memories_youtube_id($input['youtube_url']);
+                $input['media_id'] = brvtal_memories_youtube_cover($pdo, $youtubeId, brvtal_memories_record_cover($pdo));
+                brvtal_memories_assert_youtube_free($pdo, (int)$input['media_id']);
+                if (trim((string)($input['title'] ?? '')) === '') {
+                    $input['title'] = 'Video de YouTube';
+                }
+                $data = brvtal_memories_validate($pdo, $input);
+            }
             $st = $pdo->prepare($youtubeReady
                 ? 'INSERT INTO memories(media_id,youtube_id,title,context,status,sort_order) VALUES(?,?,?,?,?,?)'
                 : 'INSERT INTO memories(media_id,title,context,status,sort_order) VALUES(?,?,?,?,?)');
@@ -282,14 +359,28 @@ try {
         if ($relationsProvided && !brvtal_memory_relations_ready($pdo)) {
             brvtal_memories_json(['ok'=>false,'error'=>'MEMORY_RELATIONS_SCHEMA_MISSING'], 409);
         }
-        $data = brvtal_memories_validate($pdo, $input, $existing);
         $youtubeProvided = array_key_exists('youtube_url', $input);
         $youtubeReady = brvtal_memories_youtube_schema_ready($pdo);
-        if (!$youtubeReady && $data['youtube_id'] !== null) {
-            brvtal_memories_json(['ok'=>false,'error'=>'MEMORIES_YOUTUBE_MIGRATION_REQUIRED'], 503);
+        $nextYoutubeId = $youtubeProvided ? brvtal_memories_youtube_id($input['youtube_url']) : null;
+        // An automatic thumbnail follows its link: a new link brings its own thumbnail.
+        $swapCover = $youtubeReady && $nextYoutubeId !== null
+            && $nextYoutubeId !== ($existing['youtube_id'] ?? null)
+            && brvtal_memories_is_youtube_thumbnail($existing['file_path'] ?? null, $existing['youtube_id'] ?? null)
+            && (int)($input['media_id'] ?? $existing['media_id']) === (int)$existing['media_id'];
+        $data = [];
+        if (!$swapCover) {
+            $data = brvtal_memories_validate($pdo, $input, $existing);
+            if (!$youtubeReady && $data['youtube_id'] !== null) {
+                brvtal_memories_json(['ok'=>false,'error'=>'MEMORIES_YOUTUBE_MIGRATION_REQUIRED'], 503);
+            }
         }
         try {
             $pdo->beginTransaction();
+            if ($swapCover) {
+                $input['media_id'] = brvtal_memories_youtube_cover($pdo, (string)$nextYoutubeId, brvtal_memories_record_cover($pdo));
+                brvtal_memories_assert_youtube_free($pdo, (int)$input['media_id'], $id);
+                $data = brvtal_memories_validate($pdo, $input, $existing);
+            }
             // An omitted YouTube field must not overwrite a concurrent edit with a stale value.
             $st = $pdo->prepare($youtubeReady && $youtubeProvided
                 ? 'UPDATE memories SET media_id=?,youtube_id=?,title=?,context=?,status=?,sort_order=? WHERE id=?'
