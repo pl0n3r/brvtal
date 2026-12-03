@@ -57,9 +57,10 @@ try {
     $copy=brvtal_mail_template_definition('event_cancelled','ticketing')['defaults'];
     $db->exec("INSERT INTO mail_template_registry(id,template_key,scope,published_version_id) VALUES(1,'event_cancelled','ticketing',1)");
     $version=$db->prepare("INSERT INTO mail_template_versions(id,template_id,version_number,kind,document_json,author_admin_id,first_published_at) VALUES(?,1,?,'draft',?,1,'2026-12-01')");
-    $version->execute([1,1,json_encode($copy,JSON_THROW_ON_ERROR)]);
+    // Version row IDs intentionally differ from their publication ordinals.
+    $version->execute([1,7,json_encode($copy,JSON_THROW_ON_ERROR)]);
     $newCopy=$copy;$newCopy['subject']='Plantilla posterior {{event_name}}';
-    $version->execute([2,2,json_encode($newCopy,JSON_THROW_ON_ERROR)]);
+    $version->execute([2,9,json_encode($newCopy,JSON_THROW_ON_ERROR)]);
     // Four confirmed recipients in event 1, with one additional purchase of buyer 1.
     foreach ([4,5] as $id) {
         $db->exec("UPDATE ticket_orders SET event_id=1 WHERE id=$id");
@@ -179,6 +180,15 @@ try {
     $beforeProgress=brvtalNoticeProgress($db,1,1,1);
     dispatchCheck($beforeProgress['counts']['queued']===2&&$beforeProgress['counts']['error']===1
         &&$beforeProgress['counts']['suppressed']===1&&$beforeProgress['attempt_count']===0,'exclusive initial recipients');
+    // A mismatched outbox must not be adopted even if its ID equals the pinned version ordinal.
+    $versionId=(int)$intent($n1,1)['outbox_id'];
+    $setVersion=$db->prepare('UPDATE ticket_mail_outbox SET template_version=? WHERE id=?');
+    $setVersion->execute([7,$versionId]);
+    $mismatch=brvtalNoticeProgress($db,1,1,1);
+    dispatchCheck($mismatch['counts']['unknown']===1&&$mismatch['counts']['queued']===1
+        &&$mismatch['attempt_count']===0&&array_sum($mismatch['counts'])===4,'ordinal is not a valid version ID');
+    $setVersion->execute([1,$versionId]);
+    dispatchCheck(brvtalNoticeProgress($db,1,1,1)===$beforeProgress,'pinned ID restores progress');
     dispatchReject(static fn()=>brvtalNoticeProgress($db,1,1,3),'mail-only role denied','FORBIDDEN');
     dispatchReject(static fn()=>brvtalNoticeProgress($db,1,1,4),'door role denied','FORBIDDEN');
     $receipt='mock-'.hash('sha256',"event_notice:$n1:1:1");
