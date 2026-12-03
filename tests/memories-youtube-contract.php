@@ -23,6 +23,7 @@ foreach ([
     "https://youtu.be/{$id}",
     "https://www.youtube.com/shorts/{$id}",
     "https://youtube.com/embed/{$id}",
+    "https://www.youtube.com/live/{$id}?si=shareToken123",
 ] as $url) {
     youtube_contract_assert(brvtal_memories_youtube_id($url) === $id, 'approved YouTube form rejected: ' . $url);
 }
@@ -33,6 +34,7 @@ foreach ([
     'https://youtube.com.evil.example/watch?v=Ab3deF_90-x',
     'https://youtube.com/playlist?list=Ab3deF_90-x',
     'https://youtube.com/shorts/Ab3deF_90-x/extra',
+    'https://youtube.com/live/Ab3deF_90-x/extra',
     'https://youtube.com@evil.example/watch?v=Ab3deF_90-x',
     'javascript:alert(1)',
     'http://youtube.com/watch?v=Ab3deF_90-x',

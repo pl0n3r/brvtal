@@ -9,6 +9,23 @@
   let relationCatalog = {};
   let relationsReady = false;
   const relationTypes = new Set(['event','artist','set','release']);
+  const relationTypeLabels = {event:'EVENTO', artist:'ARTISTA', set:'SET', release:'LANZAMIENTO'};
+  const relationGroupLabels = {event:'EVENTOS', artist:'ARTISTAS', set:'SETS', release:'LANZAMIENTOS'};
+  const mediaTypeLabels = {image:'IMAGEN', video:'VIDEO', audio:'AUDIO'};
+  const mediaStatusLabels = {published:'publicado', draft:'borrador'};
+  const errorMessages = {
+    MEDIA_REQUIRED:'Elige un archivo de la Biblioteca de medios.',
+    MEDIA_NOT_FOUND:'Ese archivo ya no está en la Biblioteca de medios.',
+    MEDIA_TYPE_NOT_ALLOWED:'Solo se pueden usar imágenes, videos o audios.',
+    INVALID_YOUTUBE_URL:'El enlace de YouTube no es válido. Copia el enlace del video desde YouTube.',
+    YOUTUBE_COVER_MUST_BE_IMAGE:'La portada de un video de YouTube tiene que ser una imagen.',
+    MEDIA_NOT_PUBLIC:'El archivo está en borrador en la Biblioteca de medios. Publícalo primero.',
+    INVALID_STATUS:'Estado no válido.',
+  };
+  const readableError = error => {
+    const code = String(error?.message || error || '');
+    return errorMessages[code] || 'No se pudo completar: ' + code.replaceAll('_',' ').toLowerCase() + '.';
+  };
 
   const normalizePath = value => {
     const raw = String(value || '').trim();
@@ -95,20 +112,21 @@
     if (type === 'image' && src) {
       const image = create('img', {
         className,
-        attrs:{alt:item.alt_text || item.title || item.media_title || 'Memory',loading:'lazy'},
+        attrs:{alt:item.alt_text || item.title || item.media_title || 'Memoria',loading:'lazy'},
       });
       image.src = src;
       return image;
     }
     if (type === 'video' && src) {
       const video = create('video', {className, attrs:{muted:true,playsinline:true,preload:'metadata'}});
-      video.src = src;
+      // Media fragment makes browsers paint the first frame instead of a black box.
+      video.src = src + '#t=0.1';
       video.muted = true;
       video.playsInline = true;
       return video;
     }
     const fallback = create('div', {className:'memory-audio-preview'});
-    fallback.append(create('span', {text:type === 'audio' ? 'AUDIO SIGNAL' : 'MEDIA UNAVAILABLE'}));
+    fallback.append(create('span', {text:type === 'audio' ? 'AUDIO' : 'ARCHIVO NO DISPONIBLE'}));
     return fallback;
   }
 
@@ -129,7 +147,8 @@
     const target = Array.isArray(source?.items)
       ? source.items.find(candidate => Number(candidate.id) === id)
       : null;
-    return target?.label ? `${type.toUpperCase()} / ${target.label}` : `${type.toUpperCase()} #${id}`;
+    const typeLabel = relationTypeLabels[type] || type.toUpperCase();
+    return target?.label ? `${typeLabel} / ${target.label}` : `${typeLabel} #${id}`;
   }
 
   function currentRelationKeys(wrapper, item) {
@@ -167,8 +186,8 @@
     const labels = relations.map(relationLabel).slice(0, 2);
     const suffix = relations.length > labels.length ? ` +${relations.length - labels.length}` : '';
     summary.textContent = relations.length
-      ? `${relations.length} SELECTED · ${labels.join(' · ')}${suffix}`
-      : '0 SELECTED';
+      ? `${relations.length} ${relations.length === 1 ? 'SELECCIONADA' : 'SELECCIONADAS'} · ${labels.join(' · ')}${suffix}`
+      : 'NINGUNA SELECCIONADA';
   }
 
   function relationTargetNode(type, target, selected, wrapper, item) {
@@ -190,20 +209,20 @@
   function relationGroupNode(type, selected, wrapper, item) {
     const source = relationCatalog[type] || {state:'error',items:[]};
     const group = create('fieldset', {className:'memory-relations-group'});
-    group.append(create('legend', {text:`${type.toUpperCase()}S`}));
+    group.append(create('legend', {text:relationGroupLabels[type] || `${type.toUpperCase()}S`}));
 
     if (source.state !== 'ready') {
       group.dataset.sourceState = 'error';
       group.append(create('span', {
         className:'memory-relations-note',
-        text:'Source unavailable · existing links will be preserved.',
+        text:'No se pudo cargar esta lista · se conservan los vínculos actuales.',
       }));
       return group;
     }
 
     const items = Array.isArray(source.items) ? source.items : [];
     if (!items.length) {
-      group.append(create('span', {className:'memory-relations-note', text:'No records available.'}));
+      group.append(create('span', {className:'memory-relations-note', text:'Todavía no hay registros.'}));
       return group;
     }
 
@@ -227,11 +246,11 @@
       className:'memory-relations',
       dataset:{memoryRelationsBuilt:'0'},
     });
-    wrapper.append(create('div', {className:'memory-relations-head', text:'CULTURAL RELATIONSHIPS'}));
+    wrapper.append(create('div', {className:'memory-relations-head', text:'RELACIONADA CON'}));
     if (!relationsReady) {
       wrapper.append(create('p', {
         className:'memory-relations-note',
-        text:'Relationships are unavailable until the additive memory_relations migration is applied. Memory editing remains available.',
+        text:'Las relaciones todavía no están disponibles. Puedes editar la memoria igual.',
       }));
       return wrapper;
     }
@@ -243,7 +262,7 @@
     wrapper.append(summaryText);
 
     const details = create('details', {className:'memory-relations-details'});
-    details.append(create('summary', {text:'EDIT RELATIONSHIPS'}));
+    details.append(create('summary', {text:'EDITAR RELACIONES'}));
     wrapper.append(details);
 
     const selected = new Set((Array.isArray(item.relations) ? item.relations : []).map(relationKey));
@@ -289,26 +308,27 @@
     const article = create('article', {className:'memory-admin-card', dataset:{memoryId:id}});
     const preview = create('div', {className:'memory-admin-preview'});
     preview.append(previewNode(item));
-    preview.append(create('span', {className:'memory-admin-badge', text:String(item.media_type || '').toUpperCase()}));
+    const mediaType = String(item.media_type || '').toLowerCase();
+    preview.append(create('span', {className:'memory-admin-badge', text:mediaTypeLabels[mediaType] || mediaType.toUpperCase()}));
     const form = create('div', {className:'memory-admin-form'});
     const meta = create('div', {className:'memory-admin-meta'});
-    meta.append(create('span', {text:`MEDIA #${Number(item.media_id)||0}`}),create('span', {text:item.media_status || ''}),create('span', {text:item.mime_type || ''}));
+    meta.append(create('span', {text:`ARCHIVO #${Number(item.media_id)||0}`}),create('span', {text:mediaStatusLabels[item.media_status] || item.media_status || ''}),create('span', {text:item.mime_type || ''}));
     const title = create('input', {attrs:{maxlength:'180'}}); title.dataset.memoryTitle = ''; title.value = String(item.title || '');
-    const context = create('textarea', {attrs:{maxlength:'320',placeholder:'Optional public context'}}); context.dataset.memoryContext = ''; context.value = String(item.context || '');
+    const context = create('textarea', {attrs:{maxlength:'320',placeholder:'Texto opcional que se muestra en el sitio'}}); context.dataset.memoryContext = ''; context.value = String(item.context || '');
     const youtubeUrl = create('input', {attrs:{type:'url',maxlength:'2048',placeholder:'https://www.youtube.com/watch?v=...'}});
     youtubeUrl.dataset.memoryYoutubeUrl = '';
     youtubeUrl.value = item.youtube_id ? `https://www.youtube.com/watch?v=${item.youtube_id}` : '';
     const order = create('input', {attrs:{type:'number',min:'-100000',max:'100000'}}); order.dataset.memoryOrder = ''; order.value = String(Number(item.sort_order) || 0);
     const select = create('select'); select.dataset.memoryStatus = '';
-    ['draft','published'].forEach(value => { const option = create('option', {text:value.toUpperCase(), attrs:{value}}); option.selected = item.status === value; select.append(option); });
-    const grid2 = create('div', {className:'grid2'}); grid2.append(labeledControl('ORDER', order), labeledControl('STATUS', select));
+    [['draft','BORRADOR'],['published','PUBLICADA']].forEach(([value, label]) => { const option = create('option', {text:label, attrs:{value}}); option.selected = item.status === value; select.append(option); });
+    const grid2 = create('div', {className:'grid2'}); grid2.append(labeledControl('ORDEN', order), labeledControl('ESTADO', select));
     const actions = create('div', {className:'memory-admin-actions'});
     const saveGroup = create('div', {className:'group'}), removeGroup = create('div', {className:'group'});
-    const save = create('button', {className:'btn red', text:'SAVE', attrs:{type:'button'}}); save.dataset.memorySave = '';
-    const remove = create('button', {className:'iconbtn', text:'REMOVE', attrs:{type:'button'}}); remove.dataset.memoryRemove = '';
+    const save = create('button', {className:'btn red', text:'GUARDAR', attrs:{type:'button'}}); save.dataset.memorySave = '';
+    const remove = create('button', {className:'iconbtn', text:'QUITAR', attrs:{type:'button'}}); remove.dataset.memoryRemove = '';
     save.addEventListener('click', () => saveMemory(id, article)); remove.addEventListener('click', () => removeMemory(id));
     saveGroup.append(save); removeGroup.append(remove); actions.append(saveGroup, removeGroup);
-    form.append(meta, labeledControl('PUBLIC TITLE', title), labeledControl('CONTEXT', context), labeledControl('VÍDEO DE YOUTUBE (URL) · OPCIONAL', youtubeUrl), grid2, relationEditor(item), actions);
+    form.append(meta, labeledControl('TÍTULO PÚBLICO', title), labeledControl('DESCRIPCIÓN', context), labeledControl('VIDEO DE YOUTUBE (ENLACE) · OPCIONAL', youtubeUrl), grid2, relationEditor(item), actions);
     article.append(preview, form); return article;
   }
 
@@ -319,7 +339,7 @@
   }
 
   async function refresh() {
-    status('LOADING MEMORIES…');
+    status('CARGANDO MEMORIAS…');
     const [list, available, catalog] = await Promise.all([
       api('list'),
       api('available'),
@@ -330,8 +350,8 @@
     relationCatalog = catalog?.data && typeof catalog.data === 'object' ? catalog.data : {};
     relationsReady = catalog?.relations_ready === true && list?.relations_ready === true;
     render();
-    const suffix = relationsReady ? ' · RELATIONSHIPS READY' : ' · RELATIONSHIPS WAITING FOR MIGRATION';
-    status(`${currentItems.length} ${currentItems.length === 1 ? 'MEMORY' : 'MEMORIES'} CURATED${suffix}`);
+    const suffix = relationsReady ? '' : ' · RELACIONES NO DISPONIBLES';
+    status(`${currentItems.length} ${currentItems.length === 1 ? 'MEMORIA' : 'MEMORIAS'}${suffix}`);
   }
 
   async function saveMemory(id, card) {
@@ -339,17 +359,17 @@
     const body = {media_id:Number(item.media_id),youtube_url:card.querySelector('[data-memory-youtube-url]')?.value?.trim() || '',title:card.querySelector('[data-memory-title]')?.value || '',context:card.querySelector('[data-memory-context]')?.value || '',sort_order:Number(card.querySelector('[data-memory-order]')?.value || 0),status:card.querySelector('[data-memory-status]')?.value || 'draft'};
     const relations = collectRelations(card, item);
     if (relations !== null) body.relations = relations;
-    status('SAVING MEMORY…');
-    try { await api('update', {method:'PUT', id, body}); await refresh(); window.BRVTALFeedback?.success?.('Memory saved.','memories'); }
-    catch (error) { status(String(error.message || error), 'error'); window.BRVTALFeedback?.error?.(String(error.message || error).replaceAll('_',' '),'memories'); }
+    status('GUARDANDO…');
+    try { await api('update', {method:'PUT', id, body}); await refresh(); window.BRVTALFeedback?.success?.('Memoria guardada.','memories'); }
+    catch (error) { status(readableError(error), 'error'); window.BRVTALFeedback?.error?.(readableError(error),'memories'); }
   }
 
   async function removeMemory(id) {
     const item = currentItems.find(entry => Number(entry.id) === Number(id)); if (!item) return;
-    if (!confirm(`Remove “${item.title || item.media_title || 'Memory'}” from public Memories? The Media Library asset will be kept.`)) return;
-    status('REMOVING MEMORY…');
-    try { await api('delete', {method:'DELETE', id}); await refresh(); window.BRVTALFeedback?.success?.('Memory removed. Source media kept.','memories'); }
-    catch (error) { status(String(error.message || error), 'error'); window.BRVTALFeedback?.error?.(String(error.message || error).replaceAll('_',' '),'memories'); }
+    if (!confirm(`¿Quitar «${item.title || item.media_title || 'Memoria'}» de Memorias? El archivo se conserva en la Biblioteca de medios.`)) return;
+    status('QUITANDO…');
+    try { await api('delete', {method:'DELETE', id}); await refresh(); window.BRVTALFeedback?.success?.('Memoria quitada. El archivo se conserva.','memories'); }
+    catch (error) { status(readableError(error), 'error'); window.BRVTALFeedback?.error?.(readableError(error),'memories'); }
   }
 
   function closePicker() { picker?.remove(); picker = null; window.BRVTALAdminModalAccessibility?.sync?.(); }
@@ -361,7 +381,9 @@
     const button = create('button', {className:'memory-picker-item',attrs:{type:'button',disabled:curated||wrongCover},dataset:{memoryMediaId:Number(item.id)||0}});
     button.append(previewNode(item));
     const copy = create('span', {className:'memory-picker-copy'});
-    copy.append(create('strong', {text:item.title || `Media #${item.id}`}),create('span', {text:`${String(item.type || '').toUpperCase()} / ${item.status || ''}${curated ? ' / ALREADY CURATED' : ''}`}));
+    const type = String(item.type || '').toLowerCase();
+    const note = curated ? ' · YA ESTÁ EN MEMORIAS' : wrongCover ? ' · NO SIRVE DE PORTADA' : '';
+    copy.append(create('strong', {text:item.title || `Archivo #${item.id}`}),create('span', {text:`${mediaTypeLabels[type] || type.toUpperCase()} · ${mediaStatusLabels[item.status] || item.status || ''}${note}`}));
     button.append(copy);
     if (!curated) {
       button.addEventListener('click', () => createMemory(Number(item.id) || 0));
@@ -376,19 +398,45 @@
     if (!items.length) {
       grid.replaceChildren(create('div', {
         className:'memories-admin-empty',
-        text:'No matching image, video or audio assets.',
+        text:'No hay imágenes, videos ni audios que coincidan.',
       }));
       return;
     }
     grid.replaceChildren(...items.map(pickerItemNode));
+    updatePickerHint();
+  }
+  function pickerYoutubeState() {
+    const raw = picker?.querySelector('[data-memories-picker-youtube]')?.value?.trim() || '';
+    if (!raw) return 'none';
+    try {
+      const url = new URL(raw);
+      const host = url.hostname.toLowerCase().replace(/^www\./, '');
+      const id = host === 'youtu.be' ? url.pathname.slice(1).replace(/\/$/, '')
+        : host === 'youtube.com' ? (url.pathname === '/watch' ? url.searchParams.get('v') || ''
+          : (/^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})\/?$/.exec(url.pathname)?.[1] || '')) : '';
+      return url.protocol === 'https:' && /^[A-Za-z0-9_-]{11}$/.test(id) ? 'valid' : 'invalid';
+    } catch { return 'invalid'; }
+  }
+  function updatePickerHint() {
+    const hint = picker?.querySelector('[data-memories-picker-hint]');
+    if (!hint) return;
+    const state = pickerYoutubeState();
+    hint.dataset.kind = state === 'invalid' ? 'error' : '';
+    hint.textContent = state === 'valid'
+      ? 'Ahora toca una imagen: será la portada del video de YouTube. La memoria se crea al tocarla.'
+      : state === 'invalid'
+        ? 'Ese enlace no parece de un video de YouTube. Copia el enlace del video desde YouTube.'
+        : 'Toca un archivo para agregarlo como memoria. Para un video de YouTube, pega primero su enlace.';
   }
   function buildPicker() {
-    const overlay = create('div', {className:'memories-picker'}), card = create('div', {className:'memories-picker-card', attrs:{role:'dialog','aria-modal':'true','aria-label':'Select media for a Memory'}}), head = create('div', {className:'memories-picker-head'}), heading = create('div');
-    heading.append(create('div', {className:'eyebrow', text:'MEDIA LIBRARY'}), create('h3', {text:'ADD MEMORY'}));
-    const close = create('button', {className:'iconbtn', text:'CLOSE ×', attrs:{type:'button'}}); close.dataset.memoriesPickerClose = ''; head.append(heading, close);
-    const tools = create('div', {className:'memories-picker-tools'}), search = create('input', {attrs:{type:'search',placeholder:'Search Media Library…',autocomplete:'off'}}); search.dataset.memoriesPickerSearch = '';
+    const overlay = create('div', {className:'memories-picker'}), card = create('div', {className:'memories-picker-card', attrs:{role:'dialog','aria-modal':'true','aria-label':'Elegir archivo para una memoria'}}), head = create('div', {className:'memories-picker-head'}), heading = create('div');
+    heading.append(create('div', {className:'eyebrow', text:'BIBLIOTECA DE MEDIOS'}), create('h3', {text:'AGREGAR MEMORIA'}));
+    const close = create('button', {className:'iconbtn', text:'CERRAR ×', attrs:{type:'button'}}); close.dataset.memoriesPickerClose = ''; head.append(heading, close);
+    const tools = create('div', {className:'memories-picker-tools'}), search = create('input', {attrs:{type:'search',placeholder:'Buscar en la Biblioteca de medios…',autocomplete:'off'}}); search.dataset.memoriesPickerSearch = '';
     const youtube = create('input', {attrs:{type:'url',maxlength:'2048',placeholder:'https://www.youtube.com/watch?v=...'}}); youtube.dataset.memoriesPickerYoutube = '';
-    tools.append(labeledControl('SEARCH MEDIA', search), labeledControl('VÍDEO DE YOUTUBE (URL) · OPCIONAL · REQUIERE PORTADA DE IMAGEN', youtube));
+    tools.append(labeledControl('BUSCAR', search), labeledControl('VIDEO DE YOUTUBE (ENLACE) · OPCIONAL', youtube));
+    const hint = create('p', {className:'memories-admin-status', attrs:{role:'status','aria-live':'polite'}}); hint.dataset.memoriesPickerHint = '';
+    tools.append(hint);
     const grid = create('div', {className:'memories-picker-grid'}); grid.dataset.memoriesPickerGrid = ''; card.append(head, tools, grid); overlay.append(card); return overlay;
   }
   function openPicker() {
@@ -403,9 +451,15 @@
     const asset = availableItems.find(item => Number(item.id) === Number(mediaId)); if (!asset) return;
     const maxOrder = currentItems.reduce((max,item) => Math.max(max, Number(item.sort_order || 0)), -1);
     const youtubeUrl = picker?.querySelector('[data-memories-picker-youtube]')?.value?.trim() || '';
-    if (youtubeUrl && asset.type !== 'image') return;
-    try { await api('create', {method:'POST',body:{media_id:mediaId,youtube_url:youtubeUrl,title:asset.title || 'Memory',context:'',status:'draft',sort_order:maxOrder + 1}}); closePicker(); await refresh(); window.BRVTALFeedback?.success?.('Memory added as draft.','memories'); }
-    catch (error) { window.BRVTALFeedback?.error?.(String(error.message || error).replaceAll('_',' '),'memories'); }
+    const hint = picker?.querySelector('[data-memories-picker-hint]');
+    const fail = message => {
+      if (hint) { hint.dataset.kind = 'error'; hint.textContent = message; }
+      window.BRVTALFeedback?.error?.(message,'memories');
+    };
+    if (youtubeUrl && pickerYoutubeState() !== 'valid') { fail(errorMessages.INVALID_YOUTUBE_URL); return; }
+    if (youtubeUrl && asset.type !== 'image') { fail(errorMessages.YOUTUBE_COVER_MUST_BE_IMAGE); return; }
+    try { await api('create', {method:'POST',body:{media_id:mediaId,youtube_url:youtubeUrl,title:asset.title || 'Memoria',context:'',status:'draft',sort_order:maxOrder + 1}}); closePicker(); await refresh(); window.BRVTALFeedback?.success?.('Memoria agregada como borrador. Cámbiala a PUBLICADA y guarda para mostrarla en el sitio.','memories'); }
+    catch (error) { fail(readableError(error)); }
   }
 
   function setNavActive(active) {
@@ -422,7 +476,7 @@
   }
   function ensureNav() {
     const nav = document.querySelector('.side .nav'); if (!nav || nav.querySelector('[data-memories-nav]')) return;
-    const button = create('button', {text:'MEMORIES', attrs:{type:'button'}, dataset:{adminNav:'media',memoriesNav:'1'}}); button.addEventListener('click', () => open({mode:'push'}));
+    const button = create('button', {text:'MEMORIAS', attrs:{type:'button'}, dataset:{adminNav:'media',memoriesNav:'1'}}); button.addEventListener('click', () => open({mode:'push'}));
     const media = [...nav.querySelectorAll(':scope > button')].find(item => {
       const label = String(item.textContent || '').trim().toUpperCase();
       return item.dataset.adminNav === 'media' || label === 'MEDIA' || label === 'MEDIA LIBRARY';
@@ -433,11 +487,11 @@
   function buildWorkspace() {
     const section = create('section', {className:'memories-admin'}); section.dataset.adminModule = 'memories';
     const head = create('div', {className:'memories-admin-head'}), copy = create('div');
-    copy.append(create('div', {className:'eyebrow', text:'MEDIA / CURATION'}),create('h2', {text:'MEMORIES'}),create('p', {text:'Curate the public archive from existing Media Library assets. Removing a Memory never deletes the source asset.'}));
-    const add = create('button', {className:'btn red', text:'+ ADD MEMORY', attrs:{type:'button'}}); add.dataset.memoriesAdd = ''; head.append(copy, add);
+    copy.append(create('div', {className:'eyebrow', text:'SITIO WEB / MULTIMEDIA'}),create('h2', {text:'MEMORIAS'}),create('p', {text:'Elige fotos, videos o audios de la Biblioteca de medios para la sección Memorias del sitio. Quitar una memoria nunca borra el archivo.'}));
+    const add = create('button', {className:'btn red', text:'+ AGREGAR MEMORIA', attrs:{type:'button'}}); add.dataset.memoriesAdd = ''; head.append(copy, add);
     const statusNode = create('div', {className:'memories-admin-status', attrs:{role:'status','aria-live':'polite'}}); statusNode.dataset.memoriesStatus = '';
     const grid = create('div', {className:'memories-admin-grid', attrs:{'aria-live':'polite'}}); grid.dataset.memoriesGrid = '';
-    const empty = create('div', {className:'memories-admin-empty', text:'No curated Memories yet. Add one from Media Library.', attrs:{hidden:true}}); empty.dataset.memoriesEmpty = '';
+    const empty = create('div', {className:'memories-admin-empty', text:'Todavía no hay memorias. Agrega una desde la Biblioteca de medios.', attrs:{hidden:true}}); empty.dataset.memoriesEmpty = '';
     section.append(head, statusNode, grid, empty); return section;
   }
   async function open({mode='push'} = {}) {
@@ -453,7 +507,7 @@
     host.replaceChildren(buildWorkspace());
 
     const title = document.querySelector('.main > .top h1');
-    if (title) title.textContent = 'MEMORIES';
+    if (title) title.textContent = 'MEMORIAS';
 
     host.querySelector('[data-memories-add]')?.addEventListener('click', openPicker);
     setNavActive(true);

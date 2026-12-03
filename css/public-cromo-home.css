@@ -475,6 +475,25 @@ html.cromo-home body>*:not(#cromo-home):not(#cromoGL):not(script):not(style):not
   }
 }
 
+/* Video Memories: still first frame + play, then playback inside the same tile (#2443).
+ * Like Sets, a Memory never leaves the page or opens a new tab. */
+#cromo-home .cr-mem .cr-t.cr-is-playable::after{z-index:1;pointer-events:none}
+#cromo-home .cr-mem .cr-mem-poster{position:absolute;inset:0;z-index:0;width:100%;height:100%;object-fit:cover;background:#07080b;pointer-events:none}
+#cromo-home .cr-mem .cr-mem-play{position:absolute;inset:0;z-index:3;display:grid;place-items:center;width:100%;height:100%;padding:0;border:0;background:transparent;color:#fff;cursor:pointer}
+#cromo-home .cr-mem .cr-mem-play[hidden]{display:none}
+#cromo-home .cr-mem-play-icon{display:grid;place-items:center;width:64px;height:64px;border:2px solid #fff;border-radius:50%;background:rgba(3,3,3,.62);transition:transform var(--duration-fast) var(--ease-smooth-out),background-color var(--duration-fast) var(--ease-smooth-out)}
+#cromo-home .cr-mem-play-icon::before{content:"";margin-left:5px;border-style:solid;border-width:11px 0 11px 18px;border-color:transparent transparent transparent #fff}
+#cromo-home .cr-mem .cr-mem-play:hover .cr-mem-play-icon,#cromo-home .cr-mem .cr-mem-play:focus-visible .cr-mem-play-icon{transform:scale(1.08);background:#ff3b1f}
+#cromo-home .cr-mem .cr-mem-play:focus-visible{outline:3px solid #ff3b1f;outline-offset:-6px}
+#cromo-home .cr-mem .cr-t.cr-is-playing:hover{transform:none}
+#cromo-home .cr-mem .cr-t.cr-is-playing::after,#cromo-home .cr-mem .cr-t.cr-is-playing>span{display:none}
+#cromo-home .cr-mem .cr-mem-player{position:absolute;inset:0;z-index:4;width:100%;height:100%;border:0;background:#000;object-fit:contain}
+#cromo-home .cr-mem .cr-mem-close{position:absolute;top:10px;right:10px;z-index:5;min-width:44px;min-height:44px;padding:10px 14px;border:2px solid #fff;background:#030303;color:#fff;font:700 14px/1 var(--body);text-transform:uppercase;cursor:pointer}
+#cromo-home .cr-mem .cr-mem-close:focus-visible{outline:3px solid #ff3b1f;outline-offset:2px}
+@media(prefers-reduced-motion:reduce){
+  #cromo-home .cr-mem-play-icon{transition:none}
+}
+
 /* Cromo listening library — artwork remains visible before optional audio embed. */
 #cromo-home .cr-set-art{
   display:block;position:relative;flex:none;overflow:hidden;

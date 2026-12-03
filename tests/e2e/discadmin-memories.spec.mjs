@@ -29,6 +29,7 @@ async function mount(page) {
   let available = [
     {id:11,type:'video',title:'New floor clip',file_path:'/uploads/media/new.mp4',mime_type:'video/mp4',file_size:2200,alt_text:'',status:'published',memory_id:null},
     {id:12,type:'image',title:'Existing source',file_path:'/uploads/media/existing.jpg',mime_type:'image/jpeg',file_size:1200,alt_text:'Existing memory image',status:'published',memory_id:7},
+    {id:14,type:'image',title:'Cover libre',file_path:'/uploads/media/cover.jpg',mime_type:'image/jpeg',file_size:900,alt_text:'',status:'published',memory_id:null},
     {id:13,type:'audio',title:'Draft source',file_path:'/uploads/media/draft.mp3',mime_type:'audio/mpeg',file_size:800,alt_text:'',status:'draft',memory_id:null},
   ];
   const requests = [];
@@ -99,27 +100,27 @@ test('Memories stays inside the DISCADMIN shell and curates existing Media Libra
   const state = await mount(page);
 
   const navLabels = await page.locator('.side .nav > button').allTextContents();
-  expect(navLabels).toEqual(['DASHBOARD','MEDIA LIBRARY','MEMORIES','HERO SLIDER']);
-  const memoriesNav = page.getByRole('button', {name:'MEMORIES'});
+  expect(navLabels).toEqual(['DASHBOARD','MEDIA LIBRARY','MEMORIAS','HERO SLIDER']);
+  const memoriesNav = page.getByRole('button', {name:'MEMORIAS'});
   await expect(memoriesNav).toBeVisible();
   await memoriesNav.click();
-  await expect(page.getByRole('heading', {name:'MEMORIES', level:2})).toBeVisible();
+  await expect(page.getByRole('heading', {name:'MEMORIAS', level:2})).toBeVisible();
   await expect(page.locator('.shell')).toHaveCount(1);
   await expect(page.locator('.side')).toHaveCount(1);
   await expect(page).toHaveURL(/module=media&view=memories/);
   await expect(page.locator('[data-memory-id]')).toHaveCount(1);
   await expect(page.locator('[data-memory-id="7"] [data-memory-title]')).toHaveValue('Existing Memory');
 
-  const add = page.getByRole('button', {name:'+ ADD MEMORY'});
+  const add = page.getByRole('button', {name:'+ AGREGAR MEMORIA'});
   await add.focus();
   await add.click();
-  await expect(page.getByRole('dialog', {name:'Select media for a Memory'})).toBeVisible();
+  await expect(page.getByRole('dialog', {name:'Elegir archivo para una memoria'})).toBeVisible();
   await expect(page.locator('[data-memories-picker-search]')).toBeFocused();
-  await page.getByRole('button', {name:'CLOSE ×'}).focus();
+  await page.getByRole('button', {name:'CERRAR ×'}).focus();
   await page.keyboard.press('Shift+Tab');
   await expect(page.getByRole('button', {name:/Draft source/})).toBeFocused();
   await page.keyboard.press('Tab');
-  await expect(page.getByRole('button', {name:'CLOSE ×'})).toBeFocused();
+  await expect(page.getByRole('button', {name:'CERRAR ×'})).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(add).toBeFocused();
@@ -141,23 +142,23 @@ test('Memories stays inside the DISCADMIN shell and curates existing Media Libra
     history.pushState({}, '', '?module=media');
     window.dispatchEvent(new PopStateEvent('popstate'));
   });
-  await expect(page.getByRole('heading', {name:'MEMORIES', level:2})).toHaveCount(0);
+  await expect(page.getByRole('heading', {name:'MEMORIAS', level:2})).toHaveCount(0);
   await expect(page.locator('.main > .top h1')).toHaveText('MEDIA');
 });
 
 test('Memories title/order/status edits persist and removing curation keeps the source asset available', async ({ page }) => {
   const state = await mount(page);
-  await page.getByRole('button', {name:'MEMORIES'}).click();
+  await page.getByRole('button', {name:'MEMORIAS'}).click();
 
   const card = page.locator('[data-memory-id="7"]');
   await card.locator('[data-memory-title]').fill('Edited public title');
   await card.locator('[data-memory-context]').fill('Updated context');
   await card.locator('[data-memory-order]').fill('3');
   await card.locator('[data-memory-status]').selectOption('draft');
-  await expect(card.locator('[data-memory-relations-summary]')).toContainText('1 SELECTED');
+  await expect(card.locator('[data-memory-relations-summary]')).toContainText('1 SELECCIONADA');
   await expect(card.locator('[data-memory-relation-type]')).toHaveCount(0);
 
-  await card.getByRole('button', {name:'SAVE'}).click();
+  await card.getByRole('button', {name:'GUARDAR'}).click();
   await expect(page.locator('[data-memory-id="7"] [data-memory-title]')).toHaveValue('Edited public title');
 
   let updates = state.requests.filter(entry => entry.method === 'PUT' && entry.id === 7);
@@ -170,8 +171,8 @@ test('Memories title/order/status edits persist and removing curation keeps the 
   await refreshedCard.locator('.memory-relations-details > summary').click();
   await expect(refreshedCard.locator('[data-memory-relation-type="event"][data-memory-relation-id="31"]')).toBeChecked();
   await refreshedCard.locator('[data-memory-relation-type="artist"][data-memory-relation-id="41"]').check();
-  await expect(refreshedCard.locator('[data-memory-relations-summary]')).toContainText('2 SELECTED');
-  await refreshedCard.getByRole('button', {name:'SAVE'}).click();
+  await expect(refreshedCard.locator('[data-memory-relations-summary]')).toContainText('2 SELECCIONADAS');
+  await refreshedCard.getByRole('button', {name:'GUARDAR'}).click();
 
   updates = state.requests.filter(entry => entry.method === 'PUT' && entry.id === 7);
   const update = updates.at(-1);
@@ -184,12 +185,54 @@ test('Memories title/order/status edits persist and removing curation keeps the 
   expect(update.csrf).toBe('csrf-memory');
 
   page.once('dialog', dialog => dialog.accept());
-  await page.locator('[data-memory-id="7"]').getByRole('button', {name:'REMOVE'}).click();
+  await page.locator('[data-memory-id="7"]').getByRole('button', {name:'QUITAR'}).click();
   await expect(page.locator('[data-memory-id="7"]')).toHaveCount(0);
   const deletion = state.requests.find(entry => entry.method === 'DELETE' && entry.id === 7);
   expect(deletion).toBeTruthy();
   expect(deletion.csrf).toBe('csrf-memory');
 
-  await page.getByRole('button', {name:'+ ADD MEMORY'}).click();
+  await page.getByRole('button', {name:'+ AGREGAR MEMORIA'}).click();
   await expect(page.getByRole('button', {name:/Existing source/})).toBeEnabled();
+});
+
+test('#2443 Memorias en español: la vista previa de video pinta su primer cuadro', async ({ page }) => {
+  await mount(page);
+  await page.getByRole('button', {name:'MEMORIAS'}).click();
+  await page.getByRole('button', {name:'+ AGREGAR MEMORIA'}).click();
+  await expect(page.locator('[data-memories-picker-hint]')).toHaveText('Toca un archivo para agregarlo como memoria. Para un video de YouTube, pega primero su enlace.');
+  await page.getByRole('button', {name:/New floor clip/}).click();
+  const card = page.locator('[data-memory-id="21"]');
+  await expect(card.locator('.memory-admin-preview video')).toHaveAttribute('src', '/uploads/media/new.mp4#t=0.1');
+  await expect(card.locator('.memory-admin-badge')).toHaveText('VIDEO');
+  await expect(card.getByText('TÍTULO PÚBLICO')).toBeVisible();
+  await expect(card.locator('[data-memory-status] option')).toHaveText(['BORRADOR','PUBLICADA']);
+  await expect(page.locator('[data-memories-status]')).toHaveText('2 MEMORIAS');
+});
+
+test('#2443 un enlace de transmisión de YouTube (live) se guarda eligiendo una imagen de portada', async ({ page }) => {
+  const state = await mount(page);
+  await page.getByRole('button', {name:'MEMORIAS'}).click();
+  await page.getByRole('button', {name:'+ AGREGAR MEMORIA'}).click();
+  const link = 'https://www.youtube.com/live/QBb7zKo6Ljk?si=iddWLCbkbPa';
+  await page.locator('[data-memories-picker-youtube]').fill(link);
+  await expect(page.locator('[data-memories-picker-hint]')).toHaveText('Ahora toca una imagen: será la portada del video de YouTube. La memoria se crea al tocarla.');
+  await expect(page.getByRole('button', {name:/New floor clip/})).toBeDisabled();
+  await expect(page.getByRole('button', {name:/New floor clip/})).toContainText('NO SIRVE DE PORTADA');
+  await page.getByRole('button', {name:/Cover libre/}).click();
+  await expect(page.getByRole('dialog', {name:'Elegir archivo para una memoria'})).toHaveCount(0);
+  const create = state.requests.find(entry => entry.method === 'POST' && entry.action === 'create');
+  expect(create.body).toMatchObject({media_id:14, youtube_url:link, status:'draft'});
+});
+
+test('#2443 un enlace que no es de YouTube se explica y no crea nada', async ({ page }) => {
+  const state = await mount(page);
+  await page.getByRole('button', {name:'MEMORIAS'}).click();
+  await page.getByRole('button', {name:'+ AGREGAR MEMORIA'}).click();
+  await page.locator('[data-memories-picker-youtube]').fill('https://vimeo.com/123456');
+  const hint = page.locator('[data-memories-picker-hint]');
+  await expect(hint).toHaveText('Ese enlace no parece de un video de YouTube. Copia el enlace del video desde YouTube.');
+  await expect(hint).toHaveAttribute('data-kind', 'error');
+  await page.getByRole('button', {name:/Cover libre/}).click();
+  await expect(hint).toHaveText('El enlace de YouTube no es válido. Copia el enlace del video desde YouTube.');
+  expect(state.requests.filter(entry => entry.method === 'POST')).toHaveLength(0);
 });
