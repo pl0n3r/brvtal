@@ -512,6 +512,7 @@ for (const width of [390,1440]) {
     await expect(rows.first()).toContainText('Tipo ID: 2 · Origen: Compra · Estado: Emitida');
     await expect(rows.last()).toContainText('Cortesía · Estado: Revocada');
     await expect(panel).toContainText('no autoriza el ingreso');
+    expect(await panel.locator('#door-attendee-folio').evaluate(el=>getComputedStyle(el,'::placeholder').color)).toBe('rgb(198, 201, 204)');
     await expect(panel).not.toContainText('private@example.test');
     await expect(panel).not.toContainText('SYNTHETIC_PRIVATE_QR');
     expect(requests[0].q).toEqual({event_id:'7',limit:'20'});
