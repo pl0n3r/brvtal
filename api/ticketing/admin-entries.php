@@ -11,6 +11,45 @@ require_once __DIR__ . '/../../config/ticketing_checkin.php';
 require_once __DIR__ . '/../../config/ticketing_issue.php';
 require_once __DIR__ . '/../../config/ticketing_mail_outbox.php';
 require_once __DIR__ . '/../../config/ticketing_mail_events.php';
+/** Preserve signed Wompi proof; allow manual POS only in the disposable CLI fixture. */
+function brvtalTicketAdminEntryPaymentVerified(PDO $pdo, array $row): bool
+{
+    if ((int)$row['event_id']!==(int)$row['item_event_id']
+        || (int)$row['event_id']!==(int)$row['order_event_id']
+        || (int)$row['ticket_type_id']!==(int)$row['item_ticket_type_id']
+        || (int)$row['unit_number']<1 || (int)$row['unit_number']>(int)$row['item_quantity']) {
+        return false;
+    }
+    $orderId=(int)$row['order_id'];
+    $hasPos=$pdo->query("SELECT COUNT(*) FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='ticket_pos_sales'");
+    if ((int)$hasPos->fetchColumn()===1) {
+        $sales=$pdo->prepare('SELECT COUNT(*) FROM ticket_pos_sales WHERE order_id=?');
+        $sales->execute([$orderId]);
+        $count=(int)$sales->fetchColumn();
+        if ($count!==0) {
+            if ($count!==1 || PHP_SAPI!=='cli' || !defined('BRVTAL_T19_LIBRARY_ONLY')
+                || BRVTAL_T19_LIBRARY_ONLY!==true) return false;
+            require_once __DIR__ . '/../../config/ticketing_admin_actions.php';
+            if (!brvtalTicketAdminSyntheticMode($pdo)) return false;
+            // T19 covers manual offline issuance, not legacy direct cash.
+            $manual=$pdo->prepare("SELECT 1 FROM ticket_issue_outbox WHERE order_id=?
+                AND state='done' AND payment_attempt_id IS NULL LIMIT 1");
+            $manual->execute([$orderId]);
+            return $manual->fetchColumn()!==false
+                && brvtalTicketCheckinPosIssued($pdo,$orderId,(int)$row['id']);
+        }
+    }
+    $proof=$pdo->prepare("SELECT 1 FROM ticket_issue_outbox b
+        JOIN ticket_payment_attempts a ON a.id=b.payment_attempt_id AND a.order_id=b.order_id
+        JOIN ticket_payment_webhook_events w ON w.attempt_id=a.id
+            AND w.provider_transaction_id=a.provider_transaction_id
+        WHERE b.order_id=? AND b.state='done' AND a.status='approved'
+            AND a.provider='wompi' AND w.signed_status='APPROVED' LIMIT 1");
+    $proof->execute([$orderId]);
+    return $proof->fetchColumn()!==false;
+}
+
 /** Isolated transactional T19 service, also exercised on disposable MariaDB. */
 function brvtalTicketAdminEntryMutation(PDO $pdo,int $entryId,int $operator,string $role,
     string $action,string $reason,string $key): array
@@ -26,8 +65,17 @@ function brvtalTicketAdminEntryMutation(PDO $pdo,int $entryId,int $operator,stri
     }
     $requestId=substr(hash('sha256','t19:'.$operator.':'.$key,true),0,16);
     $reasonCode=($action==='reissue'?'credential_reissued_':'entry_revoked_').$reason;
+    // Resolve the Event before opening the transaction: acquire its mutex
+    // before entry/order/credential locks, as in the canonical check-in.
+    $lookup=$pdo->prepare('SELECT event_id FROM ticket_entries WHERE id=?');
+    $lookup->execute([$entryId]);
+    $eventId=$lookup->fetchColumn();
+    if ($eventId===false) throw new DomainException('ENTRY_NOT_ISSUED');
     $pdo->beginTransaction();
     try {
+        $event=$pdo->prepare('SELECT id FROM events WHERE id=? FOR UPDATE');
+        $event->execute([(int)$eventId]);
+        if ($event->fetchColumn()===false) throw new DomainException('ENTRY_NOT_ISSUED');
         $old=$pdo->prepare('SELECT entry_id,reason_code,operator_admin_id FROM ticket_checkins
             WHERE request_id=? FOR UPDATE');
         $old->execute([$requestId]);$prior=$old->fetch(PDO::FETCH_ASSOC);
@@ -40,13 +88,17 @@ function brvtalTicketAdminEntryMutation(PDO $pdo,int $entryId,int $operator,stri
             $pdo->commit();
             return ['replayed'=>true,'qr'=>null];
         }
-        $entry=$pdo->prepare('SELECT e.id,e.event_id,e.status,LOWER(HEX(e.public_id)) AS public_id,
-                o.id AS order_id,o.status AS order_status,o.buyer_id,b.email,b.consent_version,b.consent_recorded_at
+        $entry=$pdo->prepare('SELECT e.id,e.event_id,e.status,e.ticket_type_id,e.unit_number,LOWER(HEX(e.public_id)) AS public_id,
+                i.event_id AS item_event_id,i.ticket_type_id AS item_ticket_type_id,i.quantity AS item_quantity,
+                o.event_id AS order_event_id,o.id AS order_id,o.status AS order_status,o.buyer_id,
+                b.email,b.consent_version,b.consent_recorded_at
             FROM ticket_entries e JOIN ticket_order_items i ON i.id=e.order_item_id
             JOIN ticket_orders o ON o.id=i.order_id JOIN ticket_buyers b ON b.id=o.buyer_id
             WHERE e.id=? FOR UPDATE');
         $entry->execute([$entryId]);$row=$entry->fetch(PDO::FETCH_ASSOC);
-        if (!$row || $row['status']!=='issued') throw new DomainException('ENTRY_NOT_ISSUED');
+        if (!$row || $row['status']!=='issued' || (int)$row['event_id']!==(int)$eventId) {
+            throw new DomainException('ENTRY_NOT_ISSUED');
+        }
         $credential=$pdo->prepare("SELECT version FROM ticket_entry_credentials
             WHERE entry_id=? AND status='active' FOR UPDATE");
         $credential->execute([$entryId]);$version=$credential->fetchColumn();
@@ -54,14 +106,7 @@ function brvtalTicketAdminEntryMutation(PDO $pdo,int $entryId,int $operator,stri
         $qr=null;
         if ($action==='reissue') {
             if ($row['order_status']!=='paid') throw new DomainException('ORDER_NOT_PAID');
-            $proof=$pdo->prepare("SELECT 1 FROM ticket_issue_outbox b
-              JOIN ticket_payment_attempts a ON a.id=b.payment_attempt_id
-              JOIN ticket_payment_webhook_events w ON w.attempt_id=a.id
-                AND w.provider_transaction_id=a.provider_transaction_id
-              WHERE b.order_id=? AND b.state='done' AND a.status='approved'
-                AND a.provider='wompi' AND w.signed_status='APPROVED' LIMIT 1");
-            $proof->execute([(int)$row['order_id']]);
-            if (!$proof->fetchColumn()) throw new DomainException('PAYMENT_UNVERIFIED');
+            if (!brvtalTicketAdminEntryPaymentVerified($pdo,$row)) throw new DomainException('PAYMENT_UNVERIFIED');
             if (!is_string($row['email']) || !filter_var($row['email'],FILTER_VALIDATE_EMAIL)
                 || !trim((string)$row['consent_version']) || !$row['consent_recorded_at']) {
                 throw new DomainException('BUYER_CONSENT_REQUIRED');
