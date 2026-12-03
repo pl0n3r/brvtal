@@ -183,7 +183,14 @@
     revealRecord(target.module || target.type, target.id).catch(reportRecordOpenError);
   });
 
-  window.BRVTALContentCoreNavigation = {goToStep};
+  async function openEventConfirmations(id) {
+    const eventId = String(id ?? '');
+    if (!/^[1-9]\d{0,9}$/.test(eventId) || Number(eventId) > 4294967295 ||
+        typeof window.go !== 'function') return false;
+    return window.go('forms',{eventId});
+  }
+
+  window.BRVTALContentCoreNavigation = {goToStep,openEventConfirmations};
   window.BRVTALAdminRecordNavigation = {open:openRecord,reveal:revealRecord,sectionFor:sectionForRecord};
   window.BRVTALOpenAdminRecord = openRecord;
 })();
