@@ -277,6 +277,7 @@ function brvtal_public_page_data(PDO $pdo, array $entity, array $captureConfig =
             $detail['ticket_instructions'] = null;
         }
         $data['entity'] += $detail;
+        $data['rsvp'] = brvtalPageEventRsvp($pdo, $captureConfig, $id);
         $recordYear = !empty($detail['event_date']) ? date('Y', strtotime((string)$detail['event_date'])) : '';
         $recordStatus = strtoupper(str_replace('_', ' ', (string)($detail['status'] ?? '')));
         $data['record'] = [
@@ -839,7 +840,10 @@ JS;
         $eventStylesheet .= '<link rel="stylesheet" href="/css/public-ticket-checkout.css">';
     }
     $checkoutScript = $isEvent ? '<script src="/js/public-ticket-checkout.js" defer></script>' : '';
-    $formAssets = str_contains($statementBody, 'data-public-form=');
+    $rsvpHtml = $isEvent && $recordState === 'active' ? brvtalPageEventRsvpHtml($page['rsvp'] ?? null) : '';
+    $rsvpSection = $rsvpHtml !== '' ? '<section class="entity-statement" id="rsvp" aria-label="Confirmar asistencia">'
+        . '<div class="entity-rich-body">' . $rsvpHtml . '</div></section>' : '';
+    $formAssets = str_contains($statementBody . $rsvpHtml, 'data-public-form=');
     $formStyle = $formAssets ? '<link rel="stylesheet" href="/css/public-forms.css">' : '';
     $formScript = $formAssets ? '<script src="/js/public-forms.js" defer></script>' : '';
     $eventPalette = brvtalPublicEventPalette((string)($entity['accent'] ?? ''));
@@ -992,6 +996,7 @@ JS;
     </article>
     {$recordBand}
     {$statementSection}
+    {$rsvpSection}
     {$degradedNotice}
     {$related}
     {$checkoutPanel}
