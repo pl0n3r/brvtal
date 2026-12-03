@@ -185,7 +185,7 @@
 
   async function openEventConfirmations(id) {
     const eventId = String(id ?? '');
-    if (!/^[1-9][0-9]{0,9}$/.test(eventId) || Number(eventId) > 4294967295 ||
+    if (!/^[1-9]\d{0,9}$/.test(eventId) || Number(eventId) > 4294967295 ||
         typeof window.go !== 'function') return false;
     return window.go('forms',{eventId});
   }

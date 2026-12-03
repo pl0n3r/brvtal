@@ -236,6 +236,7 @@ async function openRsvpEditor(page,event=42){
 async function rsvpCapture(page,stage,width){
   if (!rsvpBase) return;
   mkdirSync('artifacts/forms-2467',{recursive:true});
+  await expect(page.locator('.brvtal-feedback')).toHaveCount(0,{timeout:10000});
   await page.evaluate(()=>document.fonts.ready);
   await page.screenshot({path:'artifacts/forms-2467/'+stage+'-'+width+'.png',animations:'disabled',fullPage:true});
 }
@@ -247,7 +248,7 @@ for(const width of [390,1440]){
       await setup(before,{old:true,rsvp:true,manage:true});
       const panel=await openRsvpEditor(before);
       await expect(panel.getByRole('button',{name:'Ver confirmados'})).toHaveCount(0);
-      await panel.locator('summary').scrollIntoViewIfNeeded();
+      await panel.getByRole('button',{name:'Desvincular formulario'}).scrollIntoViewIfNeeded();
       await rsvpCapture(before,'before',width);await before.close();
     }
     const control=await setup(page,{rsvp:true,manage:true});
@@ -321,4 +322,7 @@ test('2467 scope inválido y guard de gestión',async({page})=>{
   await expect(ws.getByText('0 respuestas · Página 1',{exact:false})).toBeVisible();
   await expect(ws.getByRole('button',{name:'Exportar CSV de los filtros'})).toHaveCount(0);
   expect(control.calls.at(-1).params.event_id).toBe('43');
+  await page.evaluate(()=>window.go('pages'));
+  expect(page.url()).not.toContain('event_id');
+  await page.goBack();await expect(ws.getByRole('heading',{name:'Confirmados del evento #43'})).toBeVisible();
 });

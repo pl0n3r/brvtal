@@ -387,6 +387,7 @@
   async function navigateTo(item) {
     if (item.soon) return false;
     const url = new URL(location.href);
+    if (url.searchParams.get(ROUTE_PARAM)==='forms') url.searchParams.delete('event_id');
     if (item.tab) {
       url.searchParams.set(ROUTE_PARAM,'ticketing');
       url.searchParams.set('tab',item.tab);
@@ -699,11 +700,14 @@
     return true;
   }
 
+  function formsEventScope(section,options) {
+    // Ordinary catalog navigation clears scope; history and deep links keep it.
+    return section === 'forms' && applyingRoute ? undefined : options?.eventId ?? null;
+  }
+
   window.go = async function(section, options = {}) {
     if (section === 'content-core') section = 'events';
-    // A normal catalog navigation must not inherit an event from the prior URL.
-    // History/deep links keep their scope; invalid direct links fail closed in Forms.
-    const eventId = section === 'forms' && applyingRoute ? undefined : options?.eventId ?? null;
+    const eventId = formsEventScope(section,options);
 
     if (section === 'dashboard' && !initialRouteApplied && String(window.state?.section || 'dashboard') === 'dashboard') {
       const requested = routeFromUrl();
@@ -728,51 +732,63 @@
     }
     if (!applyingRoute) initialRouteApplied = true;
 
-    let result;
-    let navigationToken = null;
-    let dashboardRouteProvisional = false;
+    const mounted = section === 'events' ? await mountEventWorkspace(navigationOperation)
+      : await mountOtherWorkspace(section,eventId,navigationOperation,previousWorkspace);
+    if (!mounted.ok) return mounted.result;
+    if (mounted.token !== routeToken) {
+      cancelWorkspaceNavigation(navigationOperation);
+      return undefined;
+    }
+    return commitWorkspaceRoute(section,eventId,navigationOperation,previousWorkspace,mounted);
+  };
+
+  async function mountEventWorkspace(navigationOperation) {
     try {
-      if (section === 'events') {
-        const applied = await loadContentCoreContext();
-        if (applied === false) {
-          cancelWorkspaceNavigation(navigationOperation);
-          return false;
-        }
-        if (!applied) {
-          cancelWorkspaceNavigation(navigationOperation);
-          return undefined;
-        }
-      } else {
-        const token = ++routeToken;
-        navigationToken = token;
-        window.BRVTALAdminModules?.cancel?.();
-        if (dynamicModuleSections.has(section)) syncRouteUrl(section, 'push', true, eventId);
-        if (section === 'dashboard') {
-          syncRouteUrl(section, 'replace', true);
-          dashboardRouteProvisional = true;
-        }
-        const applied = await invokeOriginalGo(section, token);
-        if (applied === false) {
-          cancelWorkspaceNavigation(navigationOperation);
-          if (token === routeToken) await restoreWorkspaceSnapshot(previousWorkspace, token);
-          recordNavigationDiagnostic('failed', 'original-go-false', section, previousWorkspace.section);
-          return false;
-        }
-        if (!applied || token !== routeToken) {
-          cancelWorkspaceNavigation(navigationOperation);
-          recordNavigationDiagnostic('stale', 'route-token-changed', section, previousWorkspace.section);
-          return undefined;
-        }
-        result = true;
+      const pending = loadContentCoreContext(), token = routeToken;
+      const applied = await pending;
+      if (!applied) {
+        cancelWorkspaceNavigation(navigationOperation);
+        return {ok:false,result:applied === false ? false : undefined};
       }
+      return {ok:true,result:undefined,dashboardRouteProvisional:false,token};
     } catch (error) {
       cancelWorkspaceNavigation(navigationOperation);
-      if (section === 'dashboard' && navigationToken === routeToken) {
-        await restoreWorkspaceSnapshot(previousWorkspace, navigationToken);
+      throw error;
+    }
+  }
+
+  async function mountOtherWorkspace(section,eventId,navigationOperation,previousWorkspace) {
+    const token = ++routeToken;
+    const dashboardRouteProvisional = section === 'dashboard';
+    try {
+      window.BRVTALAdminModules?.cancel?.();
+      if (dynamicModuleSections.has(section)) syncRouteUrl(section, 'push', true, eventId);
+      if (dashboardRouteProvisional) syncRouteUrl(section, 'replace', true);
+      const applied = await invokeOriginalGo(section, token);
+      if (applied === false) {
+        cancelWorkspaceNavigation(navigationOperation);
+        if (token === routeToken) await restoreWorkspaceSnapshot(previousWorkspace, token);
+        recordNavigationDiagnostic('failed', 'original-go-false', section, previousWorkspace.section);
+        return {ok:false,result:false};
+      }
+      if (!applied || token !== routeToken) {
+        cancelWorkspaceNavigation(navigationOperation);
+        recordNavigationDiagnostic('stale', 'route-token-changed', section, previousWorkspace.section);
+        return {ok:false,result:undefined};
+      }
+      return {ok:true,result:true,dashboardRouteProvisional,token};
+    } catch (error) {
+      cancelWorkspaceNavigation(navigationOperation);
+      if (dashboardRouteProvisional && token === routeToken) {
+        await restoreWorkspaceSnapshot(previousWorkspace, token);
         recordNavigationDiagnostic('failed', 'original-go-rejected', section, previousWorkspace.section);
       }
       throw error;
     }
+  }
+
+  async function commitWorkspaceRoute(section,eventId,navigationOperation,previousWorkspace,mounted) {
+    const {result,dashboardRouteProvisional} = mounted;
     const committed = commitWorkspaceNavigation(section,navigationOperation);
     if (committed === null) {
       recordNavigationDiagnostic('stale', 'unsaved-commit-token-changed', section, previousWorkspace.section);
@@ -799,7 +815,7 @@
     rebuildNavigation();
     recordNavigationDiagnostic('committed', '', section, previousWorkspace.section);
     return result;
-  };
+  }
 
   if (typeof originalTech === 'function') {
     window.tech = async function(section, ...args) {

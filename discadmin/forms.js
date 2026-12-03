@@ -48,7 +48,7 @@ window.BRVTALForms = (() => {
     let active, formKey = '', filters = {}, cursors = [''], enabled = false, busy = false;
     const eventParams = new URLSearchParams(location.search).getAll('event_id');
     root.dataset.formsEventScope = JSON.stringify(eventParams);
-    const eventId = eventParams.length === 1 && /^[1-9][0-9]{0,9}$/.test(eventParams[0])
+    const eventId = eventParams.length === 1 && /^[1-9]\d{0,9}$/.test(eventParams[0])
       && Number(eventParams[0]) <= 4294967295 ? eventParams[0] : null;
     const scope = () => eventId ? {event_id:eventId} : {form_key:formKey};
     const catalogLink = () => button('Volver a formularios',()=>eventParams.length ? window.go('forms') : catalog(true));
@@ -58,7 +58,8 @@ window.BRVTALForms = (() => {
       if (intro) intro.textContent = enabled ? 'Consulta, gestiona y exporta respuestas autorizadas.' : 'Consulta de respuestas registradas. Solo lectura.';
     }
     const current = controller => active === controller && root.isConnected &&
-      window.state?.authed === true && window.state?.section === 'forms';
+      window.state?.authed === true && window.state?.section === 'forms' &&
+      root.dataset.formsEventScope === JSON.stringify(new URLSearchParams(location.search).getAll('event_id'));
     function heading(label,focus) {
       const el = node('h2',label); el.tabIndex = -1; content.append(el);
       if (focus) el.focus();
@@ -88,9 +89,11 @@ window.BRVTALForms = (() => {
         if (!current(controller)) return;
         content.replaceChildren();
         status.textContent = 'No fue posible consultar formularios. Intenta de nuevo.';
-        content.append(button('Reintentar',retry));
-        if (eventId && params.view === 'detail') content.append(button('Volver a respuestas',()=>list(true)));
-        if (eventId) content.append(catalogLink());
+        const actions = node('div','','forms-actions');
+        actions.append(button('Reintentar',retry));
+        if (eventId && params.view === 'detail') actions.append(button('Volver a respuestas',()=>list(true)));
+        if (eventId) actions.append(catalogLink());
+        content.append(actions);
       }
     }
     async function downloadCsv(res,controller) {
