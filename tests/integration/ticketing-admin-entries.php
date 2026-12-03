@@ -1,5 +1,6 @@
 <?php
 declare(strict_types=1);
+// @brvtal-ci database
 define('BRVTAL_T19_LIBRARY_ONLY',true);
 require_once __DIR__ . '/../../api/ticketing/admin-entries.php';
 function t19(bool $ok,string $msg):void {if (!$ok) throw new RuntimeException('T19: '.$msg);}
@@ -18,12 +19,13 @@ $server->exec('CREATE DATABASE '.$name.' CHARACTER SET utf8mb4');
 try {
     $pdo=new PDO("mysql:host=$host;port=$port;dbname=$name;charset=utf8mb4",$user,$pass,$opts);
     $sql=[
-        "CREATE TABLE events(id INT UNSIGNED PRIMARY KEY,status VARCHAR(20)) ENGINE=InnoDB",
+        "CREATE TABLE events(id INT UNSIGNED PRIMARY KEY,status VARCHAR(20),event_date DATETIME,published_at DATETIME) ENGINE=InnoDB",
         "CREATE TABLE admins(id INT UNSIGNED PRIMARY KEY,staff_role VARCHAR(30),is_active TINYINT) ENGINE=InnoDB",
+        "CREATE TABLE ticket_refund_event_decisions(event_id INT UNSIGNED PRIMARY KEY,cause VARCHAR(20)) ENGINE=InnoDB",
         "CREATE TABLE event_ticket_types(id INT UNSIGNED PRIMARY KEY,event_id INT UNSIGNED) ENGINE=InnoDB",
         "CREATE TABLE ticket_buyers(id BIGINT UNSIGNED PRIMARY KEY,email VARCHAR(190),consent_version VARCHAR(40),consent_recorded_at DATETIME) ENGINE=InnoDB",
         "CREATE TABLE ticket_orders(id BIGINT UNSIGNED PRIMARY KEY,event_id INT UNSIGNED,buyer_id BIGINT UNSIGNED,status VARCHAR(20)) ENGINE=InnoDB",
-        "CREATE TABLE ticket_order_items(id BIGINT UNSIGNED PRIMARY KEY,order_id BIGINT UNSIGNED,event_id INT UNSIGNED,ticket_type_id INT UNSIGNED) ENGINE=InnoDB",
+        "CREATE TABLE ticket_order_items(id BIGINT UNSIGNED PRIMARY KEY,order_id BIGINT UNSIGNED,event_id INT UNSIGNED,ticket_type_id INT UNSIGNED,quantity INT UNSIGNED) ENGINE=InnoDB",
         "CREATE TABLE ticket_issue_outbox(id BIGINT UNSIGNED PRIMARY KEY,order_id BIGINT UNSIGNED,payment_attempt_id BIGINT UNSIGNED,state VARCHAR(20)) ENGINE=InnoDB",
         "CREATE TABLE ticket_payment_attempts(id BIGINT UNSIGNED PRIMARY KEY,order_id BIGINT UNSIGNED,provider VARCHAR(20),status VARCHAR(20),provider_transaction_id VARCHAR(190)) ENGINE=InnoDB",
         "CREATE TABLE ticket_payment_webhook_events(id BIGINT UNSIGNED PRIMARY KEY,attempt_id BIGINT UNSIGNED,provider_transaction_id VARCHAR(190),signed_status VARCHAR(20)) ENGINE=InnoDB",
@@ -33,16 +35,17 @@ try {
     $ddl=preg_replace('/^\s*--.*$/m','',(string)file_get_contents(__DIR__.'/../../database/migration_ticketing_entries_01.sql'));
     foreach (array_filter(array_map(trim(...),explode(';',(string)$ddl))) as $statement) $pdo->exec($statement);
     foreach ([
-        "INSERT INTO events VALUES(1,'active')",
+        "INSERT INTO events VALUES(1,'published','2026-11-28 21:00:00','2026-11-27 09:00:00')",
         "INSERT INTO admins VALUES(7,'superadmin',1)",
         "INSERT INTO event_ticket_types VALUES(11,1)",
         "INSERT INTO ticket_buyers VALUES(3,'t19@example.test','fixture-v1','2026-11-21')",
         "INSERT INTO ticket_orders VALUES(100,1,3,'paid')",
-        "INSERT INTO ticket_order_items VALUES(1,100,1,11)",
+        "INSERT INTO ticket_order_items VALUES(1,100,1,11,3)",
         "INSERT INTO ticket_issue_outbox VALUES(1,100,1,'done')",
         "INSERT INTO ticket_payment_attempts VALUES(1,100,'wompi','approved','txn-t19')",
         "INSERT INTO ticket_payment_webhook_events VALUES(1,1,'txn-t19','APPROVED')"
     ] as $statement) $pdo->exec($statement);
+    $doorClock=new DateTimeImmutable('2026-11-28 21:00:00',new DateTimeZone('America/Bogota'));
     $add=$pdo->prepare('INSERT INTO ticket_entries(id,public_id,order_item_id,event_id,ticket_type_id,unit_number,issued_at_utc) VALUES(?,?,1,1,11,?,UTC_TIMESTAMP(6))');
     $oldTokens=[];
     foreach ([1,2,3] as $id) {
@@ -118,15 +121,15 @@ try {
         'lost HTTP response replay retains exactly the same recoverable secret');
     t19((int)$pdo->query("SELECT COUNT(*) FROM ticket_checkins WHERE reason_code LIKE 'credential_reissued_%'")->fetchColumn()===1,
         'lost response replay creates no additional reissue audit');
-    t19(brvtalTicketCheckinConsume($pdo,1,7,'door-fixture',$oldTokens[1])['reason']==='credential_revoked','old QR revoked');
-    t19(brvtalTicketCheckinConsume($pdo,1,7,'door-fixture',$r['qr'])['ok'],'new QR accepted');
-    t19(brvtalTicketCheckinConsume($pdo,1,7,'door-fixture',$r['qr'])['reason']==='already_used','new QR one-use');
+    t19(brvtalTicketCheckinConsume($pdo,1,7,'door-fixture',$oldTokens[1],$doorClock)['reason']==='credential_revoked','old QR revoked');
+    t19(brvtalTicketCheckinConsume($pdo,1,7,'door-fixture',$r['qr'],$doorClock)['ok'],'new QR accepted');
+    t19(brvtalTicketCheckinConsume($pdo,1,7,'door-fixture',$r['qr'],$doorClock)['reason']==='already_used','new QR one-use');
     t19((int)$pdo->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn()===1,'one notification, no token in outbox');
     $body=(string)$pdo->query('SELECT body_text FROM ticket_mail_outbox')->fetchColumn();
     t19(!str_contains($body,$r['qr']),'QR not persisted in notification');
     brvtalTicketAdminEntryMutation($pdo,2,7,'superadmin','void','compromised','t19-void-fixture-key-aaaaaa');
     t19($pdo->query('SELECT status FROM ticket_entries WHERE id=2')->fetchColumn()==='revoked','annulled entry');
-    t19(brvtalTicketCheckinConsume($pdo,1,7,'door-fixture',$oldTokens[2])['reason']==='entry_revoked','annulled QR rejected');
+    t19(brvtalTicketCheckinConsume($pdo,1,7,'door-fixture',$oldTokens[2],$doorClock)['reason']==='entry_revoked','annulled QR rejected');
     try {
         brvtalTicketAdminEntryMutation($pdo,3,7,'door','reissue','lost','t19-forbidden-operator-aaaaaa');
         throw new RuntimeException('T19: unauthorized operator reissued QR');
@@ -154,6 +157,26 @@ try {
         && (int)$pdo->query("SELECT COUNT(*) FROM ticket_checkins WHERE entry_id=3")->fetchColumn()===0,
         'queue failure leaves no new mail, history or audit');
 
+    // A signed approval for a different order or mismatched line is not proof.
+    foreach ([
+        ["UPDATE ticket_payment_attempts SET order_id=101 WHERE id=1",
+            "UPDATE ticket_payment_attempts SET order_id=100 WHERE id=1"],
+        ["UPDATE ticket_order_items SET event_id=2 WHERE id=1",
+            "UPDATE ticket_order_items SET event_id=1 WHERE id=1"],
+        ["UPDATE ticket_order_items SET ticket_type_id=12 WHERE id=1",
+            "UPDATE ticket_order_items SET ticket_type_id=11 WHERE id=1"]
+    ] as [$invalidate,$restore]) {
+        $pdo->exec($invalidate);
+        try {
+            brvtalTicketAdminEntryMutation($pdo,3,7,'superadmin','reissue','lost','t19-mismatch-fixture-aaaaaa');
+            throw new RuntimeException('T19: mismatched payment scope accepted');
+        } catch (DomainException $e) {
+            t19($e->getMessage()==='PAYMENT_UNVERIFIED','mismatched payment scope denied');
+        } finally {$pdo->exec($restore);}
+    }
+    t19((int)$pdo->query("SELECT COUNT(*) FROM ticket_entry_credentials WHERE entry_id=3")->fetchColumn()===1,
+        'mismatched payment preserves original credential');
+
     $pdo->exec("UPDATE ticket_payment_webhook_events SET signed_status='PENDING' WHERE id=1");
     try {brvtalTicketAdminEntryMutation($pdo,3,7,'superadmin','reissue','lost','t19-no-payment-fixture-aaaaaa');throw new RuntimeException('T19: pending accepted');}
     catch (DomainException $e) {t19($e->getMessage()==='PAYMENT_UNVERIFIED','signed payment gate');}
@@ -161,3 +184,4 @@ try {
     t19((int)$pdo->query("SELECT COUNT(*) FROM ticket_checkins WHERE reason_code LIKE 'credential_reissued_%'")->fetchColumn()===1,'actor and reason audited');
 } finally {$server->exec('DROP DATABASE IF EXISTS '.$name);}
 echo "T19 reissue/void, Wompi guard, idempotency, mail audit and one-use QR passed.\n";
+echo "BRVTAL_MARKED_DATABASE_PASS: ticketing-admin-entries.php\n";
