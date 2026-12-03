@@ -2,6 +2,7 @@
 declare(strict_types=1);
 // @brvtal-ci database
 require_once __DIR__.'/../../config/ticketing_event_notice_dispatch.php';
+require_once __DIR__.'/../../ops/ticketing-mail-worker.php';
 function dispatchCheck(bool $ok,string $why): void {if (!$ok) throw new RuntimeException('T2094: '.$why);}
 function dispatchReject(callable $call,string $why,string $code='NOTICE_CONFLICT'): void {
     try {$call();} catch (DomainException $e) {dispatchCheck($e->getMessage()===$code,$why);return;}
@@ -41,7 +42,7 @@ try {
         $sql=preg_replace('/^\h*--[^\r\n]*$/m','',(string)file_get_contents(__DIR__.'/../../database/'.$file));
         foreach(explode(';',$sql) as $stmt) if(trim($stmt)!=='') $db->exec($stmt);
     }
-    $db->exec("INSERT INTO admins VALUES(1,'superadmin',1,1),(2,'owner',1,1)");
+    $db->exec("INSERT INTO admins VALUES(1,'superadmin',1,1),(2,'owner',1,1),(3,'admin',1,1),(4,'door',1,1)");
     for($id=1;$id<=8;$id++){
         $db->exec("INSERT INTO events VALUES($id,'Fixture $id','2026-12-30','Fixture','Fixture','Fixture','published','public','2026-12-01')");
         $db->exec("INSERT INTO ticket_refund_event_decisions VALUES($id,'cancelled',1,'2026-12-01')");
@@ -158,6 +159,57 @@ try {
     $db->prepare('UPDATE mail_template_versions SET document_json=? WHERE id=1')->execute([json_encode($copy,JSON_THROW_ON_ERROR)]);
     dispatchReject(static fn()=>brvtalNoticeDispatch($db,$n8,1),'tampered frozen content','NOTICE_SNAPSHOT_UNAVAILABLE');
     dispatchCheck((int)$db->query("SELECT COUNT(*) FROM ticket_mail_outbox WHERE attempts<>0 OR provider_message_id IS NOT NULL OR accepted_at IS NOT NULL")->fetchColumn()===0,'zero transport');
+
+    // #2095: existing worker cycle, real isolated ledger and mock-only delivery.
+    $cycle=static fn(string $flag, callable $mail)=>brvtal_ticket_mail_worker_cycle(
+        static fn()=>['pdo'=>$db,'gate'=>['mail'=>'ready','issue'=>'ready'],'notice_config'=>$flag],
+        static fn(PDO $pdo)=>'approved',static fn(PDO $pdo)=>'idle',$mail);
+    $before=$outboxes();
+    putenv('BRVTAL_EVENT_NOTICE_WORKER_ENABLED=0');
+    $off=$cycle('0',static fn(PDO $pdo)=>'idle');
+    dispatchCheck($off['output']['notices']==='disabled'&&$off['exit_code']===0&&$outboxes()===$before
+        &&$intent($n2,2)['intent_state']==='pending','OFF does not enqueue');
+    putenv('BRVTAL_EVENT_NOTICE_WORKER_ENABLED=1');
+    // Tampered pinned content fails the stage but reconciliation and mail continue.
+    $badCycle=$cycle('1',static fn(PDO $pdo)=>'idle');
+    dispatchCheck($badCycle['output']['notices']==='unavailable'&&$badCycle['output']['reconcile']==='approved'
+        &&$badCycle['output']['state']==='idle'&&$badCycle['exit_code']===1,'isolated stage failure');
+    $original=brvtal_mail_template_definition('event_cancelled','ticketing')['defaults'];
+    $db->prepare('UPDATE mail_template_versions SET document_json=? WHERE id=1')->execute([json_encode($original,JSON_THROW_ON_ERROR)]);
+    $beforeProgress=brvtalNoticeProgress($db,1,1,1);
+    dispatchCheck($beforeProgress['counts']['queued']===2&&$beforeProgress['counts']['error']===1
+        &&$beforeProgress['counts']['suppressed']===1&&$beforeProgress['attempt_count']===0,'exclusive initial recipients');
+    dispatchReject(static fn()=>brvtalNoticeProgress($db,1,1,3),'mail-only role denied','FORBIDDEN');
+    dispatchReject(static fn()=>brvtalNoticeProgress($db,1,1,4),'door role denied','FORBIDDEN');
+    $receipt='mock-'.hash('sha256',"event_notice:$n1:1:1");
+    $when=new DateTimeImmutable('2026-12-03T00:00:00Z');
+    $hash=str_repeat('a',64);
+    brvtal_mail_history_event($db,'fixture-early',$receipt,'delivered',$when,$hash);
+    brvtal_mail_history_event($db,'fixture-early',$receipt,'delivered',$when,$hash);
+    $send=static fn(PDO $pdo)=>brvtal_ticket_mail_deliver_one($pdo);
+    $run=$cycle('1',$send);
+    dispatchCheck($run['output']['notices']==='enqueued'&&$run['output']['state']==='accepted'
+        &&$intent($n2,2)['intent_state']==='enqueued','real cycle enqueues and mock delivers');
+    $cycle('1',$send);
+    $accepted=brvtalNoticeProgress($db,1,1,2);
+    dispatchCheck($accepted['counts']['delivered']===1&&$accepted['counts']['accepted']===1
+        &&$accepted['attempt_count']===2&&array_sum($accepted['counts'])===4,'receipt vs delivery and attempts');
+    $receipt2='mock-'.hash('sha256',"event_notice:$n1:1:11");
+    brvtal_mail_history_event($db,'fixture-late',$receipt2,'bounced',$when,str_repeat('b',64));
+    brvtal_mail_history_event($db,'fixture-older',$receipt2,'accepted',$when,str_repeat('c',64));
+    $after=brvtalNoticeProgress($db,1,1,1);
+    dispatchCheck($after['counts']['bounced']===1&&$after['counts']['delivered']===1
+        &&array_sum($after['counts'])===4,'late terminal wins');
+    $id6=(int)$intent($n6,6)['outbox_id'];
+    $db->exec("UPDATE ticket_mail_outbox SET state='sending',attempts=5,locked_until=DATE_SUB(UTC_TIMESTAMP(),INTERVAL 1 SECOND) WHERE id=$id6");
+    brvtal_ticket_mail_reconcile_stale($db);
+    $uncertain=brvtalNoticeProgress($db,6,1,1);
+    dispatchCheck($uncertain['counts']['uncertain']===1&&$uncertain['attempt_count']===5
+        &&$uncertain['recipients'][0]['provider']==='none','no receipt is not delivered');
+    $before=$outboxes();
+    $replay=$cycle('1',static fn(PDO $pdo)=>'idle');
+    dispatchCheck($replay['output']['notices']==='idle'&&$outboxes()===$before,'worker replay idempotent');
+    dispatchCheck(!preg_match('/example\\.test|recipient_digest|body_html|mock-|audience_hmac/',json_encode($after,JSON_THROW_ON_ERROR)),'no PII or provider receipt in projection');
 } finally {
     if(isset($db)&&$db->inTransaction())$db->rollBack();
     $server->exec('DROP DATABASE '.$name);
