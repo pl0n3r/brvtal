@@ -146,6 +146,51 @@ try {
     $link=$db->prepare('INSERT INTO event_rsvp_forms VALUES (?,UNHEX(?),?)');
     foreach ([1,2,3,4,6,8,9,10,11] as $event) $link->execute([$event,$id,$event===3?null:1]);
     $link->execute([5,$other,1]);
+    // #2465: real registry, event scope and capacity; no writes during render.
+    require_once __DIR__.'/../../config/public_seo.php';
+    require_once __DIR__.'/../../config/public_page.php';
+    $renderRsvp = static fn(int $event, ?array $settings=null): ?array =>
+        brvtalPageEventRsvp($db, $settings ?? $config, $event);
+    $renderShell = static function (?array $rsvp): string {
+        $page=['entity'=>['id'=>1,'route_type'=>'events','slug'=>'rsvp-fixture','title'=>'Evento sintético',
+            'description'=>'Confirmación sintética','status'=>'published'], 'facts'=>[], 'links'=>[],
+            'related'=>[], 'record'=>['state'=>'active'], 'rsvp'=>$rsvp, 'degraded'=>false];
+        $seo=['title'=>'Evento sintético','description'=>'Confirmación sintética','image'=>'',
+            'canonical'=>'https://www.brvtal.com.co/events/rsvp-fixture','schema'=>[]];
+        return brvtal_public_entity_page($page,$seo);
+    };
+    $available=$renderRsvp(1);
+    submitCheck($available['state']==='active' && $available['form']['submit']['event_id']===1
+        && $available['form']['submit']['id']===$id && $available['form']['submit']['version']===1,'unlisted approved scope');
+    $public=$renderRsvp(3);
+    submitCheck($public['state']==='active' && $public['form']['submit']['event_id']===3,'public scope');
+    submitCheck($renderRsvp(5)['form']['submit']['id']===$other,'foreign form stays bound to own event');
+    $generic=brvtal_page_form_resolve($db,$id,$config);
+    submitCheck($generic!==null && !isset($generic['submit']),'RSVP cannot mount a generic submit spec');
+    foreach ([4,6,8,9,10,11] as $denied) {
+        submitCheck($renderRsvp($denied)===['state'=>'unavailable'],'noneligible event denies capture');
+    }
+    submitCheck($renderRsvp(7)===null && $renderRsvp(99)===null,'unconfigured event has no section');
+    $offConfig=$config; $offConfig['forms']['rsvp_fixture']=false;
+    submitCheck($renderRsvp(1,$offConfig)===null,'fixture off omits section');
+    $offConfig=$config; $offConfig['forms']['public_submit_enabled']=false;
+    submitCheck($renderRsvp(1,$offConfig)===null,'capture off omits section');
+    $db->exec("UPDATE form_definition_registry SET state='disabled' WHERE form_key='fixture'");
+    submitCheck($renderRsvp(1)===['state'=>'unavailable'],'unpublished reference unavailable');
+    $db->exec("UPDATE form_definition_registry SET state='active',published_version_number=2 WHERE form_key='fixture'");
+    submitCheck($renderRsvp(1)===['state'=>'unavailable'],'unapproved version unavailable');
+    $db->exec("UPDATE form_definition_registry SET published_version_number=1 WHERE form_key='fixture'");
+    $activeHtml=$renderShell($available);
+    submitCheck(str_contains($activeHtml,'id="rsvp"') && str_contains($activeHtml,'data-public-form=')
+        && str_contains($activeHtml,'&quot;event_id&quot;:1') && str_contains($activeHtml,'/js/public-forms.js')
+        && str_contains($activeHtml,'/css/public-forms.css'),'event shell mounts scoped renderer and assets');
+    $emptyHtml=$renderShell(null);
+    submitCheck(!str_contains($emptyHtml,'id="rsvp"') && !str_contains($emptyHtml,'/js/public-forms.js'),'no empty section or assets');
+    $unavailableHtml=$renderShell(['state'=>'unavailable']);
+    submitCheck(str_contains($unavailableHtml,'Formulario no disponible.') && !str_contains($unavailableHtml,'data-public-form=')
+        && !str_contains($unavailableHtml,'/js/public-forms.js'),'neutral unavailable without capture');
+    submitCheck((int)$db->query('SELECT COUNT(*) FROM event_rsvp_entries')->fetchColumn()===0
+        && (int)$db->query('SELECT COUNT(*) FROM form_entries')->fetchColumn()===2,'render does not persist');
     $rsvpKey=str_repeat('9',32);
     $http('GET',$id,1,$rsvpKey,409);
     $issued=$http('GET',$id,1,$rsvpKey,200,'',[],'1');
@@ -164,6 +209,11 @@ try {
         ['ok'=>true,'message'=>'FORM_RECEIVED'],'unlisted receipt has no identifiers');
     submitCheck($http('POST',$id,1,$rsvpKey,200,$payload,$rsvpHeaders,'1')===
         ['ok'=>true,'message'=>'FORM_RECEIVED'],'unlisted replay after full');
+    $full=$renderRsvp(1);
+    $fullHtml=$renderShell($full);
+    submitCheck($full===['state'=>'full'] && str_contains($fullHtml,'Cupo completo')
+        && !str_contains($fullHtml,'data-public-form=') && !str_contains($fullHtml,'/js/public-forms.js'),'full event has no capture');
+    submitCheck($renderRsvp(2)['state']==='active' && $renderRsvp(3)['state']==='active','capacity isolated by event');
     $fullKey=str_repeat('7',32);
     submitCheck($http('POST',$id,1,$fullKey,409,$payload,$challenge($fullKey,time()-3,1),'1')===
         ['ok'=>false,'error'=>'FORM_RSVP_FULL'],'unlisted full response');
@@ -328,6 +378,8 @@ try {
         &&$count('form_notification_intents')===$intents,'unlink last historically used form retains all history');
     $expect(fn()=>$submit(1,str_repeat('d',32)),'FORM_INTENT_CONFLICT');
     $expect(fn()=>$submit(null,str_repeat('d',32)),'FORM_INTENT_CONFLICT');
+    submitCheck(!isset(brvtal_page_form_resolve($db,$id,$config)['submit']),'history prevents generic capture after unlink');
+    echo "BRVTAL_RSVP_RENDER_PASS: scoped public/unlisted, full, unavailable, guard, assets and generic fence\n";
     echo "BRVTAL_RSVP_CONFIG_PASS: round-trip, guard, publication, reduction, concurrent submit and history\n";
     $db->exec("UPDATE form_definition_registry SET published_version_number=2 WHERE form_key='fixture'");
     $http('POST',$id,1,$intent,409,$payload,$h); $http('GET',$id,2,$intent,503);

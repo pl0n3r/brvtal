@@ -47,7 +47,7 @@ function brvtal_page_form_id(mixed $block): ?string
         ? $block['public_id'] : null;
 }
 /** Return approved public schema only; never draft, internal form key, retention or delivery configuration. */
-function brvtal_page_form_resolve(PDO $pdo, string $id, array $captureConfig = []): ?array
+function brvtal_page_form_resolve(PDO $pdo, string $id, array $captureConfig = [], ?int $event = null): ?array
 {
     if (!preg_match('/\A[a-f0-9]{32}\z/D', $id)) return null;
     try {
@@ -85,7 +85,7 @@ function brvtal_page_form_resolve(PDO $pdo, string $id, array $captureConfig = [
             static fn(array $field): array => ['label'=>$field['label'],'help'=>$field['help'] ?? '',
                 'options'=>array_column($field['options'] ?? [], 'label')], $fields
         ))];
-        $submit = brvtalPageFormSubmitSchema($pdo, $captureConfig, $id, (int)$row['published_version_number']);
+        $submit = brvtalPageFormSubmitSchema($pdo, $captureConfig, $id, (int)$row['published_version_number'], $event);
         if ($submit !== null) {
             $preview['submit'] = $submit;
         }
@@ -94,19 +94,71 @@ function brvtal_page_form_resolve(PDO $pdo, string $id, array $captureConfig = [
         return null;
     }
 }
-function brvtalPageFormSubmitSchema(PDO $pdo, array $config, string $id, int $version): ?array
+function brvtalPageFormSubmitSchema(PDO $pdo, array $config, string $id, int $version, ?int $event = null): ?array
 {
     if (!brvtalFormsCaptureEnabled($config)) {
         return null;
     }
     try {
         [$published, , $approved] = brvtalFormsPublished($pdo, $config, $id, $version);
-        return ['id'=>$id, 'version'=>$version, 'title'=>$approved['form_title'],
+        // Generic CMS capture must never bypass the event-scoped RSVP contract.
+        brvtalFormsRsvpContext($pdo, $config, $id, $event);
+        $spec = ['id'=>$id, 'version'=>$version, 'title'=>$approved['form_title'],
             'notice'=>$approved['notice_text'], 'fields'=>array_values(brvtalFormSchemaValidate($published))];
+        if ($event !== null) {
+            $spec['event_id'] = $event;
+        }
+        return $spec;
     } catch (Throwable) {
         return null;
     }
 }
+/** Read-only, direct-event RSVP. No discovery or activation outside the existing fixture. */
+function brvtalPageEventRsvp(PDO $pdo, array $config, int $event): ?array
+{
+    if (!brvtalFormsCaptureEnabled($config)) {
+        return null;
+    }
+    try {
+        if (!brvtalFormsRsvpFixture($pdo, $config)) {
+            return null;
+        }
+        $link = brvtalFormsRsvpConfiguration($pdo, $config, $event);
+        if ($link === null) {
+            return null;
+        }
+        $id = $link['public_id'];
+        $form = brvtal_page_form_resolve($pdo, $id, $config, $event);
+        if (!isset($form['submit'])) {
+            return ['state'=>'unavailable'];
+        }
+        // Re-read the scoped link before counting; the POST remains the
+        // authoritative capacity check under the existing transaction.
+        $context = brvtalFormsRsvpContext($pdo, $config, $id, $event);
+        if ($context['capacity'] !== null) {
+            $query = $pdo->prepare('SELECT COUNT(*) FROM event_rsvp_entries WHERE event_id=?');
+            $query->execute([$event]);
+            if ((int)$query->fetchColumn() >= (int)$context['capacity']) {
+                return ['state'=>'full'];
+            }
+        }
+        return ['state'=>'active', 'form'=>$form];
+    } catch (Throwable) {
+        return ['state'=>'unavailable'];
+    }
+}
+
+function brvtalPageEventRsvpHtml(?array $rsvp): string
+{
+    return match ($rsvp['state'] ?? null) {
+        'active' => brvtal_page_form_html($rsvp['form']),
+        'full' => '<section data-form-ref="full"><h2>Cupo completo</h2>'
+            . '<p>Ya no hay cupos para confirmar asistencia a este evento.</p></section>',
+        'unavailable' => brvtal_page_form_html(null),
+        default => '',
+    };
+}
+
 function brvtal_page_form_html(?array $form): string
 {
     if ($form === null) {
