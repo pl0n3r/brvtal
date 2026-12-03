@@ -41,7 +41,7 @@ function buyerAuthMissingMailKeyHttpCheck(
         $root = $directory . '/app';
         buyerAuthAssert(mkdir($root, 0700), 'create isolated HTTP document root');
         $listing = proc_open(['git','ls-files','-z','--','config','database','templates',
-            'api/buyer/auth.php','api/buyer/account.php','api/health.php'], [
+            'api/buyer/auth.php','api/buyer/account.php','api/ticketing/recovery-unsubscribe.php','api/health.php'], [
             0=>['pipe','r'], 1=>['pipe','w'], 2=>['pipe','w'],
         ], $listingPipes, $sourceRoot);
         buyerAuthAssert(is_resource($listing), 'enumerate tracked fixture source files');
@@ -66,7 +66,9 @@ function buyerAuthMissingMailKeyHttpCheck(
         $prependPath = $directory . '/prepend.php';
         $loggerPath = $directory . '/brvtal.log';
         $serverLog = $directory . '/server.log';
+        $unsubscribeMaterial = random_bytes(32);
         $fixture = [
+            'recovery_unsubscribe_fixture_material' => bin2hex($unsubscribeMaterial),
             'app' => ['timezone' => 'America/Bogota', 'debug' => false],
             'db' => [
                 'host' => $host, 'port' => $port, 'name' => $dbName,
@@ -104,7 +106,9 @@ function buyerAuthMissingMailKeyHttpCheck(
         $environment['BRVTAL_TICKET_MAIL_MODE'] = 'disabled';
         $environment['BRVTAL_RECOVERY_PREFERENCES_FIXTURE'] = $resetScenario !== null ? '1' : '0';
         $environment['BRVTAL_RECOVERY_CONSENT_FIXTURE'] = $resetScenario !== null ? '1' : '0';
-        $command = [PHP_BINARY, '-d', 'auto_prepend_file=' . $prependPath,
+        // This fixture intentionally rewrites its temporary config to test missing material.
+        $command = [PHP_BINARY, '-d', 'opcache.enable=0', '-d', 'opcache.enable_cli=0',
+            '-d', 'auto_prepend_file=' . $prependPath,
             '-d', 'session.save_path=' . $directory . '/sessions',
             '-S', '127.0.0.1:' . $listenPort, '-t', $root];
         $process = proc_open($command, [
@@ -118,12 +122,14 @@ function buyerAuthMissingMailKeyHttpCheck(
         }
         $url = 'http://127.0.0.1:' . $listenPort;
         $send = static function (string $path, string $method = 'GET',
-            ?array $data = null, array $headers = []) use ($url): array {
+            array|string|null $data = null, array $headers = []) use ($url): array {
             $requestHeaders = array_merge(['Connection: close'], $headers);
             $options = ['method' => $method, 'ignore_errors' => true, 'timeout' => 8];
             if ($data !== null) {
-                $requestHeaders[] = 'Content-Type: application/json';
-                $options['content'] = json_encode($data, JSON_THROW_ON_ERROR);
+                if (!array_filter($headers, static fn(string $header): bool => stripos($header,'Content-Type:')===0)) {
+                    $requestHeaders[] = 'Content-Type: application/json';
+                }
+                $options['content'] = is_string($data) ? $data : json_encode($data, JSON_THROW_ON_ERROR);
             }
             $options['header'] = implode("\r\n", $requestHeaders);
             $context = stream_context_create(['http' => $options]);
@@ -206,6 +212,11 @@ function buyerAuthMissingMailKeyHttpCheck(
                     'after_generation'=>null],$disabledHeaders);
             buyerAuthAssert($disabledGet['status']===404 && $disabledPost['status']===404,
                 'authenticated grant and policy fail closed with fixture guards off');
+            $disabledUnsubscribe = '/api/ticketing/recovery-unsubscribe.php';
+            buyerAuthAssert($send($disabledUnsubscribe)['status']===404
+                && $send($disabledUnsubscribe,'POST',['action'=>'unsubscribe','affirmative'=>true,'token'=>str_repeat('A',108)],
+                    ['Origin: https://www.brvtal.com.co'])['status']===404,
+                'anonymous unsubscribe fixture guard denies before accessing consent tables');
             $db->exec('DROP TABLE ticket_orders');
             $logs = (string)@file_get_contents($loggerPath) . (string)@file_get_contents($serverLog);
             buyerAuthAssert(!str_contains($logs, $activation['token'])
@@ -342,6 +353,94 @@ function buyerAuthMissingMailKeyHttpCheck(
                     && $send($path,'POST',$qr,['Cookie: '.$authenticatedCookie])['status']===403,
                     'QR authorization contract unchanged after grant');
             }
+
+            // #2437: exercise the actual no-session HTTP consumer against the existing ledger.
+            require_once $sourceRoot.'/config/ticketing_recovery_unsubscribe.php';
+            $unsubscribePath='/api/ticketing/recovery-unsubscribe.php';
+            $origin=['Origin: https://www.brvtal.com.co'];
+            $token=BrvtalRecoveryUnsubscribeFixture::issue($db,$owner,213301,$unsubscribeMaterial);
+            buyerAuthAssert(is_string($token),'issue explicit synthetic HTTP capability');
+            $payload=['action'=>'unsubscribe','affirmative'=>true,'token'=>$token];
+            $snapshot=static fn(): array => [
+                $db->query('SELECT * FROM ticket_recovery_consent_grants ORDER BY id')->fetchAll(),
+                $db->query('SELECT * FROM ticket_recovery_consents ORDER BY buyer_id,event_id')->fetchAll(),
+                $db->query('SELECT * FROM ticket_buyer_sessions ORDER BY id')->fetchAll(),
+                glob($directory.'/sessions/*'),
+            ];
+            $assertResponse=static function(array $response,int $status,string $state): void {
+                $headers=strtolower(implode("\n",$response['headers']));
+                buyerAuthAssert($response['status']===$status && $response['json']===['state'=>$state]
+                    && str_contains($headers,'cache-control: private, no-store')
+                    && str_contains($headers,'referrer-policy: no-referrer')
+                    && str_contains($headers,'x-robots-tag: noindex')
+                    && !str_contains($headers,'set-cookie:') && !str_contains($headers,'access-control-allow-origin:'),
+                    'generic unsubscribe response, no session or CORS (expected HTTP '.$status.')');
+            };
+            $beforeUnsubscribe=$snapshot();
+            $assertResponse($send($unsubscribePath),200,'confirmation_required');
+            $assertResponse($send($unsubscribePath,'GET',null,['Purpose: prefetch','Sec-Purpose: prefetch']),200,'confirmation_required');
+            $assertResponse($send($unsubscribePath.'?preview=1'),422,'invalid_request');
+            $assertResponse($send($unsubscribePath,'GET',null,['Authorization: Bearer synthetic-invalid']),422,'invalid_request');
+            $assertResponse($send($unsubscribePath,'PUT',$payload,$origin),405,'invalid_request');
+            $assertResponse($send($unsubscribePath,'OPTIONS',null,$origin),405,'invalid_request');
+            foreach ([[],['Origin: null'],['Origin: https://www.brvtal.com.co.evil.test']] as $badOrigin) {
+                $assertResponse($send($unsubscribePath,'POST',$payload,$badOrigin),403,'invalid_request');
+            }
+            $assertResponse($send($unsubscribePath,'POST',$payload,array_merge($origin,['Content-Type: text/plain'])),415,'invalid_request');
+            $assertResponse($send($unsubscribePath,'POST',str_repeat('x',513),$origin),413,'invalid_request');
+            $assertResponse($send($unsubscribePath,'POST','{"action":"unsubscribe","affirmative":false,"affirmative":true,"token":"'.$token.'"}',$origin),422,'invalid_request');
+            foreach ([[],array_replace($payload,['affirmative'=>false]),array_replace($payload,['affirmative'=>'true']),
+                array_replace($payload,['action'=>'other']),$payload+['event_id'=>213302],
+                array_replace($payload,['token'=>[]]),array_replace($payload,['token'=>'bad'])] as $invalid) {
+                $assertResponse($send($unsubscribePath,'POST',$invalid,$origin),422,'invalid_request');
+            }
+            $tampered=$token;
+            $tampered[40]=$tampered[40]==='A'?'B':'A';
+            $nonce=random_bytes(12);
+            $tag='';
+            $domain='brvtal-recovery-unsubscribe-v1';
+            $expiredCipher=openssl_encrypt(pack('J3',$owner,213301,$newGeneration).'2020-01-01 00:00:00.000000',
+                'aes-256-gcm',hash_hkdf('sha256',$unsubscribeMaterial,32,$domain),OPENSSL_RAW_DATA,$nonce,$tag,$domain,16);
+            buyerAuthAssert(is_string($expiredCipher) && strlen($tag)===16,'seal expired synthetic fixture');
+            $expired='ru1.'.strtr(base64_encode($nonce.$tag.$expiredCipher),'+/','-_');
+            foreach ([$tampered,$expired] as $invalidToken) {
+                $assertResponse($send($unsubscribePath,'POST',array_replace($payload,['token'=>$invalidToken]),$origin),404,'unavailable');
+            }
+            // The isolated config is reloaded per request; absence cannot fall back to any key.
+            $withoutMaterial=$fixture;
+            unset($withoutMaterial['recovery_unsubscribe_fixture_material']);
+            try {
+                buyerAuthAssert(file_put_contents($configPath,'<?php return '.var_export($withoutMaterial,true).';')!==false,
+                    'remove only synthetic material');
+                $assertResponse($send($unsubscribePath),404,'unavailable');
+                $assertResponse($send($unsubscribePath,'POST',$payload,$origin),404,'unavailable');
+            } finally {
+                buyerAuthAssert(file_put_contents($configPath,'<?php return '.var_export($fixture,true).';')!==false,
+                    'restore disposable configuration');
+            }
+            buyerAuthAssert($snapshot()===$beforeUnsubscribe,'prefetch and rejected requests leave ledger, projection and sessions intact');
+            $assertResponse($send($unsubscribePath,'POST',$payload,$origin),200,'revoked');
+            $afterUnsubscribe=$snapshot();
+            $withdrawnAt=$db->query("SELECT revoked_at_utc FROM ticket_recovery_consent_grants WHERE id=$newGeneration")->fetchColumn();
+            buyerAuthAssert($withdrawnAt!==null && $withdrawnAt!==false
+                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$owner AND event_id=213301")->fetchColumn()===$withdrawnAt
+                && $db->query("SELECT revoked_at_utc FROM ticket_recovery_consents WHERE buyer_id=$foreign")->fetchColumn()===null
+                && $afterUnsubscribe[2]===$beforeUnsubscribe[2] && $afterUnsubscribe[3]===$beforeUnsubscribe[3],
+                'anonymous explicit withdrawal only revokes exact owner generation, never creates session');
+            $assertResponse($send($unsubscribePath,'POST',$payload,$origin),200,'revoked');
+            buyerAuthAssert($snapshot()===$afterUnsubscribe,'replay is idempotent including timestamps');
+            $replacement=BrvtalRecoveryConsentFixture::grant($db,$owner,213301,true,$policy,'account',$newGeneration);
+            buyerAuthAssert(is_int($replacement) && $replacement>$newGeneration,'new affirmative generation');
+            $beforeStale=$snapshot();
+            $assertResponse($send($unsubscribePath,'POST',$payload,$origin),404,'unavailable');
+            buyerAuthAssert($snapshot()===$beforeStale
+                && (int)BrvtalRecoveryConsentFixture::read($db,$owner,213301)['id']===$replacement,
+                'old capability cannot withdraw the new generation');
+            $logs=(string)@file_get_contents($loggerPath).(string)@file_get_contents($serverLog);
+            foreach ([$token,$tampered,$expired,bin2hex($unsubscribeMaterial)] as $sensitive) {
+                buyerAuthAssert(!str_contains($logs,$sensitive),'no capability or material in fixture logs');
+            }
+            echo "BR2437_HTTP_UNSUBSCRIBE_PASS: neutral prefetch, exact generation, denied inputs, guard, key, replay and isolation\n";
             echo "BR2409_HTTP_GRANT_PASS: policy, explicit grant, guards, fence, replay, reconsent and isolation\n";
             $db->exec('DROP TABLE ticket_recovery_previews,ticket_recovery_consent_grants,ticket_recovery_consents,events');
             $db->exec("DELETE FROM ticket_buyers WHERE id=$foreign");
