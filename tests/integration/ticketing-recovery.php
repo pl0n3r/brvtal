@@ -297,9 +297,73 @@ try {
 
     // No generation envelope: even a re-consent cannot authorize an old job.
     $oldId=$freshOrder(106);
+    // #2455: real locked order/grant context, but no new persistence or transport.
+    require_once __DIR__.'/../../config/ticketing_recovery_envelope.php';
+    $material=random_bytes(32);
+    $plainJob=['message_key'=>'order:106:abandoned_checkout','related_ref'=>'order:106',
+        'recipient_email'=>'fixture3@brvtal.invalid','subject'=>'Synthetic recovery',
+        'template_key'=>'reminder','template_version'=>null,
+        'body_text'=>'Synthetic bearer for withdrawal only',
+        'body_html'=>'<!doctype html><p>Synthetic bearer for withdrawal only</p>'];
+    $readEnvelope = static function (callable $work) use ($db): mixed {
+        $db->beginTransaction();
+        try { return $work(); }
+        finally { $db->rollBack(); }
+    };
+    $beforeEnvelopeCount=(int)$db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn();
+    t29(BrvtalRecoveryMailEnvelope::seal($db,$plainJob,$material)===null,'envelope needs a transaction');
+    $sealedJob=$readEnvelope(static function () use ($db,$plainJob,$material): array {
+        $sealed=BrvtalRecoveryMailEnvelope::seal($db,$plainJob,$material);
+        t29($sealed!==null,'current generation seals');
+        $job=array_replace($plainJob,$sealed);
+        $expected=array_intersect_key($plainJob,$sealed);
+        t29(!str_contains($sealed['body_text'],'Synthetic bearer for withdrawal only')
+            && !str_contains($sealed['body_html'],'Synthetic bearer for withdrawal only'),'no cleartext body');
+        t29(BrvtalRecoveryMailEnvelope::open($db,$job,$material)===$expected,'authenticated pair roundtrip');
+        foreach ([null,str_repeat("\0",32),random_bytes(32)] as $wrongKey) {
+            t29(BrvtalRecoveryMailEnvelope::open($db,$job,$wrongKey)===null,'invalid envelope key');
+        }
+        foreach ([
+            ['message_key'=>'order:95:abandoned_checkout','related_ref'=>'order:95'],
+            ['related_ref'=>'order:95'],['recipient_email'=>'other@brvtal.invalid'],
+            ['subject'=>'Other subject'],['template_key'=>'payment_approved'],['template_version'=>1],
+            ['body_text'=>$sealed['body_html']],['body_html'=>$plainJob['body_html']],
+        ] as $patch) {
+            t29(BrvtalRecoveryMailEnvelope::open($db,array_replace($job,$patch),$material)===null,'context or part substitution');
+        }
+        $tampered=$sealed['body_text'];
+        $offset=intdiv(strlen($tampered),2);
+        $tampered[$offset]=$tampered[$offset]==='A'?'B':'A';
+        t29(BrvtalRecoveryMailEnvelope::open($db,array_replace($job,['body_text'=>$tampered]),$material)===null,
+            'ciphertext mutation denied');
+        $second=BrvtalRecoveryMailEnvelope::seal($db,$plainJob,$material);
+        t29($second!==null && BrvtalRecoveryMailEnvelope::open($db,
+            array_replace($job,['body_html'=>$second['body_html']]),$material)===null,'mixed envelope pair denied');
+        t29(BrvtalRecoveryMailEnvelope::seal($db,array_replace($plainJob,['body_text'=>str_repeat('a',12001)]),
+            $material)===null,'oversized body denied');
+        t29(BrvtalRecoveryMailEnvelope::seal($db,$plainJob,null)===null,'missing key denied');
+        putenv('BRVTAL_RECOVERY_CONSENT_FIXTURE=0');
+        try {
+            t29(BrvtalRecoveryMailEnvelope::open($db,$job,$material)===null
+                && BrvtalRecoveryMailEnvelope::seal($db,$plainJob,$material)===null,'fixture disabled');
+        } finally { putenv('BRVTAL_RECOVERY_CONSENT_FIXTURE=1'); }
+        return $job;
+    });
+    t29(BrvtalRecoveryMailEnvelope::open($db,$sealedJob,$material)===null,'opening needs a transaction');
+    t29((int)$db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn()===$beforeEnvelopeCount,
+        'primitive never enqueues or persists a bearer');
     t29(brvtalRecoveryOptOut($db,3,6),'withdraw generation before dispatch');
+    t29($readEnvelope(static fn()=>BrvtalRecoveryMailEnvelope::open($db,$sealedJob,$material))===null,
+        'revoked grant cannot open envelope');
     $after=BrvtalRecoveryConsentFixture::inactiveGeneration($db,3,6);
     t29($grant($after)!==null,'new affirmative action');
+    t29($readEnvelope(static fn()=>BrvtalRecoveryMailEnvelope::open($db,$sealedJob,$material))===null,
+        'new generation cannot open old envelope');
+    $readEnvelope(static function () use ($db,$plainJob,$material): void {
+        $new=BrvtalRecoveryMailEnvelope::seal($db,$plainJob,$material);
+        t29($new!==null && BrvtalRecoveryMailEnvelope::open($db,array_replace($plainJob,$new),$material)
+            ===array_intersect_key($plainJob,$new),'new generation can seal its own envelope');
+    });
     t29(brvtalRecoveryMetrics($db)===[],'old preview is not current after reconsent');
     t29(brvtal_ticket_mail_deliver_one($db,$transport)==='suppressed','old job is unbound');
     $expectMail($oldId,'suppressed','recovery_generation_unbound');
