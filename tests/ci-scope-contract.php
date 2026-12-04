@@ -157,6 +157,17 @@ foreach (['pull_request', 'push'] as $event) {
         'run_realstack' => 'true',
     ], "persistent editor plus README {$event}");
 }
+// #2492: the checkout guest fixture executes actual HTTP in both database and real-stack.
+foreach (['pull_request','push'] as $event) {
+    ci_scope_expect_flags(ci_scope_run(['tests/integration/ticketing-checkout-guest.php'],$event), [
+        'full'=>'false', 'run_db'=>'true', 'run_realstack'=>'true',
+        'run_browser'=>'false', 'run_webkit'=>'false', 'run_recovery'=>'false',
+        'deploy_bound'=>'false', 'run_php'=>'true',
+    ], "courtesy HTTP fixture {$event}");
+    ci_scope_expect_flags(ci_scope_run(['tests/integration/ticketing-refunds.php'],$event), [
+        'run_db'=>'true', 'run_realstack'=>'false', 'deploy_bound'=>'false',
+    ], "unrelated integration fixture {$event}");
+}
 // Wompi HTTPS fixture is executed by the existing mandatory real-stack step.
 $providerFixturePaths = [
     'tests/e2e/wompi-provider-fixture.mjs',
