@@ -61,6 +61,33 @@ test('T16 móvil: solo respuesta exacta del servidor permite ingreso; duplicado,
   await expect(page.locator('#door-qr')).toBeEmpty();
   await expect(page.locator('[data-door-audit]')).not.toContainText('email');
 });
+test('T16 móvil: modo prueba separado y sin recibo persistente', async ({page}) => {
+  await page.setViewportSize({width:390,height:844});
+  const requests=[];
+  const html=fixture.replace('<label for="door-qr">','<label class="door-test-toggle"><input type="checkbox" role="switch" data-door-test> Modo prueba</label><label for="door-qr">');
+  await setup(page,route=>{
+    const body=route.request().postDataJSON();requests.push(body);
+    return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(body.action==='test'
+      ? {ok:false,test:true,reason:'test_valid'}:{ok:true,reason:'accepted'})});
+  },script,undefined,html);
+  const toggle=page.getByRole('switch',{name:'Modo prueba'});
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await page.locator('#door-qr').fill('synthetic-test');
+  await page.getByRole('button',{name:'Probar QR'}).click();
+  await expect(page.locator('[data-door-result]')).toContainText('QR válido en prueba');
+  await expect(page.locator('[data-door-result]')).toHaveAttribute('data-state','test');
+  await expect(page.locator('[data-door-result]')).not.toContainText('ENTRADA VÁLIDA');
+  expect(Object.keys(requests[0]).sort().join(',')).toBe('action,device_id,event_id,qr');
+  expect(requests[0].action).toBe('test');
+  expect(await page.evaluate(()=>sessionStorage.getItem('brvtal-door-attempt'))).toBeNull();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+  await toggle.uncheck();
+  await page.locator('#door-qr').fill('synthetic-real');
+  await page.getByRole('button',{name:'Validar entrada'}).click();
+  await expect(page.locator('[data-door-result]')).toHaveAttribute('data-state','allow');
+  expect(requests[1].action).toBeUndefined();
+});
 test('T16 permiso de cámara denegado: fallback manual y ninguna entrada falsa', async ({page}) => {
   await setup(page,route => route.fulfill({status:409,contentType:'application/json',
     body:JSON.stringify({ok:false,reason:'malformed_qr'})}));
@@ -232,7 +259,9 @@ test('#2433 al detener la cámara ya no dice que está activa', async ({page}) =
 });
 test('T16 rutas PHP exigen staff door y no exponen finanzas ni compradores', async () => {
   expect(php).toContain('brvtal_admin_require();');
-  expect(php).toContain("brvtalTicketingCan((string)($role->fetchColumn()?:''), 'door')");
+  expect(php).toContain("$staffRole=(string)($role->fetchColumn()?:'');");
+  expect(php).toContain("!brvtalTicketingCan($staffRole, 'door')");
+  expect(php).toContain("$canTest=brvtalTicketingCan($staffRole,'settings');");
   // #2022: the door opens for every canonical selling state, not only 'published'.
   expect(php).toContain("brvtal_public_event_statuses()['active']");
   expect(php).not.toContain("status='published'");
@@ -454,6 +483,7 @@ function attendeeDocument(source, style, enabled) {
   markup = markup.replace("<?= htmlspecialchars($csrf, ENT_QUOTES, 'UTF-8') ?>", 'synthetic-csrf')
     .replace(/<\?php foreach \(\$events as \$event\): \?>[\s\S]*?<\?php endforeach; \?>/,
       '<option value="7">Evento A</option><option value="9">Evento B</option>')
+    .replace(/<\?php if \(\$canTest\): \?>([\s\S]*?)<\?php endif; \?>/, (_, content) => content)
     .replace(/<\?php if \(\$attendeesFixture\): \?>([\s\S]*?)<\?php endif; \?>/, (_, content) => enabled ? content : '');
   expect(markup).not.toContain('<?');
   return '<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'

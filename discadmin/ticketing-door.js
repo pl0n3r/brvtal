@@ -201,6 +201,8 @@ export function mount(root) {
   const deviceKey = 'brvtal-door-device';
   const attemptKey = 'brvtal-door-attempt';
   const submitButton = root.querySelector('[data-door-submit]');
+  const testMode = root.querySelector('[data-door-test]');
+  if (testMode) testMode.checked = false;
   const receiptButton = document.createElement('button');
   receiptButton.type = 'button';
   receiptButton.dataset.doorReceipt = '';
@@ -260,6 +262,8 @@ export function mount(root) {
   function syncControls() {
     const blocked = pending || attempt !== null || storageFault;
     qr.disabled = blocked;
+    if (testMode) testMode.disabled = blocked;
+    submitButton.textContent = testMode?.checked ? 'Probar QR' : 'Validar entrada';
     submitButton.disabled = blocked;
     cameraButton.disabled = blocked;
     submitButton.hidden = attempt !== null;
@@ -374,6 +378,7 @@ export function mount(root) {
     }
   }
   function confirmedScan(status, data) {
+    if (data?.test !== undefined) return false;
     return (status === 200 && data?.ok === true && data.reason === 'accepted')
       || (status === 409 && data?.ok === false && Object.hasOwn(messages, data.reason));
   }
@@ -393,6 +398,24 @@ export function mount(root) {
     const selectedRevision = eventRevision;
     stopCamera();
     qr.value = '';
+    if (testMode?.checked) {
+      syncControls();
+      feedback('test', 'MODO PRUEBA · Consultando QR. NO permitir acceso.');
+      try {
+        const {status, data} = await post({action:'test', event_id:Number(selectedEvent), device_id:device, qr:token});
+        if (closed || selectedRevision !== eventRevision || event.value !== selectedEvent) return;
+        if (status === 200 && data?.ok === false && data.test === true) {
+          const reason = data.reason === 'test_valid' ? 'QR válido en prueba. Boleta sin consumir.'
+            : (messages[data.reason] || 'Resultado no reconocido.');
+          feedback('test', 'MODO PRUEBA · ' + reason + ' NO permitir acceso.');
+        } else {
+          feedback('test', 'MODO PRUEBA · No se pudo verificar. NO permitir acceso.');
+        }
+      } catch {
+        if (!closed && selectedRevision === eventRevision) feedback('test', 'MODO PRUEBA · Sin respuesta. NO permitir acceso.');
+      } finally { finishRequest(); }
+      return;
+    }
     try {
       const current = saveAttempt(selectedEvent);
       syncControls();
@@ -444,6 +467,14 @@ export function mount(root) {
       if (!closed) unknown();
     } finally { finishRequest(); }
   }
+  testMode?.addEventListener('change', () => {
+    eventRevision++;
+    stopCamera();
+    qr.value = '';
+    feedback(testMode.checked ? 'test' : 'idle', testMode.checked
+      ? 'MODO PRUEBA · No registra ingreso. NO permitir acceso.' : 'Esperando confirmación del servidor.');
+    syncControls();
+  });
   receiptButton.addEventListener('click', () => { void lookupReceipt(); });
   form.addEventListener('submit', e => {
     e.preventDefault();
@@ -452,6 +483,7 @@ export function mount(root) {
   event.addEventListener('change', () => {
     if (closed) return;
     updateWindow();
+    if (testMode) testMode.checked = false;
     eventRevision++;
     stopCamera();
     if (attempt || storageFault) unknown();
@@ -526,6 +558,7 @@ export function mount(root) {
   });
   stopButton.addEventListener('click', stopCamera);
   function onPageHide() {
+    if (testMode) testMode.checked = false;
     eventRevision++;
     stopCamera();
     if (attempt) unknown();
