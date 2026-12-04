@@ -492,5 +492,136 @@ wlAssert(brvtal_waitlist_unsubscribe($second,$joinToken()) && $stateOf($offerId)
     && !brvtal_ticket_mail_redrive($db,$offerId),'revocation preserves uncertainty instead of replay');
 wlAssert($forbiddenCalls===0,'all stale and ineligible jobs made zero provider requests');
 
+// #2436: read-only tail planning on the real additive schema. Isolate this
+// fixture from the earlier T28 scenarios and never invoke offer/transport.
+$rotationNow = new DateTimeImmutable('2026-11-20 20:00:00.000000',new DateTimeZone('UTC'));
+$rotationRead = static fn(int $event=40,int $type=400,?DateTimeImmutable $at=null): array =>
+    brvtal_waitlist_rotation_read($db,$event,$type,$at ?? $rotationNow);
+$db->exec("INSERT INTO events(id,status,event_date,published_at) VALUES
+    (40,'published','2026-11-21 00:00:00','2026-11-19 00:00:00'),
+    (41,'published','2026-11-21 00:00:00','2026-11-19 00:00:00')");
+$db->exec("INSERT INTO event_ticket_types(id,event_id,status,currency) VALUES
+    (400,40,'active','COP'),(401,40,'active','COP'),(402,40,'active','COP'),(410,41,'active','COP')");
+try {
+    $rotationRead();
+    wlAssert(false,'rotation must require caller transaction');
+} catch (LogicException $e) {
+    wlAssert($e->getMessage()==='WAITLIST_ROTATION_TRANSACTION_REQUIRED','rotation transaction guard');
+}
+$db->beginTransaction();
+try {
+    $rotationRead();
+    wlAssert(false,'rotation must reject absent additive schema');
+} catch (PDOException) {
+    wlAssert($db->inTransaction(),'missing schema leaves caller transaction intact');
+} finally { $db->rollBack(); }
+$db->exec((string)file_get_contents(__DIR__.'/../../database/migration_zz_ticketing_waitlist_rotation_01.sql'));
+$rows = [
+    // id, event, type, status, creation, offer expiry, eligibility
+    [1001,40,400,'waiting','2026-11-20 10:00:00.000000',null,true],
+    [1002,40,400,'waiting','2026-11-20 10:00:00.000000',null,true],
+    [1003,40,400,'waiting','2026-11-20 11:00:00.000000',null,true],
+    [1004,40,400,'offered','2026-11-20 09:00:00.000000','2026-11-20 19:59:59.999999',true],
+    [1005,40,400,'offered','2026-11-20 09:00:00.000000','2026-11-20 20:00:00.000000',true],
+    [1006,40,400,'offered','2026-11-20 09:00:00.000000','2026-11-20 20:00:00.000001',true],
+    [1007,40,400,'offered','2026-11-20 08:00:00.000000','2026-11-20 19:00:00.000000',false],
+    [1008,40,400,'unsubscribed','2026-11-20 07:00:00.000000',null,true],
+    [1009,40,401,'waiting','2026-11-20 06:00:00.000000',null,true],
+    [1010,41,410,'waiting','2026-11-20 06:00:00.000000',null,true],
+    [1011,40,400,'waiting','2026-11-20 07:00:00.000000',null,false],
+    [1012,40,400,'redeemed','2026-11-20 05:00:00.000000',null,true],
+];
+$buyer = $db->prepare("INSERT INTO ticket_buyers(id,email,email_verified_at,status) VALUES (?,?,?,'active')");
+$insert = $db->prepare("INSERT INTO ticket_waitlist_entries
+    (id,event_id,ticket_type_id,buyer_id,consent_version,consent_at_utc,status,unsubscribe_hash,offer_hash,offer_expires_at_utc,created_at_utc)
+    VALUES (?,?,?,?,'waitlist-v1',?,?,?,?,?,?)");
+foreach ($rows as [$id,$event,$type,$state,$created,$expiry,$eligible]) {
+    $buyer->execute([$id,'rotation-'.$id.'@example.test',$eligible?'2026-11-19 00:00:00':null]);
+    $insert->execute([$id,$event,$type,$id,$created,$state,hash('sha256','rotation-unsubscribe-'.$id),
+        $expiry===null?null:hash('sha256','rotation-offer-'.$id),$expiry,$created]);
+}
+$rotationSnapshot = static fn(): array => [
+    $db->query('SELECT * FROM ticket_waitlist_entries ORDER BY id')->fetchAll(),
+    $db->query('SELECT * FROM ticket_waitlist_return_priorities ORDER BY entry_id')->fetchAll(),
+    $db->query('SELECT * FROM ticket_waitlist_offer_attempts ORDER BY id')->fetchAll(),
+    $db->query('SELECT COUNT(*) FROM ticket_mail_outbox')->fetchColumn(),
+    $db->query('SELECT COUNT(*) FROM ticket_orders')->fetchColumn(),
+    $db->query('SELECT COUNT(*) FROM ticket_inventory_holds')->fetchColumn(),
+];
+$db->beginTransaction();
+try {
+    $before = $rotationSnapshot();
+    $plan = $rotationRead();
+    wlAssert($plan['waiting_entry_ids']===[1001,1002,1003],'original FIFO and id tie-break, eligibility');
+    wlAssert($plan['return_priorities']===[
+        ['entry_id'=>1004,'priority_at_utc'=>'2026-11-20 20:00:00.000000'],
+        ['entry_id'=>1005,'priority_at_utc'=>'2026-11-20 20:00:00.000001'],
+    ],'expired only, inclusive expiry and stable tie-break at current UTC');
+    wlAssert($db->inTransaction() && $rotationSnapshot()===$before,'read-only caller transaction and no mail/hold');
+} finally {
+    if ($db->inTransaction()) {
+        $db->rollBack();
+    }
+}
+
+// Fixture-only writes model previously persisted returns, not the new helper.
+$db->exec("INSERT INTO ticket_waitlist_return_priorities(entry_id,priority_at_utc) VALUES
+    (1001,'2026-11-20 21:00:00.123456'),(1002,'2026-11-20 21:00:00.123456'),
+    (1005,'2026-11-20 09:00:00.000000'),(1009,'2026-11-22 00:00:00.000000'),
+    (1010,'2026-11-23 00:00:00.000000'),(1008,'2026-11-24 00:00:00.000000'),
+    (1012,'2026-11-25 00:00:00.000000')");
+$db->beginTransaction();
+try {
+    $before=$rotationSnapshot();
+    $plan=$rotationRead();
+    wlAssert($plan['waiting_entry_ids']===[1003,1001,1002],'effective priority overrides creation without changing it');
+    wlAssert($plan['return_priorities']===[
+        ['entry_id'=>1004,'priority_at_utc'=>'2026-11-20 21:00:00.123457'],
+        ['entry_id'=>1005,'priority_at_utc'=>'2026-11-20 21:00:00.123458'],
+    ],'strict tail of same active queue and microsecond increments');
+    wlAssert($rotationRead(40,401)===['waiting_entry_ids'=>[1009],'return_priorities'=>[]]
+        && $rotationRead(41,410)===['waiting_entry_ids'=>[1010],'return_priorities'=>[]]
+        && $rotationRead(40,402)===['waiting_entry_ids'=>[],'return_priorities'=>[]],
+        'other type, event and empty queue isolated');
+    try {
+        $rotationRead(40,410);
+        wlAssert(false,'foreign type rejected');
+    } catch (DomainException $e) {
+        wlAssert($e->getMessage()==='WAITLIST_TYPE_CLOSED','event/type ownership');
+    }
+    putenv('BRVTAL_WAITLIST_TESTING=0');
+    try {
+        $rotationRead();
+        wlAssert(false,'closed offer guard must deny rotation');
+    } catch (DomainException $e) {
+        wlAssert($e->getMessage()==='WAITLIST_OFFERS_DISABLED','rotation uses existing offer gate');
+    } finally { putenv('BRVTAL_WAITLIST_TESTING=1'); }
+    wlAssert($db->inTransaction() && $rotationSnapshot()===$before,'guards do not commit or modify fixture');
+} finally {
+    if ($db->inTransaction()) {
+        $db->rollBack();
+    }
+}
+// A priority from an ineligible but still waiting entry must also be
+// respected. An unrepresentable tail fails closed, with no implicit commit.
+$db->beginTransaction();
+try {
+    $db->exec("INSERT INTO ticket_waitlist_return_priorities(entry_id,priority_at_utc)
+        VALUES (1011,'9999-12-31 23:59:59.999999')");
+    try {
+        $rotationRead();
+        wlAssert(false,'rotation must reject DATETIME overflow');
+    } catch (DomainException $e) {
+        wlAssert($e->getMessage()==='WAITLIST_ROTATION_PRIORITY_OVERFLOW' && $db->inTransaction(),
+            'rotation overflow leaves caller transaction intact');
+    }
+} finally {
+    if ($db->inTransaction()) {
+        $db->rollBack();
+    }
+}
+wlAssert($rotationSnapshot()===$before,'caller rollback restores snapshot');
+echo "T28 rotation read: FIFO, deterministic tail, isolated scope, fail-closed and caller-owned transaction passed.\n";
+
 echo "T28 MariaDB: opt-in, unsubscribe, FIFO, reservation, checkout redemption, replay, dispatch fencing and safety passed.\n";
 

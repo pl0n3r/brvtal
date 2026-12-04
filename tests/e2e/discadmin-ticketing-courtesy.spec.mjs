@@ -6,7 +6,7 @@ const source=readFileSync('discadmin/ticketing-courtesy.js','utf8');
 const css=readFileSync('discadmin/ticketing.css','utf8');
 const legacyCatalog={ok:true,events:[{id:1,title:'Genesis',ticket_types:[{id:11,name:'General'}]}]};
 const catalog=[{event_id:1,event_title:'Genesis',ticket_type_id:11,ticket_type_name:'General'}];
-const invite=(id=5,status='issued',mail_state='queued')=>({id,event_id:1,event_title:'Genesis',ticket_type_id:11,ticket_type_name:'General',category:'artist',created_at_utc:'2026-11-27 00:00:00',status,invite_status:status,resend_requests:0,incident:false,mail_state});
+const invite=(id=5,status='issued',mail_state='queued')=>({id,event_id:1,event_title:'Genesis',ticket_type_id:11,ticket_type_name:'General',category:'artist',created_at_utc:'2026-11-27 00:00:00',status,invite_status:status,resend_requests:0,incident:false,mail_state,recipient_email:`invitado${id}@example.test`});
 const issued=(id=5,replayed=false)=>({ok:true,data:{invite_id:id,replayed,queued:true,sent:false,qr:null}});
 const action=(id=5,status='queued')=>({ok:true,data:{invite_id:id,status,queued:status==='queued',sent:false}});
 
@@ -148,6 +148,18 @@ test('Cortesías: detalle, evidencia de correo y estados incompatibles',async({p
   await page.locator('[data-courtesy-invite="4"]').getByRole('button',{name:'Ver detalle'}).click();
   await expect(page.locator('[aria-live="polite"]')).toContainText('Cortesía #4');
   expect(requests).toHaveLength(0);
+});
+for(const width of [390,1440])test(`Cortesías: muestra el correo del invitado a ${width}px`,async({page})=>{
+  await page.setViewportSize({width,height:900});
+  const long={...invite(7,'issued','accepted'),recipient_email:`${'invitado.muy.largo'.repeat(5)}@example.test`};
+  await start(page,route=>reply(route,action()),{rows:[long]});
+  const row=page.locator('[data-courtesy-invite="7"]');
+  await expect(row.locator('td[data-label="Invitado"]')).toHaveText(long.recipient_email);
+  await expect(row.locator('td[data-label="Envío"]')).toHaveText('Aceptado por proveedor');
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+  await row.getByRole('button',{name:'Ver detalle'}).click();
+  await expect(page.locator('[aria-live="polite"]')).toContainText(long.recipient_email);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
 });
 test('Cortesías: no escribe si la revalidación cambia el estado',async({page})=>{
   let writes=0;
@@ -370,7 +382,20 @@ test('Cortesías #2476: cero, negativo, desconocido, discrepancia y catálogo le
   await expect(page.getByRole('button',{name:'Emitir cortesía'})).toBeEnabled();
 });
 
-test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',async({page})=>{
+// Instrument only the synthetic module served by start(): the signal is emitted
+// after load() settles, including its continuation and any DOM updates.
+function raceSource(withoutGuard=false){
+  const listener='void load();});';
+  const guard='if(!alive()||token!==request)return;';
+  expect(source.split(listener)).toHaveLength(2);
+  expect(source.split(guard)).toHaveLength(3);
+  const instrumented=source.replace(listener,`const requestedStatus=filters.elements.namedItem('status').value;
+    void load().then(()=>{(window.__courtesyCompleted??=[]).push(requestedStatus);});});`);
+  // Mutation control: remove only the success-path request-token guard in memory.
+  return withoutGuard?instrumented.replace(guard,'if(!alive())return;'):instrumented;
+}
+
+async function staleScenario(page,withoutGuard=false){
   let releaseOld,releaseWrite;
   const oldGate=new Promise(resolve=>{releaseOld=resolve;});
   const writeGate=new Promise(resolve=>{releaseWrite=resolve;});
@@ -380,7 +405,7 @@ test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',
   await start(page,async route=>{
     postBody=route.request().postDataJSON();await writeGate;revoked=true;
     return reply(route,action(5,'revoked'));
-  },{readResponder:async route=>{
+  },{sourceOverride:raceSource(withoutGuard),readResponder:async route=>{
     const params=new URL(route.request().url()).searchParams;
     if(params.get('status')==='issued'&&mode==='race'){
       oldStarted=true;await oldGate;return allocationReply(route);
@@ -397,9 +422,18 @@ test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',
   await typeSelect(page).selectOption('12');
   await page.getByLabel('Filtrar estado').selectOption('used');await search.click();
   await expect(view).toContainText('Asignado: 7 · Consumido: 2 · Restante de asignación: 5');
-  const oldResponse=page.waitForResponse(res=>res.url().includes('status=issued'));
-  releaseOld();await oldResponse;
-  await expect(view).toContainText('Asignado: 7 · Consumido: 2 · Restante de asignación: 5');
+  const completed=()=>page.evaluate(()=>window.__courtesyCompleted??[]);
+  await expect.poll(completed).toEqual(['used']);
+  releaseOld();
+  await expect.poll(completed).toEqual(['used','issued']);
+  const fresh='Asignado: 7 · Consumido: 2 · Restante de asignación: 5';
+  if(withoutGuard){
+    // The same post-barrier assertion would fail without the production guard.
+    await expect(view).toContainText('Asignado: 2 · Consumido: 4 · Restante de asignación: -2');
+    await expect(view).not.toContainText(fresh);
+    return;
+  }
+  await expect(view).toContainText(fresh);
   mode='error';await search.click();
   await expect(view).toContainText('no disponible');
   await expect(view).not.toContainText('Asignado: 7');
@@ -411,4 +445,11 @@ test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',
   releaseWrite();
   await expect(page.locator('[data-courtesy-status]')).toContainText('Cortesía revocada');
   await expect(view).toContainText('Asignado: 7 · Consumido: 1 · Restante de asignación: 6');
+}
+
+test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',async({page})=>{
+  await staleScenario(page);
+});
+test('Cortesías #2491: control negativo sin guard detecta la respuesta obsoleta',async({page})=>{
+  await staleScenario(page,true);
 });

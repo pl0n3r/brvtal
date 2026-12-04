@@ -97,21 +97,53 @@ requestAssert((int)$db->query('SELECT COUNT(*) FROM ticket_payment_attempts')->f
 requestAssert((int)$db->query('SELECT COUNT(*) FROM ticket_issue_outbox')->fetchColumn()===0,'no issuance');
 $hold = $db->query("SELECT status,expires_at_utc FROM ticket_inventory_holds WHERE order_id=$id")->fetch(PDO::FETCH_ASSOC);
 requestAssert($hold['status']==='active' && $hold['expires_at_utc']===$first['expires_at_utc'],'shared expiry');
-$token = bin2hex(random_bytes(32)); // fixture only; never printed or returned by creation
+$migration = 'migration_zz_ticketing_payment_request_01.sql';
+$directory = __DIR__ . '/../../database/';
+$intent = $input['idempotency_key'];
 $expiry = strtotime($first['expires_at_utc'] . ' UTC');
-$record = ['order_id'=>$id,'purpose'=>'pay_order','token_hash'=>brvtalPaymentRequestCapabilityHash($token),
-    'expires_at'=>$expiry,'revoked_at'=>null];
-// A serialized storage contract contains only the digest, not the bearer.
-$serialized = json_encode($record,JSON_THROW_ON_ERROR);
-requestAssert(!str_contains($serialized,$token),'hash only');
-$record = json_decode($serialized,true,512,JSON_THROW_ON_ERROR);
+$issue = fn()=>brvtalPaymentRequestCapabilityIssue($db,1,1,$id,$intent,true);
+requestReject($issue,'PAYMENT_CAPABILITY_UNAVAILABLE');
+requestAssert(!brvtalPaymentRequestCapabilityMatches($db,str_repeat('a',64),$id,'pay_order',time()),'absent schema denies');
+brvtal_migration_apply_file($db,$directory . 'migration_schema_migrations_01.sql','ci');
+brvtal_migration_apply_file($db,$directory . $migration,'ci');
+requestReject(fn()=>brvtalPaymentRequestCapabilityIssue($db,4,1,$id,$intent,true),'PAYMENT_REQUEST_UNAVAILABLE');
+requestReject(fn()=>brvtalPaymentRequestCapabilityIssue($db,1,1,$id,str_repeat('z',32),true),'PAYMENT_REQUEST_UNAVAILABLE');
+requestReject(fn()=>brvtalPaymentRequestCapabilityIssue($db,1,1,$id,$intent),'PAYMENT_REQUEST_FORBIDDEN');
+$token = $issue();
+$row = $db->query('SELECT * FROM ticket_payment_request_capabilities')->fetch(PDO::FETCH_ASSOC);
+requestAssert(preg_match('/^[a-f0-9]{64}$/D',$token)===1
+    && $row['token_hash']===brvtalPaymentRequestCapabilityHash($token)
+    && !str_contains(json_encode($row,JSON_THROW_ON_ERROR),$token)
+    && (int)$row['order_id']===$id && (int)$row['actor_admin_id']===1
+    && $row['expires_at_utc']===$first['expires_at_utc'],'durable hash, provenance and bounded expiry');
+requestReject($issue,'PAYMENT_CAPABILITY_ALREADY_ISSUED');
 $statusToken = strtolower((string)$db->query("SELECT HEX(public_id) FROM ticket_orders WHERE id=$id")->fetchColumn());
-requestAssert(brvtalPaymentRequestCapabilityMatches($db,$record,$token,$id,'pay_order',$expiry-1),'scope valid');
-requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$record,$statusToken,$id,'pay_order',$expiry-1),'status token is not payment authority');
-requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$record,$token,$id+1,'pay_order',$expiry-1),'other order denied');
-requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$record,$token,$id,'account',$expiry-1),'account denied');
-requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$record,$token,$id,'pay_order',$expiry),'expiry boundary');
-requestAssert(!brvtalPaymentRequestCapabilityMatches($db,array_replace($record,['revoked_at'=>$expiry-2]),$token,$id,'pay_order',$expiry-1),'revocation');
+requestAssert(brvtalPaymentRequestCapabilityMatches($second,$token,$id,'pay_order',$expiry-1),'durable across connections');
+requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$statusToken,$id,'pay_order',$expiry-1),'status token is not payment authority');
+requestAssert(!brvtalPaymentRequestCapabilityMatches($db,str_repeat('c',64),$id,'pay_order',$expiry-1),'foreign token');
+requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$token,$id+1,'pay_order',$expiry-1),'other order denied');
+requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$token,$id,'account',$expiry-1),'account denied');
+requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$token,$id,'pay_order',$expiry+1),'expiry boundary');
+putenv('BRVTAL_INTEGRATION_TESTS=0');
+try {
+    requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$token,$id,'pay_order',time()),'guard off denies');
+    requestReject($issue,'PAYMENT_REQUEST_FORBIDDEN');
+    requestReject(fn()=>brvtalPaymentRequestCapabilityRevoke($db,1,1,$id,$intent,true),'PAYMENT_REQUEST_FORBIDDEN');
+} finally {
+    putenv('BRVTAL_INTEGRATION_TESTS=1');
+}
+$db->exec('ALTER TABLE ticket_payment_request_capabilities DROP CONSTRAINT ck_payment_request_actor');
+requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$token,$id,'pay_order',time()),'partial schema denies');
+requestReject($issue,'PAYMENT_CAPABILITY_UNAVAILABLE');
+$db->exec('ALTER TABLE ticket_payment_request_capabilities ADD CONSTRAINT ck_payment_request_actor CHECK (actor_admin_id > 0)');
+requestReject(fn()=>brvtalPaymentRequestCapabilityRevoke($db,4,1,$id,$intent,true),'PAYMENT_REQUEST_UNAVAILABLE');
+brvtalPaymentRequestCapabilityRevoke($db,1,1,$id,$intent,true);
+$revoked = $db->query('SELECT revoked_at_utc FROM ticket_payment_request_capabilities')->fetchColumn();
+brvtalPaymentRequestCapabilityRevoke($db,1,1,$id,$intent,true);
+requestAssert(is_string($revoked) && $revoked===$db->query('SELECT revoked_at_utc FROM ticket_payment_request_capabilities')->fetchColumn(),
+    'idempotent revoke');
+requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$token,$id,'pay_order',time()),'revoked denies');
+requestReject($issue,'PAYMENT_CAPABILITY_ALREADY_ISSUED');
 $db->prepare("INSERT INTO ticket_payment_attempts(order_id,provider,provider_reference,idempotency_key_hash,status,gross_amount_cop)
     VALUES (?,'fixture','late-fixture',?,'pending',60000)")->execute([$id,str_repeat('f',64)]);
 requestReject(fn()=>brvtalPaymentRequestCancel($db,1,1,$id,$input['idempotency_key'],true),'PAYMENT_RECONCILIATION_REQUIRED');
@@ -125,7 +157,7 @@ requestReject(fn()=>brvtalPaymentRequestCancel($db,4,1,$id,$input['idempotency_k
 brvtalPaymentRequestCancel($db,1,1,$id,$input['idempotency_key'],true);
 requestAssert($db->query("SELECT status FROM ticket_inventory_holds WHERE order_id=$id")->fetchColumn()==='released','safe release');
 requestAssert(brvtalPaymentRequestCreate($db,1,$input,true)['status']==='cancelled','cancelled replay never creates order');
-requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$record,$token,$id,'pay_order',$expiry-1),'cancelled order denies capability');
+requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$token,$id,'pay_order',$expiry-1),'cancelled order denies capability');
 $request = brvtalPaymentRequestCreate($second,4,$other,true);
 requestAssert($request['amount_cop']===70000 && $request['order_id']!==$id,'released stock and current quote');
 requestAssert((int)$db->query("SELECT COUNT(*) FROM ticket_orders WHERE status='paid'")->fetchColumn()===0,'no paid orders');
@@ -133,10 +165,11 @@ requestAssert((int)$db->query("SELECT COUNT(*) FROM ticket_payment_attempts WHER
 requestAssert((int)$db->query('SELECT COUNT(*) FROM ticket_issue_outbox')->fetchColumn()===0,'no QR issuance job');
 requestAssert((int)$db->query('SELECT COUNT(*) FROM ticket_entries')->fetchColumn()===0,'no QR entries');
 $nextId = $request['order_id'];
-$nextExpiry = strtotime($request['expires_at_utc'] . ' UTC');
-$next = array_replace($record,['order_id'=>$nextId,'expires_at'=>$nextExpiry]);
+requestReject($issue,'PAYMENT_REQUEST_UNAVAILABLE');
+$nextToken = brvtalPaymentRequestCapabilityIssue($second,4,1,$nextId,$other['idempotency_key'],true);
+requestAssert(brvtalPaymentRequestCapabilityMatches($db,$nextToken,$nextId,'pay_order',time()),'second order eligible');
 $db->prepare("UPDATE ticket_inventory_holds SET expires_at_utc=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE order_id=?")->execute([$nextId]);
-requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$next,$token,$nextId,'pay_order',time()),'expired hold denies capability even before link expiry');
+requestAssert(!brvtalPaymentRequestCapabilityMatches($db,$nextToken,$nextId,'pay_order',time()),'expired hold denies capability even before link expiry');
 // Competing independent actors against the last two units under the Event mutex.
 $worker = <<<'PHP'
 require $argv[1];

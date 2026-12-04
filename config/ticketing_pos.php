@@ -38,6 +38,10 @@ function brvtalPosInput(array $raw): array {
     if (!is_string($action) || !isset($shape[$action])) throw new InvalidArgumentException('POS_INVALID_ACTION');
     $keys=array_keys($raw); sort($keys);
     $expected=$shape[$action];
+    // Legacy callers may omit the key; only explicitly keyed requests are replayable.
+    if (in_array($action,['open','close'],true) && array_key_exists('idempotency_key',$raw)) {
+        $expected[]='idempotency_key';
+    }
     if ($action==='confirm' && array_key_exists('buyer_email',$raw)) $expected[]='buyer_email';
     if ($action==='manual_order' && array_key_exists('quote_token',$raw)) $expected[]='quote_token';
     if ($action==='manual_order' && array_key_exists('destination_id', $raw)) {
@@ -53,7 +57,14 @@ function brvtalPosInput(array $raw): array {
         if (array_key_exists($name,$raw)) $result[$name]=brvtalPosInt($raw[$name],1,$name==='quantity'?10:1000000000);
     }
     foreach (['opening_cash_cop','closing_cash_cop'] as $name) {
-        if (isset($raw[$name])) $result[$name]=brvtalPosInt($raw[$name],0,1000000000);
+        if (array_key_exists($name,$raw)) $result[$name]=brvtalPosInt($raw[$name],0,1000000000);
+    }
+    if (in_array($action,['open','close'],true) && array_key_exists('idempotency_key',$raw)) {
+        $key=$raw['idempotency_key'];
+        if (!is_string($key) || !preg_match('/^[A-Za-z0-9_-]{20,64}$/D',$key)) {
+            throw new InvalidArgumentException('POS_INVALID_SHIFT_KEY');
+        }
+        $result['idempotency_key']=$key;
     }
     if ($action==='shift_status') {
         $result['event_id']=brvtalPosInt($raw['event_id']);
@@ -247,6 +258,11 @@ function brvtalPosRun(PDO $db, int $actor, string $role, array $raw, ?string $qu
         return brvtalPosShiftStatus($db, $actor, $input['event_id']);
     }
     if ($db->inTransaction()) throw new LogicException('POS_TRANSACTION_REQUIRED');
+    // Legacy drawer identity lookups precede the event/shift mutex. A transaction
+    // must observe the committed row after waiting, not a stale RR snapshot
+    // (MariaDB can raise 1020 on the subsequent locking read). Manual orders
+    // retain their existing isolation; legacy mutations remain synthetic-only.
+    if (!$manual) $db->exec('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
     $db->beginTransaction();
     try {
         $result=match($input['action']) {
@@ -272,7 +288,7 @@ function brvtalPosRun(PDO $db, int $actor, string $role, array $raw, ?string $qu
  */
 function brvtalPosShiftStatus(PDO $db, int $actor, int $event): array
 {
-    $q=$db->prepare("SELECT sh.id,sh.status,
+    $q=$db->prepare("SELECT sh.id,sh.status,sh.opened_at_utc,sh.opening_cash_cop,
         EXISTS(SELECT 1 FROM ticket_pos_sales p
             LEFT JOIN ticket_orders o ON o.id=p.order_id AND o.event_id=p.event_id
             WHERE p.shift_id=sh.id AND p.operator_admin_id=sh.operator_admin_id
@@ -284,40 +300,58 @@ function brvtalPosShiftStatus(PDO $db, int $actor, int $event): array
             WHERE p.shift_id=sh.id AND
               (p.operator_admin_id<>sh.operator_admin_id OR p.event_id<>sh.event_id
                OR (p.status='paid' AND (o.id IS NULL OR
-                    o.checkout_key_hash<>SHA2(CONCAT('pos:',p.id),256))))) AS ambiguous,
+                    NOT (o.checkout_key_hash <=> SHA2(CONCAT('pos:',p.id),256)))))) AS ambiguous,
         (SELECT COUNT(*) FROM ticket_pos_shifts h
             WHERE h.operator_admin_id=sh.operator_admin_id AND h.status='open') AS open_count,
-        s.id AS sale_id,s.ticket_type_id,s.quantity,s.amount_cop,
+        s.id AS sale_id,s.ticket_type_id,s.quantity,s.amount_cop,s.status AS sale_status,
+        s.method,s.order_id,s.completed_at_utc,
         s.expires_at_utc>UTC_TIMESTAMP(6) AS pending
-        FROM (SELECT h.id,h.status,h.operator_admin_id,h.event_id
+        FROM (SELECT h.id,h.status,h.operator_admin_id,h.event_id,h.opened_at_utc,h.opening_cash_cop
               FROM ticket_pos_shifts h JOIN admins a ON a.id=h.operator_admin_id AND a.is_active=1
               WHERE h.operator_admin_id=? AND h.event_id=?
               ORDER BY (h.status='open') DESC,h.id DESC LIMIT 1) sh
         LEFT JOIN ticket_pos_sales s ON sh.status='open' AND s.shift_id=sh.id
           AND s.event_id=sh.event_id AND s.operator_admin_id=sh.operator_admin_id
-          AND s.status='prepared'
-        ORDER BY s.id LIMIT 101");
+          AND s.status IN ('prepared','paid')
+        ORDER BY s.id LIMIT 1001");
     $q->execute([$actor,$event]);
     $rows=$q->fetchAll(PDO::FETCH_ASSOC);
     if (!$rows) {
         return ['state'=>'not_found'];
     }
     $shift=$rows[0];
-    if (count($rows)>100 || (bool)$shift['ambiguous'] || (int)$shift['open_count']>1
+    if (count($rows)>1000 || (bool)$shift['ambiguous'] || (int)$shift['open_count']>1
         || ($shift['status']==='closed' && !(bool)$shift['physical'])) {
         return ['state'=>'unverifiable'];
     }
     $preparations=[];
+    $receipts=[];
     foreach ($rows as $row) {
         if ($row['sale_id']===null) {
             continue;
         }
-        $preparations[]=['sale_id'=>(int)$row['sale_id'],
+        $sale=['sale_id'=>(int)$row['sale_id'],
             'ticket_type_id'=>(int)$row['ticket_type_id'],'quantity'=>(int)$row['quantity'],
-            'amount_cop'=>(int)$row['amount_cop'],'state'=>(bool)$row['pending']?'pending':'expired'];
+            'amount_cop'=>(int)$row['amount_cop']];
+        if ($row['sale_status']==='paid') {
+            $receipts[]=$sale+['receipt'=>'POS-'.$sale['sale_id'],
+                'order_id'=>(int)$row['order_id'],'method'=>$row['method'],
+                'completed_at_utc'=>$row['completed_at_utc']];
+        } else {
+            $preparations[]=$sale+['state'=>(bool)$row['pending']?'pending':'expired'];
+        }
     }
-    return ['state'=>$shift['status'],'shift_id'=>(int)$shift['id'],
+    // Do not return a partial snapshot as an authoritative drawer.
+    if (count($preparations)>100) {
+        return ['state'=>'unverifiable'];
+    }
+    $result=['state'=>$shift['status'],'shift_id'=>(int)$shift['id'],
         'event_id'=>$event,'preparations'=>$preparations];
+    if ($shift['status']==='open') {
+        $result+=['opened_at_utc'=>$shift['opened_at_utc'],
+            'opening_cash_cop'=>(int)$shift['opening_cash_cop'],'receipts'=>$receipts];
+    }
+    return $result;
 }
 function brvtalPosShift(PDO $db,int $actor,int $id,bool $open=true): array {
     $q=$db->prepare('SELECT * FROM ticket_pos_shifts WHERE id=? AND operator_admin_id=? FOR UPDATE');
@@ -326,11 +360,40 @@ function brvtalPosShift(PDO $db,int $actor,int $id,bool $open=true): array {
     if (!$row || ($open && $row['status']!=='open')) throw new DomainException('POS_SHIFT_UNAVAILABLE');
     return $row;
 }
-function brvtalPosOpen(PDO $db,int $actor,array $i): array {
-    // Lock this actor before querying open shifts: no second concurrent drawer.
+/** Same actor lock for opening and keyed closing, before any shift lock. */
+function brvtalPosLockActor(PDO $db,int $actor): void {
     $actorRow=$db->prepare('SELECT id FROM admins WHERE id=? AND is_active=1 FOR UPDATE');
     $actorRow->execute([$actor]);
     if ($actorRow->fetchColumn()===false) throw new DomainException('FORBIDDEN');
+}
+/** Only the digest is stored, scoped by authenticated actor and operation. */
+function brvtalPosShiftRequestKey(int $actor,array $i): ?string {
+    return isset($i['idempotency_key'])
+        ? hash('sha256','pos-shift:'.$actor.':'.$i['action'].':'.$i['idempotency_key']) : null;
+}
+function brvtalPosShiftRequest(PDO $db,int $actor,string $action,string $key): ?array {
+    $q=$db->prepare('SELECT sh.* FROM ticket_pos_shift_requests r
+        JOIN ticket_pos_shifts sh ON sh.id=r.shift_id
+        WHERE r.request_key_hash=? AND r.operation=? AND sh.operator_admin_id=?');
+    $q->execute([$key,$action,$actor]);
+    return $q->fetch(PDO::FETCH_ASSOC) ?: null;
+}
+function brvtalPosRememberShiftRequest(PDO $db,?string $key,string $action,int $id): void {
+    if ($key===null) return;
+    $db->prepare('INSERT INTO ticket_pos_shift_requests(request_key_hash,operation,shift_id)
+        VALUES (?,?,?)')->execute([$key,$action,$id]);
+}
+function brvtalPosOpen(PDO $db,int $actor,array $i): array {
+    // Actor lock serializes retries and prevents a second concurrent drawer.
+    brvtalPosLockActor($db,$actor);
+    $key=brvtalPosShiftRequestKey($actor,$i);
+    if ($key!==null && ($old=brvtalPosShiftRequest($db,$actor,'open',$key))) {
+        if ((int)$old['event_id']!==$i['event_id'] || (int)$old['opening_cash_cop']!==$i['opening_cash_cop']) {
+            throw new DomainException('POS_IDEMPOTENCY_CONFLICT');
+        }
+        // Return the historical opening receipt even after closing this drawer.
+        return ['shift_id'=>(int)$old['id'],'status'=>'open','cash_cop'=>(int)$old['opening_cash_cop']];
+    }
     $q=$db->prepare("SELECT id FROM ticket_pos_shifts WHERE operator_admin_id=? AND status='open' LIMIT 1");
     $q->execute([$actor]);
     if ($q->fetchColumn()!==false) throw new DomainException('POS_SHIFT_ALREADY_OPEN');
@@ -343,7 +406,9 @@ function brvtalPosOpen(PDO $db,int $actor,array $i): array {
     if ($event->fetchColumn()===false) throw new DomainException('POS_EVENT_UNAVAILABLE');
     $insert=$db->prepare('INSERT INTO ticket_pos_shifts(event_id,operator_admin_id,opening_cash_cop) VALUES (?,?,?)');
     $insert->execute([$i['event_id'],$actor,$i['opening_cash_cop']]);
-    return ['shift_id'=>(int)$db->lastInsertId(),'status'=>'open','cash_cop'=>$i['opening_cash_cop']];
+    $id=(int)$db->lastInsertId();
+    brvtalPosRememberShiftRequest($db,$key,'open',$id);
+    return ['shift_id'=>$id,'status'=>'open','cash_cop'=>$i['opening_cash_cop']];
 }
 /** Event first: all inventory and stage decisions share the T05 mutex. */
 function brvtalPosEventLock(PDO $db,int $event): array {
@@ -558,20 +623,48 @@ function brvtalPosConfirm(PDO $db,int $actor,array $i): array {
         'status'=>'paid','amount_cop'=>(int)$row['amount_cop'],'channel'=>'door_cash',
         'order_id'=>$order,'tickets'=>$tickets,'replayed'=>false];
 }
+function brvtalPosCloseReceipt(array $row): array {
+    return ['shift_id'=>(int)$row['id'],'status'=>'closed','opening_cash_cop'=>(int)$row['opening_cash_cop'],
+        'cash_sales_cop'=>(int)$row['expected_cash_cop']-(int)$row['opening_cash_cop'],
+        'expected_cash_cop'=>(int)$row['expected_cash_cop'],
+        'closing_cash_cop'=>(int)$row['closing_cash_cop'],'cash_difference_cop'=>(int)$row['cash_difference_cop'],
+        'wompi_settlement_included'=>false];
+}
 function brvtalPosClose(PDO $db,int $actor,array $i): array {
+    $key=brvtalPosShiftRequestKey($actor,$i);
+    if ($key!==null) {
+        brvtalPosLockActor($db,$actor);
+        $old=brvtalPosShiftRequest($db,$actor,'close',$key);
+        if ($old!==null) {
+            if ((int)$old['id']!==$i['shift_id'] || (int)$old['closing_cash_cop']!==$i['closing_cash_cop']) {
+                throw new DomainException('POS_IDEMPOTENCY_CONFLICT');
+            }
+            if ($old['status']!=='closed') throw new DomainException('POS_SHIFT_UNAVAILABLE');
+            return brvtalPosCloseReceipt($old);
+        }
+    }
     $row=brvtalPosShift($db,$actor,$i['shift_id']);
+    // Confirm/prepare/cancel also lock the shift before a sale. Never cancel
+    // an authenticated payment: only unpaid preparations without an order.
+    $ambiguous=$db->prepare("SELECT id FROM ticket_pos_sales WHERE shift_id=? AND status='prepared'
+        AND (operator_admin_id<>? OR event_id<>? OR order_id IS NOT NULL) LIMIT 1 FOR UPDATE");
+    $ambiguous->execute([$i['shift_id'],$actor,(int)$row['event_id']]);
+    if ($ambiguous->fetchColumn()!==false) throw new DomainException('POS_SHIFT_UNAVAILABLE');
+    $db->prepare("UPDATE ticket_pos_sales SET status='cancelled',completed_at_utc=UTC_TIMESTAMP(6)
+        WHERE shift_id=? AND operator_admin_id=? AND event_id=? AND status='prepared' AND order_id IS NULL")
+        ->execute([$i['shift_id'],$actor,(int)$row['event_id']]);
+    // Current read, not the earlier request lookup's repeatable-read snapshot:
+    // a confirmation may have committed while we waited for the shift mutex.
     $q=$db->prepare("SELECT COALESCE(SUM(amount_cop),0) FROM ticket_pos_sales
-        WHERE shift_id=? AND status='paid' AND method='cash'");
+        WHERE shift_id=? AND status='paid' AND method='cash' FOR UPDATE");
     $q->execute([$i['shift_id']]); $sold=(int)$q->fetchColumn();
     $expected=(int)$row['opening_cash_cop']+$sold;
     $difference=$i['closing_cash_cop']-$expected;
     $db->prepare("UPDATE ticket_pos_shifts SET status='closed',expected_cash_cop=?,
         closing_cash_cop=?,cash_difference_cop=?,closed_at_utc=UTC_TIMESTAMP(6)
         WHERE id=? AND status='open'")->execute([$expected,$i['closing_cash_cop'],$difference,$i['shift_id']]);
-    return ['shift_id'=>$i['shift_id'],'status'=>'closed','opening_cash_cop'=>(int)$row['opening_cash_cop'],
-        'cash_sales_cop'=>$sold,'expected_cash_cop'=>$expected,
-        'closing_cash_cop'=>$i['closing_cash_cop'],'cash_difference_cop'=>$difference,
-        'wompi_settlement_included'=>false];
+    brvtalPosRememberShiftRequest($db,$key,'close',$i['shift_id']);
+    return brvtalPosCloseReceipt(brvtalPosShift($db,$actor,$i['shift_id'],false));
 }
 
 /**

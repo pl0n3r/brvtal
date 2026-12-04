@@ -26,7 +26,7 @@ async function setup(page,{old=false,mode='ok',direct=false,manage=false,rsvp=fa
   const eventRows = [42,43].map(id=>({id,title:'Noche '+id,slug:'noche-'+id,status:'draft',
     event_date:'2026-12-30 21:00:00',city:'Pereira',description:'Evento sintético'}));
   const editorScripts = rsvp ? '<script>window.BRVTALEventInsights={load:async()=>({}),reset(){},mount(){}};</script>'+
-    ['content-core','content-core-nav','event-workflow','admin-unsaved-changes'].map(name=>'<script src="/discadmin/'+name+'.js"></script>').join('') : '';
+    ['content-core','content-core-nav','event-workflow','admin-unsaved-changes','hero-slider'].map(name=>'<script src="/discadmin/'+name+'.js"></script>').join('') : '';
   await page.route('**/*',async route=>{
     const url = new URL(route.request().url());
     if (url.origin !== new URL(rootUrl).origin) return route.abort();
@@ -234,7 +234,7 @@ async function openRsvpEditor(page,event=42){
   return panel;
 }
 async function rsvpCapture(page,stage,width){
-  if (!rsvpBase) return;
+  if (!rsvpBase && !process.env.BRVTAL_RSVP_REPAIR_VISUAL) return;
   mkdirSync('artifacts/forms-2467',{recursive:true});
   await expect(page.locator('.brvtal-feedback')).toHaveCount(0,{timeout:10000});
   await page.evaluate(()=>document.fonts.ready);

@@ -3,11 +3,13 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/ticketing_pos.php';
 require_once __DIR__ . '/public_ticket_checkout.php';
+require_once __DIR__ . '/migrations.php';
+require_once __DIR__ . '/migration_reconcile.php';
 
 /**
  * #2135 build-ahead only. No public endpoint, provider, issuance, mail or
  * production permission. The approval argument is trusted fixture context,
- * never a request field. A later leaf must define durable capability storage.
+ * never a request field. Durable capabilities remain synthetic-only (#2500).
  */
 function brvtalPaymentRequestAuthorize(PDO $db, int $actor, bool $approved): void
 {
@@ -163,11 +165,7 @@ function brvtalPaymentRequestCancel(PDO $db, int $actor, int $eventId, int $orde
     }
 }
 
-/**
- * Fixture model of a future storage row. No token is generated, no URL
- * is returned, no production table or writer exists. A matching record only
- * proves scope, never authorizes a payment mutation or establishes a session.
- */
+/** A matching durable capability proves scope, not authority to mutate a payment. */
 function brvtalPaymentRequestCapabilityHash(string $token): string
 {
     if (!preg_match('/^[a-f0-9]{64}$/D', $token)) {
@@ -176,29 +174,123 @@ function brvtalPaymentRequestCapabilityHash(string $token): string
     return hash('sha256','brvtal:payment-request:v1:' . $token);
 }
 
-function brvtalPaymentRequestCapabilityMatches(
-    PDO $db, array $record, string $token, int $orderId, string $purpose, int $now
-): bool {
+/** Require both the canonical receipt and actual schema, even in a fixture. */
+function brvtalPaymentRequestCapabilityReady(PDO $db): bool
+{
     if (!brvtalTicketAdminSyntheticMode($db)) {
         return false;
     }
-    $matches = $orderId > 0 && ($record['order_id'] ?? null) === $orderId
-        && $purpose === 'pay_order' && ($record['purpose'] ?? null) === $purpose
-        && array_key_exists('revoked_at', $record) && $record['revoked_at'] === null
-        && is_int($record['expires_at'] ?? null) && $record['expires_at'] > $now
-        && preg_match('/^[a-f0-9]{64}$/D', $token) === 1
-        && is_string($record['token_hash'] ?? null)
-        && hash_equals($record['token_hash'],brvtalPaymentRequestCapabilityHash($token));
-    if (!$matches) {
+    $name = 'migration_zz_ticketing_payment_request_01.sql';
+    try {
+        $records = brvtal_migration_records($db);
+        $checksum = brvtal_migration_checksum(__DIR__ . '/../database/' . $name);
+        return isset($records[$name]['checksum_sha256'])
+            && hash_equals($checksum, (string)$records[$name]['checksum_sha256'])
+            && brvtalMigrationSchemaProof($db, $name)['complete'] === true;
+    } catch (Throwable) {
         return false;
     }
-    // Read-only proof of current eligibility, not authority for a future write.
-    // A redemption endpoint must re-check these facts under its own mutex.
-    $q = $db->prepare("SELECT 1 FROM ticket_orders o JOIN ticket_inventory_holds h
-        ON h.order_id=o.id AND h.event_id=o.event_id
-        WHERE o.id=? AND o.status='pending' AND h.kind='paid' AND h.status='active'
-          AND o.expires_at_utc>? AND h.expires_at_utc>? LIMIT 1");
+}
+
+/** Shared lock order and original intent proof for internal issue/revoke. */
+function brvtalPaymentRequestCapabilityWrite(
+    PDO $db, int $actor, int $eventId, int $orderId, string $intent, bool $approved, callable $change
+): mixed {
+    if ($orderId < 1 || $eventId < 1 || !preg_match('/^[A-Za-z0-9:_-]{16,128}$/D', $intent)) {
+        throw new InvalidArgumentException('PAYMENT_REQUEST_INVALID');
+    }
+    if ($db->inTransaction()) {
+        throw new LogicException('PAYMENT_REQUEST_TRANSACTION_ACTIVE');
+    }
+    $db->beginTransaction();
+    try {
+        brvtalPaymentRequestAuthorize($db,$actor,$approved);
+        if (!brvtalPaymentRequestCapabilityReady($db)) {
+            throw new DomainException('PAYMENT_CAPABILITY_UNAVAILABLE');
+        }
+        brvtalPosEventLock($db,$eventId);
+        $key = hash('sha256','payment-request:v1:' . $actor . ':' . $intent);
+        $q = $db->prepare("SELECT o.status,o.expires_at_utc FROM ticket_orders o
+            WHERE o.id=? AND o.event_id=? AND o.checkout_key_hash=?
+              AND EXISTS (SELECT 1 FROM ticket_order_notes n WHERE n.order_id=o.id
+                AND n.actor_admin_id=? AND n.note_text REGEXP '^payment-request:v1[|][a-f0-9]{64}$')
+            FOR UPDATE");
+        $q->execute([$orderId,$eventId,$key,$actor]);
+        $order = $q->fetch(PDO::FETCH_ASSOC);
+        if (!$order) {
+            throw new DomainException('PAYMENT_REQUEST_UNAVAILABLE');
+        }
+        $result = $change($order);
+        $db->commit();
+        return $result;
+    } catch (Throwable $error) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        throw $error;
+    }
+}
+
+function brvtalPaymentRequestCapabilityIssue(
+    PDO $db, int $actor, int $eventId, int $orderId, string $intent, bool $approved = false
+): string {
+    return brvtalPaymentRequestCapabilityWrite($db,$actor,$eventId,$orderId,$intent,$approved,
+        static function (array $order) use ($db,$actor,$eventId,$orderId): string {
+            $q = $db->prepare("SELECT expires_at_utc FROM ticket_inventory_holds
+                WHERE order_id=? AND event_id=? AND kind='paid' AND status='active'
+                ORDER BY expires_at_utc LIMIT 1 FOR UPDATE");
+            $q->execute([$orderId,$eventId]);
+            $hold = $q->fetchColumn();
+            $now = (string)$db->query('SELECT UTC_TIMESTAMP(6)')->fetchColumn();
+            if ($order['status'] !== 'pending' || !is_string($hold)
+                || !is_string($order['expires_at_utc'])
+                || min($hold,$order['expires_at_utc']) <= $now) {
+                throw new DomainException('PAYMENT_REQUEST_UNAVAILABLE');
+            }
+            $q = $db->prepare('SELECT 1 FROM ticket_payment_request_capabilities WHERE order_id=? AND purpose=? FOR UPDATE');
+            $q->execute([$orderId,'pay_order']);
+            if ($q->fetchColumn()) {
+                throw new DomainException('PAYMENT_CAPABILITY_ALREADY_ISSUED');
+            }
+            $token = bin2hex(random_bytes(32));
+            $db->prepare('INSERT INTO ticket_payment_request_capabilities
+                (token_hash,order_id,purpose,expires_at_utc,actor_admin_id,created_at_utc)
+                VALUES (?,?,?,?,?,?)')->execute([brvtalPaymentRequestCapabilityHash($token),
+                    $orderId,'pay_order',min($hold,$order['expires_at_utc']),$actor,$now]);
+            return $token;
+        });
+}
+
+function brvtalPaymentRequestCapabilityRevoke(
+    PDO $db, int $actor, int $eventId, int $orderId, string $intent, bool $approved = false
+): void {
+    brvtalPaymentRequestCapabilityWrite($db,$actor,$eventId,$orderId,$intent,$approved,
+        static function (array $order) use ($db,$actor,$orderId): void {
+            $db->prepare("UPDATE ticket_payment_request_capabilities SET revoked_at_utc=UTC_TIMESTAMP(6)
+                WHERE order_id=? AND purpose='pay_order' AND actor_admin_id=? AND revoked_at_utc IS NULL")
+                ->execute([$orderId,$actor]);
+        });
+}
+
+function brvtalPaymentRequestCapabilityMatches(
+    PDO $db, string $token, int $orderId, string $purpose, int $now
+): bool {
+    if ($orderId < 1 || $purpose !== 'pay_order' || !preg_match('/^[a-f0-9]{64}$/D', $token)
+        || !brvtalPaymentRequestCapabilityReady($db)) {
+        return false;
+    }
+    // Read-only eligibility; a future redemption must re-check under its mutex.
     $utc = gmdate('Y-m-d H:i:s', $now);
-    $q->execute([$orderId,$utc,$utc]);
-    return $q->fetchColumn() !== false;
+    try {
+        $q = $db->prepare("SELECT 1 FROM ticket_payment_request_capabilities c
+            JOIN ticket_orders o ON o.id=c.order_id
+            JOIN ticket_inventory_holds h ON h.order_id=o.id AND h.event_id=o.event_id
+            WHERE c.token_hash=? AND c.order_id=? AND c.purpose=? AND c.revoked_at_utc IS NULL
+              AND c.expires_at_utc>? AND o.status='pending' AND h.kind='paid' AND h.status='active'
+              AND o.expires_at_utc>? AND h.expires_at_utc>? LIMIT 1");
+        $q->execute([brvtalPaymentRequestCapabilityHash($token),$orderId,$purpose,$utc,$utc,$utc]);
+        return $q->fetchColumn() !== false;
+    } catch (PDOException) {
+        return false;
+    }
 }

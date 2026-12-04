@@ -589,17 +589,31 @@ guestAssert((int)$db->query("SELECT COUNT(*) FROM ticket_payment_attempts WHERE 
     && (int)$db->query("SELECT COUNT(*) FROM ticket_entry_credentials WHERE entry_id=$courtesyEntry")->fetchColumn()===2,
     'recovery never pays, emits or rotates');
 putenv('BRVTAL_TICKET_COURTESY_ACCOUNT_ENABLED');
+$memberCookie = session_id();
+$memberCsrf = $_SESSION['buyer_csrf'];
+session_write_close();
+
+// #2492: a second verified buyer, with its own valid session and courtesy.
+$db->exec("INSERT INTO ticket_buyers(public_id,email,password_hash,status,email_verified_at)
+    VALUES(RANDOM_BYTES(16),'other-verified@example.test','fixture-hash','active',UTC_TIMESTAMP(6))");
+$otherMemberId = (int)$db->lastInsertId();
+$otherEpoch = (int)$db->query("SELECT security_epoch FROM ticket_buyers WHERE id=$otherMemberId")->fetchColumn();
+[,,$otherCourtesyTicket,$otherCourtesyToken] = $makeCourtesy($otherMemberId,'other-verified@example.test');
+session_id('');
+brvtalBuyerSessionStart();
+brvtalBuyerLoginSession($otherMemberId,$db,null,$otherEpoch);
+$otherMemberCookie = session_id();
+$otherMemberCsrf = $_SESSION['buyer_csrf'];
+session_write_close();
+guestAssert(count(array_unique([$guestCookie,$memberCookie,$otherMemberCookie]))===3
+    && $memberCsrf!==$otherMemberCsrf, 'independent fixture sessions and CSRF tokens');
 echo "BRVTAL #2187 courtesy account scope, activation guard, rotation and read-only recovery passed.\n";
 echo "BRVTAL #2231 Bogota calendar purchase/courtesy boundaries and guest isolation passed.\n";
-
-$memberCookie = session_id();
-session_write_close();
-guestAssert($memberCookie !== $guestCookie, 'independent verified and guest cookies');
 
 // Copy only reviewed source files, never local config, storage, or credentials.
 $source = dirname(__DIR__, 2);
 $fixtureRoot = $httpDirectory . '/site';
-foreach (['/config', '/api/ticketing', '/storage', '/templates/ticketing', '/buyer', '/js'] as $directory) {
+foreach (['/config', '/api/ticketing', '/api/buyer', '/storage', '/templates/ticketing', '/buyer', '/js'] as $directory) {
     guestAssert(mkdir($fixtureRoot . $directory, 0700, true), 'create private fixture subtree');
 }
 $fixtureSources = [
@@ -618,7 +632,8 @@ $fixtureSources = [
     'config/mail_template_renderer.php', 'config/mail_template_catalog.php',
     'config/buyer_auth_mail_templates.php', 'config/ticketing_staff_permissions.php',
     'config/ticketing_mail_templates.php', 'config/ticketing_mail_mode.php',
-    'templates/ticketing/transactional.php', 'api/ticketing/order-status.php',
+    'config/ticketing_recovery.php', 'config/ticketing_recovery_consent.php',
+    'api/buyer/account.php', 'templates/ticketing/transactional.php', 'api/ticketing/order-status.php',
     'buyer/purchase.php', 'js/public-order-status.js',
 ];
 foreach ($fixtureSources as $relative) {
@@ -627,7 +642,8 @@ foreach ($fixtureSources as $relative) {
         && copy($input, $fixtureRoot . '/' . $relative), 'copy fixture source ' . $relative);
 }
 $fixtureConfig = [
-    'security'=>['csrf_key'=>bin2hex(random_bytes(32))],
+    'security'=>['csrf_key'=>bin2hex(random_bytes(32)),
+        'encryption_key'=>$GLOBALS['config']['security']['encryption_key']],
     'app'=>['timezone'=>'UTC','debug'=>false],
     'db'=>['host'=>$host,'port'=>$port,'name'=>$name,'user'=>$user,'pass'=>$pass,'charset'=>'utf8mb4'],
 ];
@@ -655,6 +671,13 @@ if (is_file($policy)) {
     $limit = (int)file_get_contents($policy);
     $GLOBALS['config']['ticketing']['status_rate_limit'] =
         ['window_seconds'=>10,'origin_limit'=>$limit,'global_limit'=>$limit*2];
+}
+if ($path === '/api/buyer/account.php') {
+    // A private marker enables only this synthetic loopback request.
+    putenv(is_file(__DIR__ . '/courtesy-http-enabled')
+        ? 'BRVTAL_TICKET_COURTESY_ACCOUNT_ENABLED=1' : 'BRVTAL_TICKET_COURTESY_ACCOUNT_ENABLED');
+    require __DIR__ . '/site/api/buyer/account.php';
+    exit;
 }
 if ($path === '/api/ticketing/order-status.php') {
     if (is_file(__DIR__ . '/status-db-off')) $GLOBALS['config']['db']['name'] .= '_absent';
@@ -762,6 +785,95 @@ try {
     guestAssert($send(['order_id'=>$paidOrder], $guestCookie) === $signedOut, 'HTTP expired grant session denied');
     guestAssert($send(['order_id'=>$otherGuestOrder], $guestCookie) === $signedOut,
         'HTTP expired session never reconciles pending order');
+
+    // #2492: real account endpoint, authenticated PHP sessions and disposable SQL.
+    $accountQr = static function (array $body, ?string $cookie, ?string $csrf) use ($url): array {
+        $headers = ['Connection: close','Content-Type: application/json'];
+        if ($cookie !== null) $headers[] = 'Cookie: BRVTAL_BUYER=' . $cookie;
+        if ($csrf !== null) $headers[] = 'X-CSRF-Token: ' . $csrf;
+        $context = stream_context_create(['http'=>['method'=>'POST','ignore_errors'=>true,
+            'timeout'=>5,'header'=>implode("\r\n",$headers),
+            'content'=>json_encode($body, JSON_THROW_ON_ERROR)]]);
+        $response = fopen($url . '/api/buyer/account.php','rb',false,$context);
+        guestAssert(is_resource($response),'courtesy account HTTP stream');
+        try {
+            $received = stream_get_meta_data($response)['wrapper_data'] ?? [];
+            $payload = stream_get_contents($response);
+        } finally {
+            fclose($response);
+        }
+        guestAssert(is_array($received) && is_string($payload),'courtesy HTTP response');
+        preg_match('~^HTTP/\S+ ([0-9]{3})~',(string)($received[0] ?? ''),$status);
+        $normalized = array_map(strtolower(...),$received);
+        guestAssert(in_array('referrer-policy: no-referrer',$normalized,true)
+            && count(array_filter($normalized,static fn(string $header): bool =>
+                str_starts_with($header,'cache-control:') && str_contains($header,'no-store'))) > 0,
+            'courtesy response protects QR from caching and referrers');
+        return [(int)($status[1] ?? 0),json_decode($payload,true,512,JSON_THROW_ON_ERROR)];
+    };
+    $receipt = static fn(string $ticket,string $token): array => [200,['ok'=>true,
+        'qr'=>'BRVTAL:T1:'.$ticket.':'.$token,'filename'=>'entrada-'.$ticket.'.txt']];
+    $notAvailable = [404,['ok'=>false,'error'=>'TICKET_UNAVAILABLE']];
+    $noSession = [401,['ok'=>false,'error'=>'AUTH_REQUIRED']];
+    $csrfInvalid = [403,['ok'=>false,'error'=>'CSRF_INVALID']];
+    $requests = [
+        ['action'=>'qr_stored','ticket_id'=>$courtesyTicket],
+        ['action'=>'qr','ticket_id'=>$courtesyTicket,'token'=>$newToken],
+    ];
+    $courtesySnapshot = static fn(): array => [
+        $db->query('SELECT * FROM ticket_orders ORDER BY id')->fetchAll(),
+        $db->query('SELECT * FROM ticket_order_items ORDER BY id')->fetchAll(),
+        $db->query('SELECT * FROM ticket_entries ORDER BY id')->fetchAll(),
+        $db->query('SELECT * FROM ticket_entry_credentials ORDER BY id')->fetchAll(),
+        $db->query('SELECT * FROM ticket_courtesy_invites ORDER BY id')->fetchAll(),
+        $db->query('SELECT * FROM ticket_inventory_holds ORDER BY id')->fetchAll(),
+        $db->query('SELECT * FROM ticket_payment_attempts ORDER BY id')->fetchAll(),
+        $db->query('SELECT * FROM ticket_issue_outbox ORDER BY id')->fetchAll(),
+    ];
+    $beforeQr = $courtesySnapshot();
+    foreach ($requests as $request) {
+        guestAssert($accountQr($request,$memberCookie,$memberCsrf)===$notAvailable,
+            'default-off courtesy HTTP');
+    }
+    $enableCourtesy = $httpDirectory . '/courtesy-http-enabled';
+    guestAssert(file_put_contents($enableCourtesy,'1')!==false,'enable isolated courtesy HTTP fixture');
+    try {
+        foreach ($requests as $request) {
+            guestAssert($accountQr($request,$memberCookie,$memberCsrf)===$receipt($courtesyTicket,$newToken),
+                'verified owner obtains exact courtesy QR');
+            $foreignControl = ['action'=>$request['action'],'ticket_id'=>$otherCourtesyTicket];
+            if ($request['action']==='qr') $foreignControl['token']=$otherCourtesyToken;
+            guestAssert($accountQr($foreignControl,$otherMemberCookie,$otherMemberCsrf)
+                ===$receipt($otherCourtesyTicket,$otherCourtesyToken),'other verified session is functional');
+            $unknown = $request;
+            $unknown['ticket_id']=str_repeat('0',32);
+            guestAssert($accountQr($request,$otherMemberCookie,$otherMemberCsrf)===$notAvailable
+                && $accountQr($unknown,$otherMemberCookie,$otherMemberCsrf)===$notAvailable,
+                'foreign and nonexistent courtesy indistinguishable');
+            guestAssert($accountQr($request,null,null)===$noSession,'anonymous courtesy denied');
+            guestAssert($accountQr($request,$memberCookie,null)===$csrfInvalid
+                && $accountQr($request,$memberCookie,$otherMemberCsrf)===$csrfInvalid,
+                'missing and foreign CSRF denied');
+        }
+        guestAssert($courtesySnapshot()===$beforeQr,'courtesy HTTP recovery is read-only');
+        foreach (['used','revoked'] as $state) {
+            $db->prepare('UPDATE ticket_entries SET status=? WHERE id=?')->execute([$state,$courtesyEntry]);
+            $db->prepare('UPDATE ticket_courtesy_invites SET status=? WHERE entry_id=?')->execute([$state,$courtesyEntry]);
+            if ($state==='revoked') {
+                $db->exec("UPDATE ticket_inventory_holds SET status='released' WHERE order_id=$courtesyOrder");
+                $db->exec("UPDATE ticket_entry_credentials SET status='revoked' WHERE entry_id=$courtesyEntry");
+            }
+            $beforeDenied = $courtesySnapshot();
+            foreach ($requests as $request) {
+                guestAssert($accountQr($request,$memberCookie,$memberCsrf)===$notAvailable,
+                    'used or revoked courtesy cannot deliver QR');
+            }
+            guestAssert($courtesySnapshot()===$beforeDenied,'denied courtesy HTTP leaves state unchanged');
+        }
+    } finally {
+        guestAssert(unlink($enableCourtesy),'disable isolated courtesy HTTP fixture');
+    }
+    echo "BRVTAL #2492 authenticated courtesy QR HTTP and MariaDB regression passed.\n";
 
     // #2219: retain #2113 baseline and exercise real budgeted endpoints.
     if (!function_exists('brvtalTicketStatusRequireBudget')) {
