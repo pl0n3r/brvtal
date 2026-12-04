@@ -80,10 +80,13 @@ export async function rsvpFlow(browser,adminCall,db,origin){
     check(await page.locator('meta[name="robots"]').getAttribute('content')==='noindex,nofollow','private noindex');
     check(await page.locator('#rsvp').count()===0,'no link before configuration');
     await shot(page,'before',width);
+    console.log('FORMS_PHASE RSVP editor '+width);
     await owner.setViewportSize({width,height:900});
     await owner.goto(origin+'/discadmin/?module=events',{waitUntil:'domcontentloaded'});
-    const eventRow=owner.locator('#eventsTable .tr').filter({hasText:'RSVP '+width});
+    // The Events workspace keeps the Content Core table hidden; edit through the visible shell grid.
+    const eventRow=owner.locator('[data-grid-row-id="'+event+'"]').filter({hasText:'RSVP '+width});
     await eventRow.getByRole('button',{name:'EDIT',exact:true}).click({timeout:15000});
+    await owner.locator('#eventModal.open[data-event-id="'+event+'"]').waitFor();
     await owner.locator('#eventModal [data-step="4"]').click();
     const panel=owner.locator('[data-event-rsvp]');
     await panel.locator('summary').click();
@@ -96,6 +99,7 @@ export async function rsvpFlow(browser,adminCall,db,origin){
     await panel.getByText(/Vínculo actual:.*Cupo: 1/).waitFor();
     check(db('SELECT capacity FROM event_rsvp_forms WHERE event_id='+event)==='1','durable capacity');
     await shot(owner,'editor',width,panel);
+    console.log('FORMS_PHASE RSVP public submit '+width);
     await page.reload({waitUntil:'domcontentloaded'});
     const root=page.locator('#rsvp [data-form-ref="active"]');
     await root.locator('form').waitFor();
@@ -123,6 +127,7 @@ export async function rsvpFlow(browser,adminCall,db,origin){
     await page.locator('#rsvp').getByText('Cupo completo',{exact:true}).waitFor();
     check(await page.locator('#rsvp form').count()===0,'full hides form');
     await shot(page,'full',width,page.locator('#rsvp'));
+    console.log('FORMS_PHASE RSVP inbox '+width);
     await panel.getByRole('button',{name:'Ver confirmados',exact:true}).click();
     const workspace=owner.locator('[data-admin-module="forms"]');
     await workspace.getByRole('heading',{name:'Confirmados del evento #'+event}).waitFor();
