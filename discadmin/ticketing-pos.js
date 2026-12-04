@@ -97,6 +97,44 @@ export function mount(target) {
     }));
     if(items.some(item=>String(item.id)===selected))manualDestination.value=selected;
   };manualMethod.addEventListener('change',updateManualRef);updateManualRef();
+  const receivedToggle=el('input');receivedToggle.type='checkbox';
+  const receivedEnabled=field(manualForm,'Importe recibido distinto al cotizado',
+    'manual_received_enabled',receivedToggle);
+  const receivedAmountInput=el('input');receivedAmountInput.type='text';
+  receivedAmountInput.inputMode='numeric';receivedAmountInput.maxLength=10;
+  const receivedAmount=field(manualForm,'Importe recibido (COP)','manual_received_amount_cop',
+    receivedAmountInput,'En pesos enteros, divisible por la cantidad de boletas.');
+  const receivedReasonInput=el('input');receivedReasonInput.type='text';receivedReasonInput.maxLength=80;
+  const receivedReason=field(manualForm,'Motivo de la diferencia','manual_received_reason',
+    receivedReasonInput,'Describe la diferencia sin incluir datos personales.');
+  const receivedReferenceInput=el('input');receivedReferenceInput.type='text';receivedReferenceInput.maxLength=64;
+  const receivedReference=field(manualForm,'Referencia de evidencia','manual_received_reference',
+    receivedReferenceInput,'Identificador verificable; no ingreses cuentas, claves ni datos personales.');
+  const receivedFields=[receivedAmount,receivedReason,receivedReference];
+  const receivedErrors=new Map(receivedFields.map(control=>{
+    const help=control.parentElement.querySelector('small');help.id=control.id+'-help';
+    const error=el('small');error.id=control.id+'-error';error.setAttribute('aria-live','polite');
+    error.style.color='var(--text,#f4f5f6)';
+    control.parentElement.append(error);control.setAttribute('aria-describedby',help.id+' '+error.id);
+    control.setAttribute('aria-required','true');
+    return [control,error];
+  }));
+  const receivedError=(control,message='')=>{
+    receivedErrors.get(control).textContent=message;
+    if(message)control.setAttribute('aria-invalid','true');
+    else control.removeAttribute('aria-invalid');
+  };
+  const updateReceivedFields=()=>{
+    for(const control of receivedFields){
+      setVisible(control.parentElement,receivedEnabled.checked);
+      control.disabled=!receivedEnabled.checked;
+      if(!receivedEnabled.checked){control.value='';receivedError(control);}
+    }
+  };
+  receivedEnabled.addEventListener('change',updateReceivedFields);updateReceivedFields();
+  for(const control of receivedFields)control.addEventListener('input',()=>receivedError(control));
+  manualQty.addEventListener('input',()=>receivedError(receivedAmount));
+  manualMethod.addEventListener('change',()=>receivedError(receivedAmount));
   const manualConfirmInput=el('input');manualConfirmInput.type='checkbox';
   manualConfirmInput.required=true;
   const manualConfirm=field(manualForm,'Confirmo que ya verifiqué el pago recibido',
@@ -106,7 +144,7 @@ export function mount(target) {
   // Keep the quote above the action instead of stretching a neighboring grid cell.
   manualPreview.style.gridColumn='1 / -1';
   manualPreview.style.color='var(--text,#f4f5f6)';
-  manualPreview.style.overflowWrap='anywhere';
+  manualPreview.style.overflowWrap='anywhere';manualPreview.style.fontVariantNumeric='tabular-nums';
   setVisible(manualPreview,false);
   manualPreview.setAttribute('aria-live','polite');
   manualForm.append(manualPreview);
@@ -159,7 +197,7 @@ export function mount(target) {
     manualSubmit.textContent='Revisar pedido manual';
   };
   let recoveryRequired=!!storedIntent||!storageAvailable;
-  const renderManualReceipt=(data,recovered)=>{
+  const renderManualReceipt=(data,recovered,quotedAmount=null)=>{
     manualSubmitted=true;manualSubmit.disabled=true;manualQuote=null;
     if(recovered){manualPreview.replaceChildren();setVisible(manualPreview,false);manualReviewed=false;reviewSnapshot=null;}
     let delivery='emisión de QR en cola, entrega por correo no verificada.';
@@ -169,6 +207,10 @@ export function mount(target) {
       +' Pago offline confirmado; '+delivery+(recovered?' Se conserva el importe del recibo original.':'');
     manualReceipt.replaceChildren(el('p','Pedido #'+data.order_id+' · '
       +data.amount_cop+' COP · '+data.method+'. Consulta Pedidos para verificar el estado.'));
+    if(!recovered&&Number.isSafeInteger(quotedAmount)){
+      const comparison=el('p','Cotizado: '+cop.format(quotedAmount)+' COP · Recibido: '+cop.format(data.amount_cop)+' COP');
+      comparison.style.fontVariantNumeric='tabular-nums';manualReceipt.append(comparison);
+    }
     const navigate=el('button','Ver en Pedidos','tk-button');navigate.type='button';
     navigate.addEventListener('click',()=>target.closest('[data-admin-module="ticketing"]')
       ?.querySelector('[data-ticketing-tab="orders"]')?.click());
@@ -232,12 +274,35 @@ export function mount(target) {
     manualRef.setCustomValidity('');
     return true;
   };
+  const validReceivedEvidence=()=>{
+    if(!receivedEnabled.checked)return true;
+    const amount=receivedAmount.value;
+    const reason=receivedReason.value;
+    const bytes=value=>new TextEncoder().encode(value).length;
+    const issues=[
+      [receivedAmount,receiptConfig?.enabled===true&&manualMethod.value!=='cash'
+        ?'Este medio requiere revisión del comprobante para registrar una diferencia.'
+        :!/^[1-9][0-9]{0,9}$/.test(amount)||Number(amount)>1000000000
+          ||Number(amount)%Number(manualQty.value)!==0
+          ?'Ingresa un importe entero positivo, divisible por la cantidad de boletas.':''],
+      [receivedReason,bytes(reason.trim())<3||bytes(reason)>80||/[\x00-\x1f\x7f|]/.test(reason)
+        ?'Ingresa un motivo de 3 a 80 bytes sin separadores ni caracteres de control.':''],
+      [receivedReference,!/^[A-Za-z0-9][A-Za-z0-9 ._/-]{3,63}$/.test(receivedReference.value)
+        ?'Ingresa una referencia de 4 a 64 caracteres válidos.':'']
+    ];
+    for(const [control,message] of issues)receivedError(control,message);
+    const first=issues.find(([,message])=>message);
+    if(first){first[0].focus();return false;}
+    return true;
+  };
   const readManualOrder=()=>({
     action:'manual_order',event_id:manualEvent.value,
     ticket_type_id:manualType.value,quantity:manualQty.value,
     buyer_name:manualName.value.trim(),buyer_email:manualEmail.value.trim(),
     method:manualMethod.value,payment_reference:manualRef.value.trim(),
     ...(receiptConfig?.enabled===true&&manualMethod.value!=='cash'?{destination_id:manualDestination.value}:{}),
+    ...(receivedEnabled.checked?{received_amount_cop:receivedAmount.value,
+      received_reason:receivedReason.value.trim(),received_reference:receivedReference.value}:{}),
     idempotency_key:manualKey,confirm:manualConfirm.checked
   });
   const renderManualQuote=(q,raw,snapshot)=>{
@@ -245,15 +310,19 @@ export function mount(target) {
     const ticketLabel=manualType.selectedOptions[0]?.textContent||'Boleta';
     const methodLabel=manualMethod.selectedOptions[0]?.textContent||raw.method;
     manualPreview.replaceChildren(
-      el('strong','Total a registrar: '+cop.format(q.amount_cop)+' COP'),
+      el('strong',(raw.received_amount_cop?'Importe cotizado: ':'Total a registrar: ')+cop.format(q.amount_cop)+' COP'),
+      ...(raw.received_amount_cop?[el('p','Importe recibido: '+cop.format(Number(raw.received_amount_cop))+' COP')]:[]),
       el('p',eventLabel+' · '+ticketLabel+' · '+raw.quantity+' boleta(s)'),
-      el('p','Precio unitario: '+cop.format(q.unit_price_cop)+' COP'),
+      el('p',(raw.received_amount_cop?'Precio unitario cotizado: ':'Precio unitario: ')+cop.format(q.unit_price_cop)+' COP'),
       el('p','Tarifa: '+(q.source==='stage'?'Etapa '+stageLabels[q.stage_code]:'Precio base')),
       el('p','Válida hasta '+quoteTime.format(new Date(q.expires_at_utc))+' (Bogotá)'),
       el('p','Comprador y destinatario: '+raw.buyer_name+' · '+raw.buyer_email),
       el('p','Medio: '+methodLabel+' · referencia: '+(raw.payment_reference||'no aplica')),
       ...(raw.destination_id?[el('p','Destino: '+manualDestination.selectedOptions[0]?.textContent)]:[]),
-      el('p','Confirma únicamente si el importe coincide con el pago offline verificado.')
+      ...(raw.received_amount_cop?[el('p','Motivo: '+raw.received_reason+' · evidencia: '+raw.received_reference)]:[]),
+      el('p',raw.received_amount_cop
+        ?'Confirma únicamente si verificaste el importe recibido y la evidencia de la diferencia.'
+        :'Confirma únicamente si el importe coincide con el pago offline verificado.')
     );
     setVisible(manualPreview,true);
     manualQuote=q;reviewSnapshot=snapshot;manualReviewed=true;
@@ -300,7 +369,8 @@ export function mount(target) {
     try{
       const data=await transaction(raw);
       if(!active())return;
-      renderManualReceipt({...data,method:data.method||raw.method},!!data.replayed);
+      renderManualReceipt({...data,method:data.method||raw.method},!!data.replayed,
+        raw.received_amount_cop?manualQuote.amount_cop:null);
     }catch(error){
       if(!active())return;
       const reasons={
@@ -313,14 +383,20 @@ export function mount(target) {
         POS_TYPE_UNAVAILABLE:'No se encontró la boleta seleccionada.',
         POS_QUOTE_CHANGED:'La tarifa o el cupo cambiaron, o la cotización venció. Revisa una cotización nueva.',
         POS_QUOTE_REQUIRED:'Se necesita una cotización nueva antes de confirmar.',
-        POS_INVALID_MANUAL_ORDER:'El servidor rechazó los datos. Revisa la referencia, el nombre y el medio de pago.'
+        POS_INVALID_MANUAL_ORDER:'El servidor rechazó los datos. Revisa la referencia, el nombre y el medio de pago.',
+        POS_INVALID_RECEIVED_EVIDENCE:'El servidor rechazó la evidencia del importe recibido. Revisa los tres campos.'
       };
+      if(error.message==='POS_INVALID_RECEIVED_EVIDENCE'&&receivedEnabled.checked){
+        receivedError(receivedAmount,reasons.POS_INVALID_RECEIVED_EVIDENCE);
+        clearManualReview();
+      }
       if(error.status===409||error.status===403)clearManualReview();
       recoveryRequired=!Object.hasOwn(reasons,error.message)||error.message==='POS_IDEMPOTENCY_CONFLICT';
       manualStatus.textContent=reasons[error.message]
         || 'No se pudo verificar el resultado. Consultando el recibo original…';
     }finally{
       fields.forEach((control,index)=>{control.disabled=disabledBefore[index];});
+      if(receivedEnabled.checked&&receivedAmount.hasAttribute('aria-invalid'))receivedAmount.focus();
       manualPending=false;manualLookup.disabled=false;
       if(active()&&!manualSubmitted){
         manualSubmit.disabled=recoveryRequired;
@@ -331,7 +407,7 @@ export function mount(target) {
   manualForm.addEventListener('submit',async e=>{
     e.preventDefault();
     if(!active()||manualSubmitted||manualPending||busy||recoveryRequired||!manualForm.reportValidity())return;
-    if(!validManualReference())return;
+    if(!validManualReference()||!validReceivedEvidence())return;
     const raw=readManualOrder();
     // Changes to a field, even if scripted without an input event, must
     // force a fresh operator review before any paid-order request.
