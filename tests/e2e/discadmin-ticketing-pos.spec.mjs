@@ -291,14 +291,18 @@ for (const width of [390,1440]) {
     await expect(manual).toContainText('Pedido #123 creado');
     await expect(manual).toContainText('emisión de QR en cola');
     expect(calls).toHaveLength(2);
-    expect(calls[1].body).toMatchObject({
+    expect(calls[1].body).toEqual({
       action:'manual_order',event_id:'6',ticket_type_id:'10',quantity:'2',
       buyer_name:'Comprador Ejemplo',buyer_email:'manual@example.test',
-      method:'nequi',payment_reference:'REF-2026-001',confirm:true
+      method:'nequi',payment_reference:'REF-2026-001',confirm:true,
+      idempotency_key:calls[0].body.idempotency_key,quote_token:expect.stringMatching(/^\d{10}\.[a-f0-9]{64}$/)
     });
     expect(calls[1].body.idempotency_key).toBe(calls[0].body.idempotency_key);
     expect(calls[1].body.quote_token).toMatch(/^\d{10}\.[a-f0-9]{64}$/);
     expect(calls[1].body).not.toHaveProperty('amount_cop');
+    for(const key of ['received_amount_cop','received_reason','received_reference']){
+      expect(calls[1].body).not.toHaveProperty(key);
+    }
     expect(calls[1].headers['x-csrf-token']).toBe('a'.repeat(64));
     await expect(form.getByRole('button',{name:'Confirmar y crear pedido'})).toBeDisabled();
     expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
@@ -628,6 +632,15 @@ for(const width of [390,1440]){
     const dest=form.locator('[name="manual_destination_id"]');
     await expect(dest).toBeVisible();await expect(dest).toBeEnabled();
     await dest.focus();await expect(dest).toBeFocused();await dest.selectOption('1');
+    const received=form.getByLabel('Importe recibido distinto al cotizado');
+    await received.check();
+    await form.getByLabel('Importe recibido (COP)',{exact:true}).fill('24000');
+    await form.getByLabel('Motivo de la diferencia').fill('Ajuste verificado');
+    await form.getByLabel('Referencia de evidencia').fill('EVID-2489');
+    await form.getByRole('button',{name:'Revisar pedido manual'}).click();
+    await expect(form).toContainText('Este medio requiere revisión del comprobante');
+    expect(calls).toHaveLength(0);
+    await received.uncheck();
     await capture(page,'after');
     expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await form.getByRole('button',{name:'Revisar pedido manual'}).click();
@@ -751,3 +764,106 @@ test('2317 error de catálogo, reintento y acceso denegado',async({page})=>{
   await expect(section).toContainText('Solo el propietario puede gestionar');
   await expect(section.getByRole('button',{name:'Añadir destino'})).toBeHidden();
 });
+
+
+// #2489: real Caja mount, synthetic payment evidence, no production requests.
+for(const width of [390,1440]){
+  test('2489 importe recibido, negativos y recibo '+width+' px',async({page},testInfo)=>{
+    const baselineSha2489='17949b2627df2bcb2e7456d8dc86e7d1c18802d0';
+    const ref=baselineSha2489+':discadmin/ticketing-pos.js';
+    try{execFileSync('git',['cat-file','-e',ref]);}
+    catch{execFileSync('git',['fetch','--no-tags','--depth=1','origin',baselineSha2489],{timeout:60000});}
+    const dir='artifacts/issue-2017/issue-2489';
+    mkdirSync(dir,{recursive:true});
+    const capture=async(target,phase)=>{
+      const png=await target.screenshot({fullPage:true});
+      expect(png.readUInt32BE(16)).toBe(width);
+      const name='2489-'+phase+'-'+width+'.png';
+      writeFileSync(dir+'/'+name,png);
+      await testInfo.attach(name,{body:png,contentType:'image/png'});
+    };
+    const baseline=await page.context().newPage();
+    await baseline.setViewportSize({width,height:900});
+    await setup(baseline,route=>quoteFixture(route,route.request().postDataJSON()),
+      [],true,'api',finance,execFileSync('git',['show',ref],{encoding:'utf8'}));
+    const before=baseline.locator('[data-pos-manual-form]');
+    await fillManualQuote(before);
+    await before.getByRole('button',{name:'Revisar pedido manual'}).click();
+    await expect(before.locator('[data-pos-manual-preview]')).toContainText('Total a registrar: 50.000 COP');
+    await capture(baseline,'before');
+    await baseline.close();
+
+    await page.setViewportSize({width,height:900});
+    const calls=[];
+    let reject=true;
+    await setup(page,route=>{
+      const body=route.request().postDataJSON();calls.push(body);
+      if(body.action==='manual_quote')return quoteFixture(route,body);
+      if(reject)return route.fulfill({status:400,contentType:'application/json',
+        body:JSON.stringify({ok:false,error:'POS_INVALID_RECEIVED_EVIDENCE'})});
+      return route.fulfill({contentType:'application/json',body:JSON.stringify({
+        ok:true,data:{order_id:2489,sale_id:48,status:'paid',amount_cop:46000,
+          method:'nequi',issuance_queued:true,replayed:false}})});
+    });
+    const form=page.locator('[data-pos-manual-form]');
+    const toggle=form.getByLabel('Importe recibido distinto al cotizado');
+    const amount=form.getByLabel('Importe recibido (COP)',{exact:true});
+    const reason=form.getByLabel('Motivo de la diferencia');
+    const evidence=form.getByLabel('Referencia de evidencia');
+    const review=form.getByRole('button',{name:'Revisar pedido manual'});
+    await fillManualQuote(form);
+    await expect(amount).toBeHidden();await expect(amount).toBeDisabled();
+    await toggle.focus();await toggle.press('Space');
+    await expect(toggle).toBeChecked();
+    await toggle.press('Tab');await expect(amount).toBeFocused();
+    await amount.fill('46001');await reason.fill('no');await evidence.fill('!!');
+    await review.click();
+    expect(calls).toHaveLength(0);
+    await expect(amount).toBeFocused();
+    await expect(amount).toHaveAttribute('aria-invalid','true');
+    await expect(reason).toHaveAttribute('aria-invalid','true');
+    await expect(evidence).toHaveAttribute('aria-invalid','true');
+    await amount.fill('46000');await review.click();
+    expect(calls).toHaveLength(0);await expect(reason).toBeFocused();
+    await reason.fill('Ajuste verificado');await review.click();
+    expect(calls).toHaveLength(0);await expect(evidence).toBeFocused();
+    await evidence.fill('EVID-2489');
+    await toggle.uncheck();
+    await expect(amount).toBeHidden();await expect(amount).toHaveValue('');
+    await review.click();
+    await expect(form.locator('[data-pos-manual-preview]')).toContainText('Total a registrar: 50.000 COP');
+    expect(calls[0]).toEqual({action:'manual_quote',event_id:'6',ticket_type_id:'10',
+      quantity:'2',idempotency_key:expect.stringMatching(/^[a-f0-9]{32}$/)});
+    await expect(form.locator('[data-pos-manual-preview]')).not.toContainText('Importe recibido:');
+    await toggle.check();
+    await expect(form.locator('[data-pos-manual-preview]')).toBeEmpty();
+    await amount.fill('46000');await reason.fill('Ajuste verificado');await evidence.fill('EVID-2489');
+    await review.click();
+    const preview=form.locator('[data-pos-manual-preview]');
+    await expect(preview).toContainText('Importe cotizado: 50.000 COP');
+    await expect(preview).toContainText('Importe recibido: 46.000 COP');
+    await expect(preview).toContainText('EVID-2489');
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await capture(page,'after');
+    const confirm=form.getByRole('button',{name:'Confirmar y crear pedido'});
+    await confirm.click();
+    await expect(amount).toHaveAttribute('aria-invalid','true');
+    await expect(amount).toBeFocused();
+    await expect(amount.locator('..')).toContainText('El servidor rechazó la evidencia');
+    await expect(page.locator('[data-pos-manual-receipt]')).toBeEmpty();
+    expect(calls[2]).toEqual({action:'manual_order',event_id:'6',ticket_type_id:'10',
+      quantity:'2',buyer_name:'Comprador Ejemplo',buyer_email:'manual@example.test',
+      method:'nequi',payment_reference:'REF-2026-001',received_amount_cop:'46000',
+      received_reason:'Ajuste verificado',received_reference:'EVID-2489',
+      idempotency_key:calls[1].idempotency_key,confirm:true,
+      quote_token:expect.stringMatching(/^\d{10}\.[a-f0-9]{64}$/)});
+    reject=false;
+    await review.click();await expect(confirm).toBeEnabled();await confirm.click();
+    await expect(page.locator('[data-pos-manual-receipt]')).toContainText('Cotizado: 50.000 COP · Recibido: 46.000 COP');
+    expect(calls[4].idempotency_key).toBe(calls[2].idempotency_key);
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    writeFileSync(dir+'/manifest-'+width+'.json',JSON.stringify({issue:2489,baseline_sha:baselineSha2489,
+      head_sha:process.env.ISSUE_2017_PR_HEAD_SHA??null,viewport_width:width,synthetic_fixture:true,
+      captures:['2489-before-'+width+'.png','2489-after-'+width+'.png']},null,2));
+  });
+}
