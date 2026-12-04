@@ -259,7 +259,9 @@ test('#2433 al detener la cámara ya no dice que está activa', async ({page}) =
 });
 test('T16 rutas PHP exigen staff door y no exponen finanzas ni compradores', async () => {
   expect(php).toContain('brvtal_admin_require();');
-  expect(php).toContain("brvtalTicketingCan((string)($role->fetchColumn()?:''), 'door')");
+  expect(php).toContain("$staffRole=(string)($role->fetchColumn()?:'');");
+  expect(php).toContain("!brvtalTicketingCan($staffRole, 'door')");
+  expect(php).toContain("$canTest=brvtalTicketingCan($staffRole,'settings');");
   // #2022: the door opens for every canonical selling state, not only 'published'.
   expect(php).toContain("brvtal_public_event_statuses()['active']");
   expect(php).not.toContain("status='published'");
@@ -481,6 +483,7 @@ function attendeeDocument(source, style, enabled) {
   markup = markup.replace("<?= htmlspecialchars($csrf, ENT_QUOTES, 'UTF-8') ?>", 'synthetic-csrf')
     .replace(/<\?php foreach \(\$events as \$event\): \?>[\s\S]*?<\?php endforeach; \?>/,
       '<option value="7">Evento A</option><option value="9">Evento B</option>')
+    .replace(/<\?php if \(\$canTest\): \?>([\s\S]*?)<\?php endif; \?>/, (_, content) => content)
     .replace(/<\?php if \(\$attendeesFixture\): \?>([\s\S]*?)<\?php endif; \?>/, (_, content) => enabled ? content : '');
   expect(markup).not.toContain('<?');
   return '<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'

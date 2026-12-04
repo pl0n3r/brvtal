@@ -139,7 +139,7 @@ catch (InvalidArgumentException) {}
 t15(!brvtalTicketingCan('door','settings') && !brvtalTicketingCan('admin','settings')
     && brvtalTicketingCan('owner','settings')
     && str_contains($api,"\$test && !brvtalTicketingCan(\$role,'settings')")
-    && strpos($api,"'FORBIDDEN'],403")===false
+    && !str_contains($api,"'FORBIDDEN'],403")
     && str_contains($api,"'FORBIDDEN']+\$testMarker,403"),'owner-only HTTP test 403 contract');
 // Fast-CI contract: canonical states and Bogota admission boundaries.
 $tz15=new DateTimeZone('America/Bogota');
@@ -224,7 +224,7 @@ try {
         'unapproved webhooks cannot use ticket');
     $pdo->exec("UPDATE ticket_payment_webhook_events SET signed_status='APPROVED' WHERE id=1");
     $before15=(int)$pdo->query('SELECT COUNT(*) FROM ticket_checkins')->fetchColumn();
-    $early15=(new DateTimeImmutable($openAt15,$tz15))->modify('-1 hour');
+    $early15=new DateTimeImmutable($openAt15,$tz15)->modify('-1 hour');
     t15(brvtalTicketCheckinConsume($pdo,1,7,'scanner-A',$qr1,$early15,null,true)
         ===['ok'=>false,'test'=>true,'reason'=>'test_valid'],'test paid before opening');
     t15(brvtalTicketCheckinConsume($pdo,2,7,'scanner-A',$qr1,$early15,null,true)['reason']==='wrong_event',
