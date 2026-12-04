@@ -61,6 +61,33 @@ test('T16 móvil: solo respuesta exacta del servidor permite ingreso; duplicado,
   await expect(page.locator('#door-qr')).toBeEmpty();
   await expect(page.locator('[data-door-audit]')).not.toContainText('email');
 });
+test('T16 móvil: modo prueba separado y sin recibo persistente', async ({page}) => {
+  await page.setViewportSize({width:390,height:844});
+  const requests=[];
+  const html=fixture.replace('<label for="door-qr">','<label class="door-test-toggle"><input type="checkbox" role="switch" data-door-test> Modo prueba</label><label for="door-qr">');
+  await setup(page,route=>{
+    const body=route.request().postDataJSON();requests.push(body);
+    return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(body.action==='test'
+      ? {ok:false,test:true,reason:'test_valid'}:{ok:true,reason:'accepted'})});
+  },script,undefined,html);
+  const toggle=page.getByRole('switch',{name:'Modo prueba'});
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await page.locator('#door-qr').fill('synthetic-test');
+  await page.getByRole('button',{name:'Probar QR'}).click();
+  await expect(page.locator('[data-door-result]')).toContainText('QR válido en prueba');
+  await expect(page.locator('[data-door-result]')).toHaveAttribute('data-state','test');
+  await expect(page.locator('[data-door-result]')).not.toContainText('ENTRADA VÁLIDA');
+  expect(Object.keys(requests[0]).sort().join(',')).toBe('action,device_id,event_id,qr');
+  expect(requests[0].action).toBe('test');
+  expect(await page.evaluate(()=>sessionStorage.getItem('brvtal-door-attempt'))).toBeNull();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+  await toggle.uncheck();
+  await page.locator('#door-qr').fill('synthetic-real');
+  await page.getByRole('button',{name:'Validar entrada'}).click();
+  await expect(page.locator('[data-door-result]')).toHaveAttribute('data-state','allow');
+  expect(requests[1].action).toBeUndefined();
+});
 test('T16 permiso de cámara denegado: fallback manual y ninguna entrada falsa', async ({page}) => {
   await setup(page,route => route.fulfill({status:409,contentType:'application/json',
     body:JSON.stringify({ok:false,reason:'malformed_qr'})}));

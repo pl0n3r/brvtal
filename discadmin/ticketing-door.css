@@ -32,3 +32,8 @@
 .door [data-attendees-list]{list-style:none;padding:0;margin:0;overflow-wrap:anywhere}
 .door [data-attendees-list] li{border-top:1px solid #424a50;padding:12px 0;line-height:1.5}
 .door [data-attendees-list] strong{display:block;font-variant-numeric:tabular-nums}
+
+.door .door-test-toggle{display:flex;align-items:center;gap:12px;min-height:48px;margin:14px 0 0}
+.door .door-test-toggle input{width:22px;min-height:22px;padding:0;flex:none;accent-color:#8ec5ff}
+.door .door-test-help{margin:4px 0 12px;color:#c6c9cc;line-height:1.45}
+.door [data-state="test"]{background:#182e49;border-color:#8ec5ff;color:#eaf4ff}

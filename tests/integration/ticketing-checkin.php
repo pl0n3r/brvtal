@@ -132,6 +132,15 @@ t15(strpos($api,'brvtalTicketingCan')<strpos($api,'brvtalTicketCheckinReceipt')
     && strpos($api,'brvtal_admin_require_csrf()')<strpos($api,'brvtalTicketCheckinReceipt')
     && strpos($api,'HTTPS_REQUIRED')<strpos($api,'brvtalTicketCheckinReceipt')
     && str_contains($api,'RECEIPT_NOT_FOUND'),'receipt uses live HTTP authorization and neutral absence');
+$test15=['action'=>'test','event_id'=>1,'device_id'=>'door-1','qr'=>'synthetic'];
+t15(brvtalTicketCheckinInput($test15)===$test15,'test parser');
+try {brvtalTicketCheckinInput($test15+['request_id'=>$attempt15]);throw new RuntimeException('test receipt accepted');}
+catch (InvalidArgumentException) {}
+t15(!brvtalTicketingCan('door','settings') && !brvtalTicketingCan('admin','settings')
+    && brvtalTicketingCan('owner','settings')
+    && str_contains($api,"\$test && !brvtalTicketingCan(\$role,'settings')")
+    && strpos($api,"'FORBIDDEN'],403")===false
+    && str_contains($api,"'FORBIDDEN']+\$testMarker,403"),'owner-only HTTP test 403 contract');
 // Fast-CI contract: canonical states and Bogota admission boundaries.
 $tz15=new DateTimeZone('America/Bogota');
 $start15=new DateTimeImmutable('2026-11-28 21:00:00', $tz15);
@@ -214,6 +223,17 @@ try {
     t15($pdo->query("SELECT status FROM ticket_entries WHERE id=1")->fetchColumn()==='issued',
         'unapproved webhooks cannot use ticket');
     $pdo->exec("UPDATE ticket_payment_webhook_events SET signed_status='APPROVED' WHERE id=1");
+    $before15=(int)$pdo->query('SELECT COUNT(*) FROM ticket_checkins')->fetchColumn();
+    $early15=(new DateTimeImmutable($openAt15,$tz15))->modify('-1 hour');
+    t15(brvtalTicketCheckinConsume($pdo,1,7,'scanner-A',$qr1,$early15,null,true)
+        ===['ok'=>false,'test'=>true,'reason'=>'test_valid'],'test paid before opening');
+    t15(brvtalTicketCheckinConsume($pdo,2,7,'scanner-A',$qr1,$early15,null,true)['reason']==='wrong_event',
+        'test does not bypass event identity');
+    t15(brvtalTicketCheckinConsume($pdo,1,7,'scanner-A','bad',$early15,null,true)['reason']==='malformed_qr',
+        'test malformed');
+    t15((int)$pdo->query('SELECT COUNT(*) FROM ticket_checkins')->fetchColumn()===$before15
+        && $pdo->query('SELECT status FROM ticket_entries WHERE id=1')->fetchColumn()==='issued',
+        'test does not consume or audit');
     brvtalTicketCheckinAuditRateLimited($pdo,1,7,'scanner-A');
     $limited=$pdo->query("SELECT outcome,reason_code,device_id,entry_id FROM ticket_checkins
         WHERE reason_code='rate_limited'")->fetch(PDO::FETCH_ASSOC);
@@ -518,6 +538,31 @@ try {
     t15(brvtalTicketCheckinConsume($pdo,1,7,'pos-reader',$qr)['reason']==='payment_unverified',
         'direct receipt provenance required');
     echo "T15 #2098 POS direct/manual financial proof and negative cases passed.\n";
+    // Isolated courtesy evidence, with no provider, email or production data.
+    $pdo->exec('CREATE TABLE ticket_courtesy_invites (id BIGINT UNSIGNED PRIMARY KEY,entry_id BIGINT UNSIGNED,
+        event_id INT UNSIGNED,ticket_type_id INT UNSIGNED,order_id BIGINT UNSIGNED,status VARCHAR(20),origin VARCHAR(20)) ENGINE=InnoDB');
+    $pdo->exec('CREATE TABLE ticket_inventory_holds (order_id BIGINT UNSIGNED,event_id INT UNSIGNED,
+        ticket_type_id INT UNSIGNED,kind VARCHAR(20),status VARCHAR(20)) ENGINE=InnoDB');
+    $pdo->exec("INSERT INTO ticket_orders(id,event_id,status,total_cop) VALUES (300,1,'draft',0)");
+    $pdo->exec('INSERT INTO ticket_order_items(id,order_id,event_id,ticket_type_id) VALUES (300,300,1,11)');
+    [, $courtesyQr15]=t15Entry($pdo,300,1,1,300);
+    $pdo->exec("INSERT INTO ticket_courtesy_invites VALUES (300,300,1,11,300,'issued','courtesy')");
+    $pdo->exec("INSERT INTO ticket_inventory_holds VALUES (300,1,11,'courtesy','consumed')");
+    $before15=(int)$pdo->query('SELECT COUNT(*) FROM ticket_checkins')->fetchColumn();
+    t15(brvtalTicketCheckinConsume($pdo,1,7,'scanner-A',$courtesyQr15,$early15,null,true)
+        ===['ok'=>false,'test'=>true,'reason'=>'test_valid'],'test courtesy before opening');
+    t15($pdo->query('SELECT status FROM ticket_courtesy_invites WHERE id=300')->fetchColumn()==='issued'
+        && $pdo->query('SELECT status FROM ticket_entries WHERE id=300')->fetchColumn()==='issued'
+        && (int)$pdo->query('SELECT COUNT(*) FROM ticket_checkins')->fetchColumn()===$before15,
+        'test courtesy and audit unchanged');
+    $pdo->exec("UPDATE events SET status='cancelled' WHERE id=1");
+    t15(brvtalTicketCheckinConsume($pdo,1,7,'scanner-A',$courtesyQr15,$early15,null,true)['reason']==='event_closed',
+        'cancelled stays denied in test');
+    $pdo->exec("UPDATE events SET status='published' WHERE id=1");
+    t15(brvtalTicketCheckinConsume($pdo,1,7,'scanner-A',$courtesyQr15)['ok'],'real courtesy still consumes');
+    t15($pdo->query('SELECT status FROM ticket_courtesy_invites WHERE id=300')->fetchColumn()==='used',
+        'real courtesy consumption');
+    $pdo->exec('DROP TABLE ticket_courtesy_invites,ticket_inventory_holds');
     if (getenv('BRVTAL_REAL_STACK_FORCE')==='1') {
         $pdo->exec("ALTER TABLE admins ADD is_active TINYINT NOT NULL DEFAULT 1,
             ADD credential_epoch INT NOT NULL DEFAULT 1, ADD staff_role VARCHAR(20) NOT NULL DEFAULT 'door'");

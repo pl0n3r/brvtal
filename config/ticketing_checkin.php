@@ -10,7 +10,8 @@ function brvtalTicketCheckinInput(array $body): array
 {
     $keys=array_keys($body); sort($keys);
     $receipt=$keys===['action','device_id','event_id','request_id'] && $body['action']==='receipt';
-    $scan=$keys===['device_id','event_id','qr'] || $keys===['device_id','event_id','qr','request_id'];
+    $test=$keys===['action','device_id','event_id','qr'] && $body['action']==='test';
+    $scan=$test || $keys===['device_id','event_id','qr'] || $keys===['device_id','event_id','qr','request_id'];
     if ((!$receipt && !$scan)
         || !is_int($body['event_id']) || $body['event_id'] < 1
         || !is_string($body['device_id'])
@@ -125,7 +126,7 @@ function brvtalTicketCheckinQr(string $qr): ?array
  * admission inclusively and the buyer QR retrieval cutoff (+1 calendar day)
  * closes it exclusively. Manual lifecycle closure is always authoritative.
  */
-function brvtalTicketCheckinEventEligible(array $event, ?DateTimeImmutable $now = null): bool
+function brvtalTicketCheckinEventEligible(array $event, ?DateTimeImmutable $now = null, bool $test = false): bool
 {
     $status = strtolower(trim((string)($event['status'] ?? '')));
     if (!in_array($status, brvtal_public_event_statuses()['active'], true)) {
@@ -149,7 +150,7 @@ function brvtalTicketCheckinEventEligible(array $event, ?DateTimeImmutable $now 
         $event['published_at'] = $publication->format(DATE_ATOM);
     }
     return brvtal_public_event_is_visible($event, $clock)
-        && $clock >= $start && $clock < $start->modify('+1 day');
+        && ($test || ($clock >= $start && $clock < $start->modify('+1 day')));
 }
 
 /**
@@ -212,7 +213,8 @@ function brvtalTicketCheckinPaid(PDO $pdo, array $entry, int $eventId): bool
 /**
  * Each valid event's request is audited (including rejected/replayed/malformed).
  * One InnoDB row lock, conditional update and audit row share a transaction.
- * @return array{ok:bool,reason:string}
+ * The owner-only HTTP test action bypasses just the door window and never writes.
+ * @return array{ok:bool,reason:string,test?:bool}
  */
 function brvtalTicketCheckinConsume(
     PDO $pdo,
@@ -221,10 +223,12 @@ function brvtalTicketCheckinConsume(
     string $device,
     string $qr,
     ?DateTimeImmutable $now = null,
-    ?string $requestId = null
+    ?string $requestId = null,
+    bool $test = false
 ): array
 {
     if ($eventId<1||$operator<1||preg_match('/^[A-Za-z0-9._:-]{1,96}$/D', $device)!==1
+        || ($test && $requestId!==null)
         || ($requestId!==null && !brvtalTicketCheckinRequestId($requestId))) {
         throw new InvalidArgumentException('CHECKIN_INVALID_INPUT');
     }
@@ -252,7 +256,7 @@ function brvtalTicketCheckinConsume(
                 }
             }
             // Event mutex precedes incident decision and every entry/order lock.
-            $eligible=brvtalTicketCheckinEventEligible($eventRow, $now);
+            $eligible=brvtalTicketCheckinEventEligible($eventRow, $now, $test);
             $incident=$eligible
                 ? brvtal_ticket_event_incident_policy($pdo, $eventId) : ['state'=>'blocked'];
             $reason=(!$eligible || $incident['state']!=='allowed')
@@ -297,6 +301,8 @@ function brvtalTicketCheckinConsume(
                             }
                             if (!$paidValid && !$courtesyValid) {
                                 $reason='payment_unverified';
+                            } elseif ($test) {
+                                $reason='test_valid';
                             } else {
                                 $up=$pdo->prepare("UPDATE ticket_entries
                                     SET status='used',used_at_utc=UTC_TIMESTAMP(6)
@@ -315,6 +321,11 @@ function brvtalTicketCheckinConsume(
                         }
                     }
                 }
+            }
+            // Test attempts share the credential and incident checks, never admission or audit.
+            if ($test) {
+                $pdo->rollBack();
+                return ['ok'=>false,'test'=>true,'reason'=>$reason];
             }
             $accepted=$reason==='accepted';
             $audit=$pdo->prepare('INSERT INTO ticket_checkins

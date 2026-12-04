@@ -12,7 +12,9 @@ try {
     $operator=(int)($_SESSION['admin_id']??0);
     $role=$pdo->prepare('SELECT staff_role FROM admins WHERE id=? AND is_active=1 LIMIT 1');
     $role->execute([$operator]);
-    if (!brvtalTicketingCan((string)($role->fetchColumn()?:''), 'door')) {
+    $staffRole=(string)($role->fetchColumn()?:'');
+    $canTest=brvtalTicketingCan($staffRole,'settings');
+    if (!brvtalTicketingCan($staffRole, 'door')) {
         http_response_code(403);
         exit('Acceso no autorizado.');
     }
@@ -96,6 +98,10 @@ $csrf=brvtal_admin_csrf_token();
 <option value="<?= (int)$event['id'] ?>" data-door-opens="<?= htmlspecialchars($event['opens'], ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars((string)$event['title'], ENT_QUOTES, 'UTF-8') ?></option>
 <?php endforeach; ?></select>
 <p data-door-window hidden></p>
+<?php if ($canTest): ?>
+<label class="door-test-toggle"><input type="checkbox" role="switch" data-door-test autocomplete="off"> Modo prueba</label>
+<p class="door-test-help">Comprueba el QR sin registrar ingreso ni consumir la boleta, aunque la puerta esté fuera de horario.</p>
+<?php endif; ?>
 <label for="door-qr">Código QR de entrada</label>
 <input id="door-qr" name="qr" maxlength="256" autocomplete="off" autocapitalize="off"
  spellcheck="false" placeholder="Escanea o pega el código" required>
