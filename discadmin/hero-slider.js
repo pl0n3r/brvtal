@@ -1151,7 +1151,7 @@
     window.addEventListener('beforeunload', handleBeforeUnload);
     const observer=new MutationObserver(()=>ensureNav());observer.observe(document.documentElement,{childList:true,subtree:true});
     originalGo=window.go;
-    window.go=async function(section){
+    window.go=async function(section,...args){
       const iaOwnsGuard = window.BRVTALAdminIA?.guardsUnsavedChanges === true;
       if (!iaOwnsGuard && !requestNavigation(section)) return false;
 
@@ -1166,7 +1166,7 @@
 
       loadRevision+=1;
       try {
-        const result=await originalGo(section);
+        const result=await originalGo.call(this,section,...args);
         if(!iaOwnsGuard) commitNavigation(section);
         ensureNav();
         return result;
