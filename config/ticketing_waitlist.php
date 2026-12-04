@@ -388,6 +388,75 @@ function brvtal_waitlist_redeem_into_hold(
     return brvtal_ticket_inventory_hold($db, $orderId, $typeId, 1, 'paid', 600, $clock);
 }
 
+/**
+ * Read-only rotation plan for one queue, under the caller's Event transaction.
+ * Waiting order is effective priority then immutable id; expired eligible
+ * offers receive proposed tail priorities in that same order. The caller
+ * must retain the mutex through any future transition; this helper never
+ * changes an entry, records an attempt, reserves capacity or sends a message.
+ *
+ * @return array{waiting_entry_ids: list<int>, return_priorities: list<array{entry_id:int,priority_at_utc:string}>}
+ */
+function brvtal_waitlist_rotation_read(
+    PDO $db, int $eventId, int $typeId, ?DateTimeImmutable $now = null
+): array {
+    if (!brvtal_waitlist_offers_enabled()) throw new DomainException('WAITLIST_OFFERS_DISABLED');
+    if ($eventId < 1 || $typeId < 1) throw new InvalidArgumentException('WAITLIST_INVALID_OFFER');
+    if (!$db->inTransaction()) throw new LogicException('WAITLIST_ROTATION_TRANSACTION_REQUIRED');
+    brvtal_waitlist_assert_test_storage($db);
+
+    // Same Event-first mutex as T05 and offer/redeem; do not use a stale
+    // consistent snapshot if the caller started its transaction earlier.
+    $lock = $db->prepare('SELECT id FROM events WHERE id=? FOR UPDATE');
+    $lock->execute([$eventId]);
+    if (!$lock->fetchColumn()) throw new DomainException('WAITLIST_EVENT_CLOSED');
+    $lock = $db->prepare('SELECT id FROM event_ticket_types WHERE id=? AND event_id=? FOR UPDATE');
+    $lock->execute([$typeId,$eventId]);
+    if (!$lock->fetchColumn()) throw new DomainException('WAITLIST_TYPE_CLOSED');
+
+    // Both additive tables must exist before a future rotation can be planned.
+    // Probe the attempt schema without reading or writing any attempt data.
+    $db->query('SELECT entry_id,attempt_no FROM ticket_waitlist_offer_attempts LIMIT 0');
+    $q = $db->prepare("SELECT w.id,w.status,w.offer_expires_at_utc,
+        COALESCE(p.priority_at_utc,w.created_at_utc) AS effective_at_utc,
+        (w.consent_version='waitlist-v1' AND b.status='active'
+            AND b.email_verified_at IS NOT NULL) AS eligible
+        FROM ticket_waitlist_entries w
+        LEFT JOIN ticket_waitlist_return_priorities p ON p.entry_id=w.id
+        JOIN ticket_buyers b ON b.id=w.buyer_id
+        WHERE w.event_id=? AND w.ticket_type_id=? AND w.status IN ('waiting','offered')
+        ORDER BY effective_at_utc,w.id FOR UPDATE");
+    $q->execute([$eventId,$typeId]);
+    $clock = brvtal_waitlist_clock($now);
+    $utc = $clock->format('Y-m-d H:i:s.u');
+    $waiting = []; $expired = []; $max = null;
+    while ($row = $q->fetch(PDO::FETCH_ASSOC)) {
+        // The last active entry is the maximum even if currently ineligible.
+        $max = (string)$row['effective_at_utc'];
+        if (!(bool)$row['eligible']) continue;
+        if ($row['status'] === 'waiting') $waiting[] = (int)$row['id'];
+        elseif ((string)$row['offer_expires_at_utc'] <= $utc) $expired[] = (int)$row['id'];
+    }
+    $q->closeCursor();
+    $returns = [];
+    if ($expired && $max !== null) {
+        $tail = $clock;
+        if ($max >= $utc) {
+            $tail = new DateTimeImmutable($max,new DateTimeZone('UTC'));
+            $tail = $tail->modify('+1 microsecond');
+        }
+        foreach ($expired as $id) {
+            $priority = $tail->format('Y-m-d H:i:s.u');
+            if (strlen($priority) !== 26 || $priority < $utc || $priority <= $max) {
+                throw new DomainException('WAITLIST_ROTATION_PRIORITY_OVERFLOW');
+            }
+            $returns[] = ['entry_id'=>$id,'priority_at_utc'=>$priority];
+            $tail = $tail->modify('+1 microsecond');
+        }
+    }
+    return ['waiting_entry_ids'=>$waiting,'return_priorities'=>$returns];
+}
+
 /** One private invitation at a time, serialized by T05 Event row lock. */
 function brvtal_waitlist_offer(PDO $db, int $eventId, int $typeId, ?DateTimeImmutable $now = null): ?array
 {
