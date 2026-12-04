@@ -64,14 +64,28 @@ try {
     }
     $method = $_SERVER['REQUEST_METHOD'] ?? '';
     if ($method === 'GET') {
-        // A preview, prefetch or link scanner never withdraws consent.
+        // Both representations are neutral, even for link scanners.
+        header('Vary: Accept');
+        require_once __DIR__ . '/../../config/recovery_unsubscribe_view.php';
+        if (brvtalRecoveryUnsubscribeWantsHtml((string)($_SERVER['HTTP_ACCEPT'] ?? ''))) {
+            brvtalRecoveryUnsubscribeView();
+            exit;
+        }
         $respond(200, 'confirmation_required');
     }
     if ($method !== 'POST') {
         header('Allow: GET, POST');
         $respond(405, 'invalid_request');
     }
-    if (($_SERVER['HTTP_ORIGIN'] ?? '') !== 'https://www.brvtal.com.co') {
+    // The fixture runner supplies its exact bound origin out of band; never
+    // derive authority from Host, forwarded headers or the request Origin.
+    $loopback = (string)getenv('BRVTAL_RECOVERY_CONSENT_FIXTURE_ORIGIN');
+    $port = (string)($_SERVER['SERVER_PORT'] ?? '');
+    $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+    $local = preg_match('/^[1-9][0-9]{0,4}$/D', $port) === 1
+        && (int)$port <= 65535 && $loopback === 'http://127.0.0.1:' . $port
+        && $origin === $loopback;
+    if ($origin !== 'https://www.brvtal.com.co' && !$local) {
         $respond(403, 'invalid_request');
     }
     if (!preg_match('/^application\/json(?:[ \t]*;[ \t]*charset=utf-8)?$/iD', (string)($_SERVER['CONTENT_TYPE'] ?? ''))) {
