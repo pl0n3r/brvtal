@@ -272,7 +272,7 @@ function brvtalPosRun(PDO $db, int $actor, string $role, array $raw, ?string $qu
  */
 function brvtalPosShiftStatus(PDO $db, int $actor, int $event): array
 {
-    $q=$db->prepare("SELECT sh.id,sh.status,
+    $q=$db->prepare("SELECT sh.id,sh.status,sh.opened_at_utc,sh.opening_cash_cop,
         EXISTS(SELECT 1 FROM ticket_pos_sales p
             LEFT JOIN ticket_orders o ON o.id=p.order_id AND o.event_id=p.event_id
             WHERE p.shift_id=sh.id AND p.operator_admin_id=sh.operator_admin_id
@@ -284,40 +284,58 @@ function brvtalPosShiftStatus(PDO $db, int $actor, int $event): array
             WHERE p.shift_id=sh.id AND
               (p.operator_admin_id<>sh.operator_admin_id OR p.event_id<>sh.event_id
                OR (p.status='paid' AND (o.id IS NULL OR
-                    o.checkout_key_hash<>SHA2(CONCAT('pos:',p.id),256))))) AS ambiguous,
+                    NOT (o.checkout_key_hash <=> SHA2(CONCAT('pos:',p.id),256)))))) AS ambiguous,
         (SELECT COUNT(*) FROM ticket_pos_shifts h
             WHERE h.operator_admin_id=sh.operator_admin_id AND h.status='open') AS open_count,
-        s.id AS sale_id,s.ticket_type_id,s.quantity,s.amount_cop,
+        s.id AS sale_id,s.ticket_type_id,s.quantity,s.amount_cop,s.status AS sale_status,
+        s.method,s.order_id,s.completed_at_utc,
         s.expires_at_utc>UTC_TIMESTAMP(6) AS pending
-        FROM (SELECT h.id,h.status,h.operator_admin_id,h.event_id
+        FROM (SELECT h.id,h.status,h.operator_admin_id,h.event_id,h.opened_at_utc,h.opening_cash_cop
               FROM ticket_pos_shifts h JOIN admins a ON a.id=h.operator_admin_id AND a.is_active=1
               WHERE h.operator_admin_id=? AND h.event_id=?
               ORDER BY (h.status='open') DESC,h.id DESC LIMIT 1) sh
         LEFT JOIN ticket_pos_sales s ON sh.status='open' AND s.shift_id=sh.id
           AND s.event_id=sh.event_id AND s.operator_admin_id=sh.operator_admin_id
-          AND s.status='prepared'
-        ORDER BY s.id LIMIT 101");
+          AND s.status IN ('prepared','paid')
+        ORDER BY s.id LIMIT 1001");
     $q->execute([$actor,$event]);
     $rows=$q->fetchAll(PDO::FETCH_ASSOC);
     if (!$rows) {
         return ['state'=>'not_found'];
     }
     $shift=$rows[0];
-    if (count($rows)>100 || (bool)$shift['ambiguous'] || (int)$shift['open_count']>1
+    if (count($rows)>1000 || (bool)$shift['ambiguous'] || (int)$shift['open_count']>1
         || ($shift['status']==='closed' && !(bool)$shift['physical'])) {
         return ['state'=>'unverifiable'];
     }
     $preparations=[];
+    $receipts=[];
     foreach ($rows as $row) {
         if ($row['sale_id']===null) {
             continue;
         }
-        $preparations[]=['sale_id'=>(int)$row['sale_id'],
+        $sale=['sale_id'=>(int)$row['sale_id'],
             'ticket_type_id'=>(int)$row['ticket_type_id'],'quantity'=>(int)$row['quantity'],
-            'amount_cop'=>(int)$row['amount_cop'],'state'=>(bool)$row['pending']?'pending':'expired'];
+            'amount_cop'=>(int)$row['amount_cop']];
+        if ($row['sale_status']==='paid') {
+            $receipts[]=$sale+['receipt'=>'POS-'.$sale['sale_id'],
+                'order_id'=>(int)$row['order_id'],'method'=>$row['method'],
+                'completed_at_utc'=>$row['completed_at_utc']];
+        } else {
+            $preparations[]=$sale+['state'=>(bool)$row['pending']?'pending':'expired'];
+        }
     }
-    return ['state'=>$shift['status'],'shift_id'=>(int)$shift['id'],
+    // Do not return a partial snapshot as an authoritative drawer.
+    if (count($preparations)>100) {
+        return ['state'=>'unverifiable'];
+    }
+    $result=['state'=>$shift['status'],'shift_id'=>(int)$shift['id'],
         'event_id'=>$event,'preparations'=>$preparations];
+    if ($shift['status']==='open') {
+        $result+=['opened_at_utc'=>$shift['opened_at_utc'],
+            'opening_cash_cop'=>(int)$shift['opening_cash_cop'],'receipts'=>$receipts];
+    }
+    return $result;
 }
 function brvtalPosShift(PDO $db,int $actor,int $id,bool $open=true): array {
     $q=$db->prepare('SELECT * FROM ticket_pos_shifts WHERE id=? AND operator_admin_id=? FOR UPDATE');

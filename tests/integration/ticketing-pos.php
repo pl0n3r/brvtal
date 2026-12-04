@@ -336,7 +336,11 @@ $read=static fn(int $actor=1,?array $input=null)=>brvtalPosRun($db,$actor,'admin
 posAssert($read()===['state'=>'not_found'],'no shift before opening');
 posDenies(static fn()=>brvtalPosRun($db,1,'door',$statusRead),'FORBIDDEN');
 $shift=brvtalPosRun($db,1,'admin',$open);
-$openState=['state'=>'open','shift_id'=>$shift['shift_id'],'event_id'=>6,'preparations'=>[]];
+$openedAt=$db->query('SELECT opened_at_utc FROM ticket_pos_shifts WHERE id='.(int)$shift['shift_id'])->fetchColumn();
+$openState=['state'=>'open','shift_id'=>$shift['shift_id'],'event_id'=>6,'preparations'=>[],
+    'opened_at_utc'=>$openedAt,'opening_cash_cop'=>50000,'receipts'=>[]];
+posAssert(is_string($openedAt)&&preg_match('/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}$/D',$openedAt)===1,
+    'opening timestamp is persisted UTC DATETIME(6)');
 posAssert($read()===$openState,'own durable open shift');
 posAssert($read(2)===['state'=>'not_found'],'other operator cannot see shift');
 posAssert($read(1,['action'=>'shift_status','event_id'=>'7'])===['state'=>'not_found'],'other event isolated');
@@ -407,6 +411,20 @@ $again=brvtalTicketCheckinConsume($db,6,2,'synthetic-reader',$paid['tickets'][0]
 posAssert(!$again['ok']&&$again['reason']==='already_used','door never double enters');
 $second=brvtalPosRun($db,1,'admin',array_replace($req,
     ['idempotency_key'=>str_repeat('b',32)]));
+$mixedState=$openState;
+$mixedState['preparations'][]=['sale_id'=>$second['sale_id'],'ticket_type_id'=>10,
+    'quantity'=>1,'amount_cop'=>25000,'state'=>'pending'];
+$completed=$db->prepare('SELECT completed_at_utc FROM ticket_pos_sales WHERE id=?');
+$completed->execute([$paid['sale_id']]);
+$mixedState['receipts'][]=['sale_id'=>$paid['sale_id'],'ticket_type_id'=>10,
+    'quantity'=>1,'amount_cop'=>25000,'receipt'=>$paid['receipt'],'order_id'=>$paid['order_id'],
+    'method'=>'cash','completed_at_utc'=>$completed->fetchColumn()];
+$beforeMixed=$snapshotRead();
+posAssert($read()===$mixedState,'open drawer exposes only own minimal paid receipt and pending preparation');
+posAssert($read(2)===['state'=>'not_found'],'other operator cannot read receipts');
+posDenies(static fn()=>brvtalPosRun($db,1,'door',$statusRead),'FORBIDDEN');
+posIntentHttp(['host'=>$host,'port'=>$port,'name'=>$name,'user'=>$user,'pass'=>$pass],$statusRead,$mixedState);
+posAssert($snapshotRead()===$beforeMixed,'mixed snapshot and HTTP checks are read-only');
 $cancel=brvtalPosRun($db,1,'admin',['action'=>'cancel','sale_id'=>(string)$second['sale_id'],
     'confirmation_token'=>$second['confirmation_token']]);
 posAssert($cancel['status']==='cancelled','cancel preparation');
