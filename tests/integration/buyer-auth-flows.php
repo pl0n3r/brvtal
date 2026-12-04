@@ -106,6 +106,7 @@ function buyerAuthMissingMailKeyHttpCheck(
         $environment['BRVTAL_TICKET_MAIL_MODE'] = 'disabled';
         $environment['BRVTAL_RECOVERY_PREFERENCES_FIXTURE'] = $resetScenario !== null ? '1' : '0';
         $environment['BRVTAL_RECOVERY_CONSENT_FIXTURE'] = $resetScenario !== null ? '1' : '0';
+        $environment['BRVTAL_RECOVERY_CONSENT_FIXTURE_ORIGIN'] = 'http://127.0.0.1:' . $listenPort;
         // This fixture intentionally rewrites its temporary config to test missing material.
         $command = [PHP_BINARY, '-d', 'opcache.enable=0', '-d', 'opcache.enable_cli=0',
             '-d', 'auto_prepend_file=' . $prependPath,
@@ -140,6 +141,7 @@ function buyerAuthMissingMailKeyHttpCheck(
             return [
                 'status' => (int) ($matches[1] ?? 0),
                 'json' => is_string($response) ? json_decode($response, true) : null,
+                'body' => is_string($response) ? $response : '',
                 'headers' => $receivedHeaders,
             ];
         };
@@ -379,11 +381,24 @@ function buyerAuthMissingMailKeyHttpCheck(
             $beforeUnsubscribe=$snapshot();
             $assertResponse($send($unsubscribePath),200,'confirmation_required');
             $assertResponse($send($unsubscribePath,'GET',null,['Purpose: prefetch','Sec-Purpose: prefetch']),200,'confirmation_required');
+            $assertResponse($send($unsubscribePath,'GET',null,['Accept: text/html;q=0, application/json']),200,'confirmation_required');
+            foreach ([['Accept: text/html'],['Accept: text/html','Purpose: prefetch']] as $headers) {
+                $html = $send($unsubscribePath,'GET',null,$headers);
+                $meta = strtolower(implode("\n",$html['headers']));
+                buyerAuthAssert($html['status']===200 && str_contains($meta,'content-type: text/html')
+                    && str_contains($meta,'vary: accept') && str_contains($meta,"frame-ancestors 'none'")
+                    && str_contains($meta,"connect-src 'self'") && str_contains($meta,"script-src 'nonce-")
+                    && str_contains($meta,'referrer-policy: no-referrer') && str_contains($meta,'no-store')
+                    && !str_contains($meta,'set-cookie:') && !str_contains($meta,'access-control-allow-origin:')
+                    && str_contains($html['body'],'Confirmar baja') && !str_contains($html['body'],$token),
+                    'neutral HTML negotiation and security headers');
+            }
             $assertResponse($send($unsubscribePath.'?preview=1'),422,'invalid_request');
             $assertResponse($send($unsubscribePath,'GET',null,['Authorization: Bearer synthetic-invalid']),422,'invalid_request');
             $assertResponse($send($unsubscribePath,'PUT',$payload,$origin),405,'invalid_request');
             $assertResponse($send($unsubscribePath,'OPTIONS',null,$origin),405,'invalid_request');
-            foreach ([[],['Origin: null'],['Origin: https://www.brvtal.com.co.evil.test']] as $badOrigin) {
+            foreach ([[],['Origin: null'],['Origin: https://www.brvtal.com.co.evil.test'],
+                ['Origin: http://127.0.0.1:1'],['Origin: http://localhost:'.$listenPort]] as $badOrigin) {
                 $assertResponse($send($unsubscribePath,'POST',$payload,$badOrigin),403,'invalid_request');
             }
             $assertResponse($send($unsubscribePath,'POST',$payload,array_merge($origin,['Content-Type: text/plain'])),415,'invalid_request');
@@ -419,7 +434,25 @@ function buyerAuthMissingMailKeyHttpCheck(
                     'restore disposable configuration');
             }
             buyerAuthAssert($snapshot()===$beforeUnsubscribe,'prefetch and rejected requests leave ledger, projection and sessions intact');
-            $assertResponse($send($unsubscribePath,'POST',$payload,$origin),200,'revoked');
+            // Run browser against the very same guarded HTTP fixture and ledger.
+            $captureDir = getenv('BRVTAL_UNSUB_CAPTURE_DIR');
+            if (is_string($captureDir) && $captureDir !== '') {
+                $baseline = (string)getenv('BRVTAL_UNSUB_BASE_DIR');
+                buyerAuthAssert(is_dir($captureDir) && is_dir($baseline), 'verified visual fixture directories');
+                buyerAuthAssert(copy($baseline.'/api/ticketing/recovery-unsubscribe.php',
+                    $root.'/api/ticketing/recovery-unsubscribe-baseline.php'), 'isolated baseline source');
+                $browser = proc_open(['node','node_modules/@playwright/test/cli.js','test',
+                    'tests/e2e/recovery-unsubscribe.spec.mjs','--project=chromium','--workers=1','--retries=0'],
+                    [0=>['pipe','r'],1=>['file','/dev/null','w'],2=>['file','/dev/null','w']],
+                    $browserPipes,$sourceRoot,array_merge((array)getenv(),[
+                        'BRVTAL_UNSUB_BROWSER_URL'=>$url,'BRVTAL_UNSUB_BROWSER_TOKEN'=>$token]));
+                buyerAuthAssert(is_resource($browser),'start isolated browser');
+                fclose($browserPipes[0]);
+                buyerAuthAssert(proc_close($browser)===0,'real HTTP browser confirmation');
+                buyerAuthAssert($snapshot()!==$beforeUnsubscribe,'browser explicit confirmation mutates ledger');
+                echo "BR2457_BROWSER_PASS: actual HTTP, two widths and keyboard\n";
+            }
+            $assertResponse($send($unsubscribePath,'POST',$payload,['Origin: '.$url]),200,'revoked');
             $afterUnsubscribe=$snapshot();
             $withdrawnAt=$db->query("SELECT revoked_at_utc FROM ticket_recovery_consent_grants WHERE id=$newGeneration")->fetchColumn();
             buyerAuthAssert($withdrawnAt!==null && $withdrawnAt!==false

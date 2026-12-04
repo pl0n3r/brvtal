@@ -1,0 +1,80 @@
+name: BRVTAL 2457 unsubscribe evidence
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - 'api/ticketing/recovery-unsubscribe.php'
+      - 'config/recovery_unsubscribe_view.php'
+      - 'tests/integration/buyer-auth-flows.php'
+      - 'tests/e2e/recovery-unsubscribe.spec.mjs'
+      - '.github/workflows/recovery-unsubscribe-visual.yml'
+permissions:
+  contents: read
+jobs:
+  unsubscribe-visual:
+    if: github.repository == 'pl0n3r/brvtal' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    services:
+      mariadb:
+        image: ghcr.io/mariadb/mariadb:11.4.13-noble@sha256:3cff57293253c640483e8a19ce506cf68bf8e4529385e64aeec700c02038e7ed
+        env:
+          MARIADB_ROOT_PASSWORD: brvtal_root
+          MARIADB_DATABASE: brvtal_test_ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=3s --health-retries=15
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BRVTAL_INTEGRATION_TESTS: '1'
+      BRVTAL_TEST_DB_HOST: 127.0.0.1
+      BRVTAL_TEST_DB_PORT: '3306'
+      BRVTAL_TEST_DB_NAME: brvtal_test_ci
+      BRVTAL_TEST_DB_USER: root
+      BRVTAL_TEST_DB_PASS: brvtal_root
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        with:
+          php-version: '8.5'
+          extensions: pdo_mysql, openssl, mbstring, curl
+          coverage: none
+      - name: Verify exact sources and exercise synthetic browser
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git -C ../baseline rev-parse HEAD)" = "$BASE_SHA"
+          npm install --ignore-scripts --no-audit --no-fund --package-lock=false
+          npx --no-install playwright install --with-deps chromium
+          export BRVTAL_UNSUB_BASE_DIR="$GITHUB_WORKSPACE/baseline"
+          export BRVTAL_UNSUB_CAPTURE_DIR="$RUNNER_TEMP/unsubscribe-evidence"
+          mkdir -m 700 "$BRVTAL_UNSUB_CAPTURE_DIR"
+          php tests/integration/buyer-auth-flows.php | tee "$RUNNER_TEMP/unsubscribe.log"
+          grep -Fq 'BR2457_BROWSER_PASS:' "$RUNNER_TEMP/unsubscribe.log"
+          cd "$BRVTAL_UNSUB_CAPTURE_DIR"
+          for width in 390 1440; do
+            test -s "before-$width.png" && test -s "after-$width.png"
+            ! cmp -s "before-$width.png" "after-$width.png"
+          done
+          printf 'base=%s\nhead=%s\n' "$BASE_SHA" "$HEAD_SHA" > sources.txt
+          sha256sum ./*.png >> sources.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unsubscribe-2457-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/unsubscribe-evidence/
+          if-no-files-found: error
+          retention-days: 14
