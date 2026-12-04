@@ -279,12 +279,15 @@ export function mount(target) {
     const amount=receivedAmount.value;
     const reason=receivedReason.value;
     const bytes=value=>new TextEncoder().encode(value).length;
+    let amountError='';
+    if(receiptConfig?.enabled===true&&manualMethod.value!=='cash'){
+      amountError='Este medio requiere revisión del comprobante para registrar una diferencia.';
+    }else if(!/^[1-9]\d{0,9}$/.test(amount)||Number(amount)>1000000000
+        ||Number(amount)%Number(manualQty.value)!==0){
+      amountError='Ingresa un importe entero positivo, divisible por la cantidad de boletas.';
+    }
     const issues=[
-      [receivedAmount,receiptConfig?.enabled===true&&manualMethod.value!=='cash'
-        ?'Este medio requiere revisión del comprobante para registrar una diferencia.'
-        :!/^[1-9][0-9]{0,9}$/.test(amount)||Number(amount)>1000000000
-          ||Number(amount)%Number(manualQty.value)!==0
-          ?'Ingresa un importe entero positivo, divisible por la cantidad de boletas.':''],
+      [receivedAmount,amountError],
       [receivedReason,bytes(reason.trim())<3||bytes(reason)>80||/[\x00-\x1f\x7f|]/.test(reason)
         ?'Ingresa un motivo de 3 a 80 bytes sin separadores ni caracteres de control.':''],
       [receivedReference,!/^[A-Za-z0-9][A-Za-z0-9 ._/-]{3,63}$/.test(receivedReference.value)
@@ -352,6 +355,12 @@ export function mount(target) {
       if(active())manualSubmit.disabled=recoveryRequired||manualSubmitted;
     }
   };
+  const showReceivedServerError=(error,message)=>{
+    if(error.message==='POS_INVALID_RECEIVED_EVIDENCE'&&receivedEnabled.checked){
+      receivedError(receivedAmount,message);
+      clearManualReview();
+    }
+  };
   const submitManualOrder=async raw=>{
     raw.quote_token=manualQuote.quote_token;
     try{sessionStorage.setItem(storageKey,manualKey);storedIntent=manualKey;}
@@ -386,10 +395,7 @@ export function mount(target) {
         POS_INVALID_MANUAL_ORDER:'El servidor rechazó los datos. Revisa la referencia, el nombre y el medio de pago.',
         POS_INVALID_RECEIVED_EVIDENCE:'El servidor rechazó la evidencia del importe recibido. Revisa los tres campos.'
       };
-      if(error.message==='POS_INVALID_RECEIVED_EVIDENCE'&&receivedEnabled.checked){
-        receivedError(receivedAmount,reasons.POS_INVALID_RECEIVED_EVIDENCE);
-        clearManualReview();
-      }
+      showReceivedServerError(error,reasons.POS_INVALID_RECEIVED_EVIDENCE);
       if(error.status===409||error.status===403)clearManualReview();
       recoveryRequired=!Object.hasOwn(reasons,error.message)||error.message==='POS_IDEMPOTENCY_CONFLICT';
       manualStatus.textContent=reasons[error.message]
