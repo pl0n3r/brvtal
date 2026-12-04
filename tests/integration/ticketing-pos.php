@@ -20,6 +20,14 @@ $statusRead=['action'=>'shift_status','event_id'=>'6'];
 posAssert(brvtalPosInput($statusRead)===['action'=>'shift_status','event_id'=>6],'typed status read');
 posDenies(static fn()=>brvtalPosInput($statusRead+['operator_admin_id'=>'1']),'POS_INVALID_FIELDS');
 posDenies(static fn()=>brvtalPosInput(array_replace($statusRead,['event_id'=>null])),'POS_INVALID_NUMBER');
+$keyedOpen=['action'=>'open','event_id'=>'6','opening_cash_cop'=>'50000','idempotency_key'=>str_repeat('o',32)];
+posAssert(brvtalPosInput($keyedOpen)['idempotency_key']===$keyedOpen['idempotency_key'],'typed opening key');
+foreach (['short',null,42] as $badKey) {
+    posDenies(static fn()=>brvtalPosInput(array_replace($keyedOpen,['idempotency_key'=>$badKey])),'POS_INVALID_SHIFT_KEY');
+    posDenies(static fn()=>brvtalPosInput(['action'=>'close','shift_id'=>'1','closing_cash_cop'=>'0',
+        'idempotency_key'=>$badKey]),'POS_INVALID_SHIFT_KEY');
+}
+posDenies(static fn()=>brvtalPosInput(array_replace($keyedOpen,['opening_cash_cop'=>null])),'POS_INVALID_NUMBER');
 $prepare=['action'=>'prepare','shift_id'=>'1','ticket_type_id'=>'10',
           'quantity'=>'1','method'=>'cash','idempotency_key'=>str_repeat('a',32)];
 posAssert(brvtalPosInput($prepare)['quantity']===1,'typed prepare');
@@ -322,6 +330,17 @@ foreach($quoteRows() as $index=>$row) {
         'legacy sale unchanged and provenance unknown');
 }
 posAssert(count($quoteRows())===count($legacy),'quote DDL preserves row count');
+// #2494: additive receipt storage, no changes to historical drawers or sales.
+$shiftMigration='migration_ticketing_pos_04.sql';
+$shiftSql=(string)file_get_contents(__DIR__.'/../../database/'.$shiftMigration);
+$shiftProof=static fn():array=>brvtalMigrationSchemaProof($db,$shiftMigration);
+$historicalShifts=$db->query('SELECT * FROM ticket_pos_shifts ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
+posAssert(brvtalMigrationProofDisposition($shiftMigration,$shiftProof())==='apply','shift receipt storage absent');
+brvtalMigrationAssertReconciliationSql($shiftMigration,$shiftSql,$shiftProof());
+$db->exec($shiftSql);$db->exec($shiftSql);
+posAssert(brvtalMigrationProofDisposition($shiftMigration,$shiftProof())==='baseline','shift receipt DDL replay');
+posAssert($db->query('SELECT * FROM ticket_pos_shifts ORDER BY id')->fetchAll(PDO::FETCH_ASSOC)===$historicalShifts
+    && (int)$db->query('SELECT COUNT(*) FROM ticket_pos_shift_requests')->fetchColumn()===0,'no historical backfill');
 // Only disposable fixture rows are removed to keep the original count assertions.
 $db->prepare('DELETE FROM ticket_pos_sales WHERE shift_id=?')->execute([$legacyShift]);
 $db->prepare('DELETE FROM ticket_pos_shifts WHERE id=?')->execute([$legacyShift]);
@@ -330,7 +349,7 @@ $db->prepare('DELETE FROM ticket_buyers WHERE id=?')->execute([$legacyBuyer]);
 foreach (['migration_ticketing_door_price_01.sql','migration_ticketing_stages_01.sql'] as $path) {
     $db->exec((string)file_get_contents(__DIR__.'/../../database/'.$path));
 }
-$open=['action'=>'open','event_id'=>'6','opening_cash_cop'=>'50000'];
+$open=$keyedOpen;
 posDenies(static fn()=>brvtalPosRun($db,1,'door',$open),'FORBIDDEN');
 $read=static fn(int $actor=1,?array $input=null)=>brvtalPosRun($db,$actor,'admin',$input??$statusRead);
 posAssert($read()===['state'=>'not_found'],'no shift before opening');
@@ -345,7 +364,10 @@ posAssert($read()===$openState,'own durable open shift');
 posAssert($read(2)===['state'=>'not_found'],'other operator cannot see shift');
 posAssert($read(1,['action'=>'shift_status','event_id'=>'7'])===['state'=>'not_found'],'other event isolated');
 posAssert($shift['status']==='open','open drawer');
-posDenies(static fn()=>brvtalPosRun($db,1,'admin',$open),'POS_SHIFT_ALREADY_OPEN');
+posAssert(brvtalPosRun($db,1,'admin',$open)===$shift,'lost opening response replays original receipt');
+posDenies(static fn()=>brvtalPosRun($db,1,'admin',array_replace($open,['opening_cash_cop'=>'50001'])),'POS_IDEMPOTENCY_CONFLICT');
+posDenies(static fn()=>brvtalPosRun($db,1,'admin',array_replace($open,['event_id'=>'7'])),'POS_IDEMPOTENCY_CONFLICT');
+posDenies(static fn()=>brvtalPosRun($db,1,'admin',array_replace($open,['idempotency_key'=>str_repeat('n',32)])),'POS_SHIFT_ALREADY_OPEN');
 posDenies(static fn()=>brvtalPosRun($db,2,'admin',['action'=>'prepare']+$prepare),
     'POS_SHIFT_UNAVAILABLE');
 posDenies(static fn()=>brvtalPosRun($db,1,'admin',
@@ -431,14 +453,33 @@ posAssert($cancel['status']==='cancelled','cancel preparation');
 posDenies(static fn()=>brvtalPosRun($db,1,'admin',[
     'action'=>'confirm','sale_id'=>(string)$second['sale_id'],
     'confirmation_token'=>$second['confirmation_token'],'confirm'=>true]),'POS_SALE_UNAVAILABLE');
-$close=brvtalPosRun($db,1,'admin',[
-    'action'=>'close','shift_id'=>(string)$shift['shift_id'],'closing_cash_cop'=>'70000']);
+$pending=brvtalPosRun($db,1,'admin',array_replace($req,['idempotency_key'=>'shift-close-pending-00000001']));
+$pendingConfirm=['action'=>'confirm','sale_id'=>(string)$pending['sale_id'],
+    'confirmation_token'=>$pending['confirmation_token'],'confirm'=>true];
+$closeRequest=['action'=>'close','shift_id'=>(string)$shift['shift_id'],'closing_cash_cop'=>'70000',
+    'idempotency_key'=>str_repeat('c',32)];
+posDenies(static fn()=>brvtalPosRun($db,2,'admin',$closeRequest),'POS_SHIFT_UNAVAILABLE');
+$close=brvtalPosRun($db,1,'admin',$closeRequest);
+$afterClose=$snapshotRead();
+posAssert(brvtalPosRun($db,1,'admin',$closeRequest)===$close && $snapshotRead()===$afterClose,
+    'lost close response replays immutable receipt');
+posAssert(brvtalPosRun($db,1,'admin',$open)===$shift,'opening replay after close never opens another drawer');
+posDenies(static fn()=>brvtalPosRun($db,1,'admin',array_replace($closeRequest,['closing_cash_cop'=>'70001'])),'POS_IDEMPOTENCY_CONFLICT');
+posDenies(static fn()=>brvtalPosRun($db,1,'admin',array_replace($closeRequest,['shift_id'=>'999999'])),'POS_IDEMPOTENCY_CONFLICT');
+posDenies(static fn()=>brvtalPosRun($db,1,'admin',array_replace($closeRequest,['idempotency_key'=>str_repeat('n',32)])),'POS_SHIFT_UNAVAILABLE');
+posDenies(static fn()=>brvtalPosRun($db,2,'admin',$closeRequest),'POS_SHIFT_UNAVAILABLE');
+posDenies(static fn()=>brvtalPosRun($db,1,'admin',$pendingConfirm),'POS_SALE_UNAVAILABLE');
+posAssert($db->query('SELECT status FROM ticket_pos_sales WHERE id='.(int)$pending['sale_id'])->fetchColumn()==='cancelled'
+    && $snapshotRead()===$afterClose,'close cancels only unpaid preparation and rejects late confirmation');
+posAssert((int)$db->query('SELECT COUNT(*) FROM ticket_pos_shift_requests')->fetchColumn()===2,'one receipt per operation');
+posAssert(brvtalPosRun($db,1,'admin',$confirm)['replayed'],'historical paid receipt remains read-only after close');
 posAssert($close['expected_cash_cop']===75000&&$close['cash_difference_cop']===-5000,
     'cash variance excludes Wompi and cancelled sale');
 posDenies(static fn()=>brvtalPosRun($db,1,'admin',$req),'POS_SHIFT_UNAVAILABLE');
 posAssert($read()===['state'=>'closed','shift_id'=>$shift['shift_id'],'event_id'=>6,'preparations'=>[]],
     'closed physical drawer has durable sale evidence');
 $empty=brvtalPosRun($db,2,'admin',array_replace($open,['opening_cash_cop'=>'0']));
+posAssert($empty['shift_id']!==$shift['shift_id'],'identical client key scoped to another operator');
 brvtalPosRun($db,2,'admin',['action'=>'close','shift_id'=>(string)$empty['shift_id'],'closing_cash_cop'=>'0']);
 posAssert($read(2)===['state'=>'unverifiable'],'empty zero-cash closure is not proof of physical identity');
 // Real-owner lane is allowed without synthetic-mode flag but only on the
@@ -837,6 +878,65 @@ try {
     if(is_resource($process))proc_close($process);
 }
 echo "T24 scoped offline receipts, legacy ambiguity, rollback and concurrency passed.\n";
+
+// #2494: two real connections, both serial orders of close vs confirmation.
+$runRace=static function(array $first,array $second)use($db,$host,$port,$name,$user,$pass):array {
+    $worker='require $argv[1]; $x=json_decode(stream_get_contents(STDIN),true,512,JSON_THROW_ON_ERROR);'
+        .'$db=new PDO($x["dsn"],$x["user"],$x["pass"],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);'
+        .'$db->exec("SET innodb_lock_wait_timeout=5"); echo "ready\n"; flush();'
+        .'try {$r=brvtalPosRun($db,3,"admin",$x["raw"]); echo json_encode(["status"=>$r["status"],"cash_sales_cop"=>$r["cash_sales_cop"]??null]);}'
+        .'catch (DomainException $e) {echo json_encode(["error"=>$e->getMessage()]);}';
+    $db->beginTransaction();$process=null;$pipes=[];
+    try {
+        $typed=brvtalPosInput($first);
+        $receipt=$typed['action']==='close'?brvtalPosClose($db,3,$typed):brvtalPosConfirm($db,3,$typed);
+        $process=proc_open([PHP_BINARY,'-r',$worker,__DIR__.'/../../config/ticketing_pos.php'],
+            [['pipe','r'],['pipe','w'],['pipe','w']],$pipes);
+        posAssert(is_resource($process),'shift race process');
+        fwrite($pipes[0],json_encode(['dsn'=>"mysql:host=$host;port=$port;dbname=$name;charset=utf8mb4",
+            'user'=>$user,'pass'=>$pass,'raw'=>$second],JSON_THROW_ON_ERROR));
+        fclose($pipes[0]);stream_set_timeout($pipes[1],10);
+        posAssert(trim((string)fgets($pipes[1]))==='ready','shift contender connected');
+        $readable=[$pipes[1]];$write=null;$except=null;
+        posAssert(stream_select($readable,$write,$except,0,200000)===0,'contender waits on held mutex');
+        $db->commit();
+        $response=stream_get_contents($pipes[1]);
+        posAssert(!stream_get_meta_data($pipes[1])['timed_out'] && is_string($response)
+            && str_starts_with($response,'{'),'bounded contender result');
+        $result=json_decode($response,true,8,JSON_THROW_ON_ERROR);
+        posAssert(is_array($result),'shift contender response');
+        return [$receipt,$result];
+    } finally {
+        if ($db->inTransaction()) $db->rollBack();
+        foreach ($pipes as $pipe) if (is_resource($pipe)) fclose($pipe);
+        if (is_resource($process)) proc_close($process);
+    }
+};
+foreach ([true,false] as $closeFirst) {
+    $suffix=$closeFirst?'a':'b';
+    $raceOpen=['action'=>'open','event_id'=>'8','opening_cash_cop'=>'1000','idempotency_key'=>str_repeat('open'.$suffix,6)];
+    $raceShift=brvtalPosRun($db,3,'admin',$raceOpen);
+    $raceSale=brvtalPosRun($db,3,'admin',array_replace($prepare,['shift_id'=>(string)$raceShift['shift_id'],
+        'ticket_type_id'=>'12','idempotency_key'=>str_repeat('sale'.$suffix,6)]));
+    $raceConfirm=['action'=>'confirm','sale_id'=>(string)$raceSale['sale_id'],
+        'confirmation_token'=>$raceSale['confirmation_token'],'confirm'=>true];
+    $raceClose=['action'=>'close','shift_id'=>(string)$raceShift['shift_id'],'closing_cash_cop'=>'26000',
+        'idempotency_key'=>str_repeat('close'.$suffix,6)];
+    $ordersBefore=(int)$db->query('SELECT COUNT(*) FROM ticket_orders WHERE event_id=8')->fetchColumn();
+    [$firstReceipt,$secondResult]=$closeFirst?$runRace($raceClose,$raceConfirm):$runRace($raceConfirm,$raceClose);
+    $closed=brvtalPosRun($db,3,'admin',$raceClose);
+    if ($closeFirst) {
+        posAssert($firstReceipt===$closed && $secondResult===['error'=>'POS_SALE_UNAVAILABLE']
+            && $closed['cash_sales_cop']===0,'close wins: no authenticated sale');
+    } else {
+        posAssert($firstReceipt['status']==='paid' && $secondResult===['status'=>'closed','cash_sales_cop'=>25000]
+            && $closed['expected_cash_cop']===26000,'confirm wins: paid cash included exactly once');
+    }
+    posAssert((int)$db->query('SELECT COUNT(*) FROM ticket_orders WHERE event_id=8')->fetchColumn()===$ordersBefore+($closeFirst?0:1),
+        'concurrent close/confirm never duplicates an order');
+    posAssert(brvtalPosRun($db,3,'admin',$raceOpen)===$raceShift,'historical open remains replayable');
+}
+echo "T24 shift idempotency and close/confirm serialization passed.\n";
 
 // Negative proof against an empty, isolated schema; never modify the historical fixture rows.
 $negativeName=$name.'_quote';
