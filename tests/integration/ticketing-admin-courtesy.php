@@ -186,7 +186,10 @@ try {
         'invite_status','status','resend_requests','mail_state','recipient_email','incident'];
     foreach ($all['rows'] as $row) courtesyReadAssert(array_keys($row)===$allowed,'exact projection');
     foreach ($all['rows'] as $row)
-        courtesyReadAssert($row['recipient_email']==='invitado'.$row['id'].'@example.test','own guest email');
+        courtesyReadAssert($row['recipient_email']===($row['id']===108?null:'invitado'.$row['id'].'@example.test'),
+            'own guest email, none for incoherent linkage');
+    courtesyReadAssert(brvtalCourtesyAdminRead($db,7,['invite_id'=>'108'])['rows'][0]['recipient_email']===null,
+        'detail fails closed');
     $json=json_encode($all,JSON_THROW_ON_ERROR);
     foreach (['guest@example.test','recipient_digest','request_digest','BRVTAL:T1:','Private fixture',
         'provider103','public_id','recipient_hint'] as $secret)

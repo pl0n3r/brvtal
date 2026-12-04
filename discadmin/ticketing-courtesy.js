@@ -127,7 +127,7 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   const search=button('Consultar invitaciones');search.type='submit';filters.append(search);
   const listStatus=document.createElement('p');listStatus.className='tk-status';listStatus.setAttribute('role','status');
   const results=document.createElement('div');results.className='tk-table-wrap';
-  const detail=document.createElement('div');detail.setAttribute('aria-live','polite');detail.tabIndex=-1;
+  const detail=document.createElement('div');detail.setAttribute('aria-live','polite');detail.tabIndex=-1;detail.style.overflowWrap='anywhere';
   const more=button('Cargar más',()=>void load(true));more.hidden=true;
   let catalog=[],cursor=null,request=0,query='',pendingIssue=null,busy=false,ready=false;
   let capacityState='loading';

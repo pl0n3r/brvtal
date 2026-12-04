@@ -159,6 +159,7 @@ for(const width of [390,1440])test(`Cortesías: muestra el correo del invitado a
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
   await row.getByRole('button',{name:'Ver detalle'}).click();
   await expect(page.locator('[aria-live="polite"]')).toContainText(long.recipient_email);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
 });
 test('Cortesías: no escribe si la revalidación cambia el estado',async({page})=>{
   let writes=0;
