@@ -61,7 +61,7 @@ function brvtalCourtesyAdminMailSql(PDO $db): array
             AND m.provider_message_id IS NULL THEN 'queued' ELSE 'unknown' END"];
 }
 
-/** No writes, no buyer join, no bearer or recipient columns. Recheck the current staff role. */
+/** No writes, no bearer or digests; the guest email is the only buyer column. Recheck the current staff role. */
 function brvtalCourtesyAdminRead(PDO $db, int $actor, array $raw): array
 {
     if ($actor < 1) {
@@ -208,7 +208,9 @@ function brvtalCourtesyAdminSnapshot(PDO $db, array $f): array
     $limit = $f['limit'] + 1;
     $q = $db->prepare("SELECT i.id,i.event_id,ev.title AS event_title,i.ticket_type_id,t.name AS ticket_type_name,
         i.category,i.created_at_utc,i.status AS invite_status,$state AS status,
-        i.resend_requests,$mailState AS mail_state" . $from . $mailJoins . $filter
+        i.resend_requests,$mailState AS mail_state,
+        b.email AS recipient_email" . $from . $mailJoins
+        . ' LEFT JOIN ticket_orders o ON o.id=i.order_id LEFT JOIN ticket_buyers b ON b.id=o.buyer_id' . $filter
         . " ORDER BY i.id DESC LIMIT $limit");
     $q->execute($params);
     $rows = $q->fetchAll(PDO::FETCH_ASSOC);

@@ -6,7 +6,7 @@ const source=readFileSync('discadmin/ticketing-courtesy.js','utf8');
 const css=readFileSync('discadmin/ticketing.css','utf8');
 const legacyCatalog={ok:true,events:[{id:1,title:'Genesis',ticket_types:[{id:11,name:'General'}]}]};
 const catalog=[{event_id:1,event_title:'Genesis',ticket_type_id:11,ticket_type_name:'General'}];
-const invite=(id=5,status='issued',mail_state='queued')=>({id,event_id:1,event_title:'Genesis',ticket_type_id:11,ticket_type_name:'General',category:'artist',created_at_utc:'2026-11-27 00:00:00',status,invite_status:status,resend_requests:0,incident:false,mail_state});
+const invite=(id=5,status='issued',mail_state='queued')=>({id,event_id:1,event_title:'Genesis',ticket_type_id:11,ticket_type_name:'General',category:'artist',created_at_utc:'2026-11-27 00:00:00',status,invite_status:status,resend_requests:0,incident:false,mail_state,recipient_email:`invitado${id}@example.test`});
 const issued=(id=5,replayed=false)=>({ok:true,data:{invite_id:id,replayed,queued:true,sent:false,qr:null}});
 const action=(id=5,status='queued')=>({ok:true,data:{invite_id:id,status,queued:status==='queued',sent:false}});
 
@@ -148,6 +148,17 @@ test('Cortesías: detalle, evidencia de correo y estados incompatibles',async({p
   await page.locator('[data-courtesy-invite="4"]').getByRole('button',{name:'Ver detalle'}).click();
   await expect(page.locator('[aria-live="polite"]')).toContainText('Cortesía #4');
   expect(requests).toHaveLength(0);
+});
+for(const width of [390,1440])test(`Cortesías: muestra el correo del invitado a ${width}px`,async({page})=>{
+  await page.setViewportSize({width,height:900});
+  const long={...invite(7,'issued','accepted'),recipient_email:`${'invitado.muy.largo'.repeat(5)}@example.test`};
+  await start(page,route=>reply(route,action()),{rows:[long]});
+  const row=page.locator('[data-courtesy-invite="7"]');
+  await expect(row.locator('td[data-label="Invitado"]')).toHaveText(long.recipient_email);
+  await expect(row.locator('td[data-label="Envío"]')).toHaveText('Aceptado por proveedor');
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+  await row.getByRole('button',{name:'Ver detalle'}).click();
+  await expect(page.locator('[aria-live="polite"]')).toContainText(long.recipient_email);
 });
 test('Cortesías: no escribe si la revalidación cambia el estado',async({page})=>{
   let writes=0;
