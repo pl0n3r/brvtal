@@ -127,7 +127,7 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
   const search=button('Consultar invitaciones');search.type='submit';filters.append(search);
   const listStatus=document.createElement('p');listStatus.className='tk-status';listStatus.setAttribute('role','status');
   const results=document.createElement('div');results.className='tk-table-wrap';
-  const detail=document.createElement('div');detail.setAttribute('aria-live','polite');detail.tabIndex=-1;
+  const detail=document.createElement('div');detail.setAttribute('aria-live','polite');detail.tabIndex=-1;detail.style.overflowWrap='anywhere';
   const more=button('Cargar más',()=>void load(true));more.hidden=true;
   let catalog=[],cursor=null,request=0,query='',pendingIssue=null,busy=false,ready=false;
   let capacityState='loading';
@@ -158,7 +158,7 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
     guidance.classList.toggle('tk-footer',Boolean(message));guidance.hidden=!message;
   }
   const labelFor=(pairs,value)=>pairs.find(([v])=>v===value)?.[1]||'Desconocido';
-  const summary=row=>['Cortesía #'+row.id,row.event_title,row.ticket_type_name,labelFor(categories,row.category),
+  const summary=row=>['Cortesía #'+row.id,row.event_title,row.ticket_type_name,row.recipient_email||'Correo no disponible',labelFor(categories,row.category),
     row.created_at_utc+' UTC',labelFor(states,row.status),mail[row.mail_state]||mail.unknown,
     'Reenvíos: '+row.resend_requests,row.incident?'Incidencia de estado':''].filter(Boolean).join(' · ');
   const sync=()=>{
@@ -212,7 +212,7 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
     if(!append)results.replaceChildren();
     if(!rows.length&&!append){results.textContent='No hay invitaciones para estos filtros.';return;}
     let table=results.querySelector('table');
-    const headings=['Referencia','Evento y boleta','Categoría','Estado','Correo','Acciones'];
+    const headings=['Referencia','Evento y boleta','Invitado','Categoría','Estado','Envío','Acciones'];
     if(!table){
       table=document.createElement('table');table.className='tk-table';
       const header=table.createTHead().insertRow();
@@ -221,9 +221,11 @@ export function mount(panel, active = () => panel.isConnected, csrf = '') {
     }
     for(const row of rows){
       const tr=table.tBodies[0].insertRow();tr.dataset.courtesyInvite=String(row.id);
-      ['#'+row.id,row.event_title+' · '+row.ticket_type_name,labelFor(categories,row.category),
+      ['#'+row.id,row.event_title+' · '+row.ticket_type_name,row.recipient_email||'No disponible',
+        labelFor(categories,row.category),
         labelFor(states,row.status)+(row.incident?' · Incidencia de estado':''),mail[row.mail_state]||mail.unknown]
-        .forEach((value,index)=>{const td=tr.insertCell();td.dataset.label=headings[index];td.textContent=value;});
+        .forEach((value,index)=>{const td=tr.insertCell();td.dataset.label=headings[index];td.textContent=value;
+          if(index===2)td.style.overflowWrap='anywhere';});
       const actions=tr.insertCell();actions.dataset.label='Acciones';
       const group=document.createElement('div');group.className='tk-entry-actions';
       group.append(button('Ver detalle',()=>void rowAction(row,'detail')));

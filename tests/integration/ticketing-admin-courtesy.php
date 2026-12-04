@@ -45,7 +45,9 @@ try {
         'CREATE TABLE event_ticket_types(id INT UNSIGNED PRIMARY KEY,event_id INT UNSIGNED,name VARCHAR(100),
             UNIQUE KEY type_event(id,event_id)) ENGINE=InnoDB',
         'CREATE TABLE ticket_orders(id BIGINT UNSIGNED PRIMARY KEY,event_id INT UNSIGNED NOT NULL,
-            status VARCHAR(24) NOT NULL,UNIQUE KEY order_event(id,event_id)) ENGINE=InnoDB',
+            status VARCHAR(24) NOT NULL,buyer_id BIGINT UNSIGNED NULL,
+            UNIQUE KEY order_event(id,event_id)) ENGINE=InnoDB',
+        'CREATE TABLE ticket_buyers(id BIGINT UNSIGNED PRIMARY KEY,email VARCHAR(190)) ENGINE=InnoDB',
         'CREATE TABLE ticket_order_items(id BIGINT UNSIGNED PRIMARY KEY,order_id BIGINT UNSIGNED,
             event_id INT UNSIGNED,ticket_type_id INT UNSIGNED,quantity INT UNSIGNED) ENGINE=InnoDB',
         "INSERT INTO events VALUES (1,'Evento uno'),(2,'Evento dos'),(3,'Evento tres')",
@@ -73,7 +75,8 @@ try {
         107=>[2,21,'artist','issued','issued',0],
         108=>[1,11,'staff','issued','issued',0],
     ];
-    $addOrder=$db->prepare("INSERT INTO ticket_orders VALUES (?,?,'paid')");
+    $addOrder=$db->prepare("INSERT INTO ticket_orders VALUES (?,?,'paid',?)");
+    $addBuyer=$db->prepare('INSERT INTO ticket_buyers VALUES (?,?)');
     $addItem=$db->prepare('INSERT INTO ticket_order_items VALUES (?,?,?,?,1)');
     $addEntry=$db->prepare("INSERT INTO ticket_entries(id,public_id,order_item_id,event_id,ticket_type_id,
         unit_number,status,issued_at_utc) VALUES (?,?,?,?,?,1,?,'2026-11-20')");
@@ -83,7 +86,8 @@ try {
     foreach ($cases as $id=>[$event,$type,$cat,$invite,$entry,$revision]) {
         // Broken cross-event linkage must be exposed as unknown, not as a valid used/issued ticket.
         $actualEvent=$id===108?2:$event; $actualType=$id===108?21:$type;
-        $addOrder->execute([$id,$actualEvent]);
+        $addBuyer->execute([$id,'invitado'.$id.'@example.test']);
+        $addOrder->execute([$id,$actualEvent,$id]);
         $addItem->execute([$id,$id,$actualEvent,$actualType]);
         $addEntry->execute([$id,str_pad((string)$id,16,'0',STR_PAD_LEFT),$id,$actualEvent,$actualType,$entry]);
         $addInvite->execute([$id,$event,$type,$id,$id,$cat,hash('sha256','recipient'.$id),
@@ -179,8 +183,13 @@ try {
         brvtal_ticket_inventory_usage($db,2,0,'2026-11-22')['courtesy']+
         brvtal_ticket_inventory_usage($db,3,0,'2026-11-22')['courtesy'],'no double count across types');
     $allowed=['id','event_id','event_title','ticket_type_id','ticket_type_name','category','created_at_utc',
-        'invite_status','status','resend_requests','mail_state','incident'];
+        'invite_status','status','resend_requests','mail_state','recipient_email','incident'];
     foreach ($all['rows'] as $row) courtesyReadAssert(array_keys($row)===$allowed,'exact projection');
+    foreach ($all['rows'] as $row)
+        courtesyReadAssert($row['recipient_email']===($row['id']===108?null:'invitado'.$row['id'].'@example.test'),
+            'own guest email, none for incoherent linkage');
+    courtesyReadAssert(brvtalCourtesyAdminRead($db,7,['invite_id'=>'108'])['rows'][0]['recipient_email']===null,
+        'detail fails closed');
     $json=json_encode($all,JSON_THROW_ON_ERROR);
     foreach (['guest@example.test','recipient_digest','request_digest','BRVTAL:T1:','Private fixture',
         'provider103','public_id','recipient_hint'] as $secret)
