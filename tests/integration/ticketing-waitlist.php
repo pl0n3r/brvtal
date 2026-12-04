@@ -549,15 +549,20 @@ $rotationSnapshot = static fn(): array => [
     $db->query('SELECT COUNT(*) FROM ticket_inventory_holds')->fetchColumn(),
 ];
 $db->beginTransaction();
-$before = $rotationSnapshot();
-$plan = $rotationRead();
-wlAssert($plan['waiting_entry_ids']===[1001,1002,1003],'original FIFO and id tie-break, eligibility');
-wlAssert($plan['return_priorities']===[
-    ['entry_id'=>1004,'priority_at_utc'=>'2026-11-20 20:00:00.000000'],
-    ['entry_id'=>1005,'priority_at_utc'=>'2026-11-20 20:00:00.000001'],
-],'expired only, inclusive expiry and stable tie-break at current UTC');
-wlAssert($db->inTransaction() && $rotationSnapshot()===$before,'read-only caller transaction and no mail/hold');
-$db->rollBack();
+try {
+    $before = $rotationSnapshot();
+    $plan = $rotationRead();
+    wlAssert($plan['waiting_entry_ids']===[1001,1002,1003],'original FIFO and id tie-break, eligibility');
+    wlAssert($plan['return_priorities']===[
+        ['entry_id'=>1004,'priority_at_utc'=>'2026-11-20 20:00:00.000000'],
+        ['entry_id'=>1005,'priority_at_utc'=>'2026-11-20 20:00:00.000001'],
+    ],'expired only, inclusive expiry and stable tie-break at current UTC');
+    wlAssert($db->inTransaction() && $rotationSnapshot()===$before,'read-only caller transaction and no mail/hold');
+} finally {
+    if ($db->inTransaction()) {
+        $db->rollBack();
+    }
+}
 
 // Fixture-only writes model previously persisted returns, not the new helper.
 $db->exec("INSERT INTO ticket_waitlist_return_priorities(entry_id,priority_at_utc) VALUES
@@ -566,45 +571,55 @@ $db->exec("INSERT INTO ticket_waitlist_return_priorities(entry_id,priority_at_ut
     (1010,'2026-11-23 00:00:00.000000'),(1008,'2026-11-24 00:00:00.000000'),
     (1012,'2026-11-25 00:00:00.000000')");
 $db->beginTransaction();
-$before=$rotationSnapshot();
-$plan=$rotationRead();
-wlAssert($plan['waiting_entry_ids']===[1003,1001,1002],'effective priority overrides creation without changing it');
-wlAssert($plan['return_priorities']===[
-    ['entry_id'=>1004,'priority_at_utc'=>'2026-11-20 21:00:00.123457'],
-    ['entry_id'=>1005,'priority_at_utc'=>'2026-11-20 21:00:00.123458'],
-],'strict tail of same active queue and microsecond increments');
-wlAssert($rotationRead(40,401)===['waiting_entry_ids'=>[1009],'return_priorities'=>[]]
-    && $rotationRead(41,410)===['waiting_entry_ids'=>[1010],'return_priorities'=>[]]
-    && $rotationRead(40,402)===['waiting_entry_ids'=>[],'return_priorities'=>[]],
-    'other type, event and empty queue isolated');
 try {
-    $rotationRead(40,410);
-    wlAssert(false,'foreign type rejected');
-} catch (DomainException $e) {
-    wlAssert($e->getMessage()==='WAITLIST_TYPE_CLOSED','event/type ownership');
+    $before=$rotationSnapshot();
+    $plan=$rotationRead();
+    wlAssert($plan['waiting_entry_ids']===[1003,1001,1002],'effective priority overrides creation without changing it');
+    wlAssert($plan['return_priorities']===[
+        ['entry_id'=>1004,'priority_at_utc'=>'2026-11-20 21:00:00.123457'],
+        ['entry_id'=>1005,'priority_at_utc'=>'2026-11-20 21:00:00.123458'],
+    ],'strict tail of same active queue and microsecond increments');
+    wlAssert($rotationRead(40,401)===['waiting_entry_ids'=>[1009],'return_priorities'=>[]]
+        && $rotationRead(41,410)===['waiting_entry_ids'=>[1010],'return_priorities'=>[]]
+        && $rotationRead(40,402)===['waiting_entry_ids'=>[],'return_priorities'=>[]],
+        'other type, event and empty queue isolated');
+    try {
+        $rotationRead(40,410);
+        wlAssert(false,'foreign type rejected');
+    } catch (DomainException $e) {
+        wlAssert($e->getMessage()==='WAITLIST_TYPE_CLOSED','event/type ownership');
+    }
+    putenv('BRVTAL_WAITLIST_TESTING=0');
+    try {
+        $rotationRead();
+        wlAssert(false,'closed offer guard must deny rotation');
+    } catch (DomainException $e) {
+        wlAssert($e->getMessage()==='WAITLIST_OFFERS_DISABLED','rotation uses existing offer gate');
+    } finally { putenv('BRVTAL_WAITLIST_TESTING=1'); }
+    wlAssert($db->inTransaction() && $rotationSnapshot()===$before,'guards do not commit or modify fixture');
+} finally {
+    if ($db->inTransaction()) {
+        $db->rollBack();
+    }
 }
-putenv('BRVTAL_WAITLIST_TESTING=0');
-try {
-    $rotationRead();
-    wlAssert(false,'closed offer guard must deny rotation');
-} catch (DomainException $e) {
-    wlAssert($e->getMessage()==='WAITLIST_OFFERS_DISABLED','rotation uses existing offer gate');
-} finally { putenv('BRVTAL_WAITLIST_TESTING=1'); }
-wlAssert($db->inTransaction() && $rotationSnapshot()===$before,'guards do not commit or modify fixture');
-$db->rollBack();
 // A priority from an ineligible but still waiting entry must also be
 // respected. An unrepresentable tail fails closed, with no implicit commit.
 $db->beginTransaction();
-$db->exec("INSERT INTO ticket_waitlist_return_priorities(entry_id,priority_at_utc)
-    VALUES (1011,'9999-12-31 23:59:59.999999')");
 try {
-    $rotationRead();
-    wlAssert(false,'rotation must reject DATETIME overflow');
-} catch (DomainException $e) {
-    wlAssert($e->getMessage()==='WAITLIST_ROTATION_PRIORITY_OVERFLOW' && $db->inTransaction(),
-        'rotation overflow leaves caller transaction intact');
+    $db->exec("INSERT INTO ticket_waitlist_return_priorities(entry_id,priority_at_utc)
+        VALUES (1011,'9999-12-31 23:59:59.999999')");
+    try {
+        $rotationRead();
+        wlAssert(false,'rotation must reject DATETIME overflow');
+    } catch (DomainException $e) {
+        wlAssert($e->getMessage()==='WAITLIST_ROTATION_PRIORITY_OVERFLOW' && $db->inTransaction(),
+            'rotation overflow leaves caller transaction intact');
+    }
+} finally {
+    if ($db->inTransaction()) {
+        $db->rollBack();
+    }
 }
-$db->rollBack();
 wlAssert($rotationSnapshot()===$before,'caller rollback restores snapshot');
 echo "T28 rotation read: FIFO, deterministic tail, isolated scope, fail-closed and caller-owned transaction passed.\n";
 
