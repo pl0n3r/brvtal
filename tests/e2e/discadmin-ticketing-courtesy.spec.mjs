@@ -370,7 +370,20 @@ test('Cortesías #2476: cero, negativo, desconocido, discrepancia y catálogo le
   await expect(page.getByRole('button',{name:'Emitir cortesía'})).toBeEnabled();
 });
 
-test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',async({page})=>{
+// Instrument only the synthetic module served by start(): the signal is emitted
+// after load() settles, including its continuation and any DOM updates.
+function raceSource(withoutGuard=false){
+  const listener='void load();});';
+  const guard='if(!alive()||token!==request)return;';
+  expect(source.split(listener)).toHaveLength(2);
+  expect(source.split(guard)).toHaveLength(3);
+  const instrumented=source.replace(listener,`const requestedStatus=filters.elements.namedItem('status').value;
+    void load().then(()=>{(window.__courtesyCompleted??=[]).push(requestedStatus);});});`);
+  // Mutation control: remove only the success-path request-token guard in memory.
+  return withoutGuard?instrumented.replace(guard,'if(!alive())return;'):instrumented;
+}
+
+async function staleScenario(page,withoutGuard=false){
   let releaseOld,releaseWrite;
   const oldGate=new Promise(resolve=>{releaseOld=resolve;});
   const writeGate=new Promise(resolve=>{releaseWrite=resolve;});
@@ -380,7 +393,7 @@ test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',
   await start(page,async route=>{
     postBody=route.request().postDataJSON();await writeGate;revoked=true;
     return reply(route,action(5,'revoked'));
-  },{readResponder:async route=>{
+  },{sourceOverride:raceSource(withoutGuard),readResponder:async route=>{
     const params=new URL(route.request().url()).searchParams;
     if(params.get('status')==='issued'&&mode==='race'){
       oldStarted=true;await oldGate;return allocationReply(route);
@@ -397,9 +410,18 @@ test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',
   await typeSelect(page).selectOption('12');
   await page.getByLabel('Filtrar estado').selectOption('used');await search.click();
   await expect(view).toContainText('Asignado: 7 · Consumido: 2 · Restante de asignación: 5');
-  const oldResponse=page.waitForResponse(res=>res.url().includes('status=issued'));
-  releaseOld();await oldResponse;
-  await expect(view).toContainText('Asignado: 7 · Consumido: 2 · Restante de asignación: 5');
+  const completed=()=>page.evaluate(()=>window.__courtesyCompleted??[]);
+  await expect.poll(completed).toEqual(['used']);
+  releaseOld();
+  await expect.poll(completed).toEqual(['used','issued']);
+  const fresh='Asignado: 7 · Consumido: 2 · Restante de asignación: 5';
+  if(withoutGuard){
+    // The same post-barrier assertion would fail without the production guard.
+    await expect(view).toContainText('Asignado: 2 · Consumido: 4 · Restante de asignación: -2');
+    await expect(view).not.toContainText(fresh);
+    return;
+  }
+  await expect(view).toContainText(fresh);
   mode='error';await search.click();
   await expect(view).toContainText('no disponible');
   await expect(view).not.toContainText('Asignado: 7');
@@ -411,4 +433,11 @@ test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',
   releaseWrite();
   await expect(page.locator('[data-courtesy-status]')).toContainText('Cortesía revocada');
   await expect(view).toContainText('Asignado: 7 · Consumido: 1 · Restante de asignación: 6');
+}
+
+test('Cortesías #2476: respuesta obsoleta, error y relectura tras revocación',async({page})=>{
+  await staleScenario(page);
+});
+test('Cortesías #2491: control negativo sin guard detecta la respuesta obsoleta',async({page})=>{
+  await staleScenario(page,true);
 });
