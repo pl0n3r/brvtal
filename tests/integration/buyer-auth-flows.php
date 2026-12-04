@@ -216,6 +216,7 @@ function buyerAuthMissingMailKeyHttpCheck(
                 'authenticated grant and policy fail closed with fixture guards off');
             $disabledUnsubscribe = '/api/ticketing/recovery-unsubscribe.php';
             buyerAuthAssert($send($disabledUnsubscribe)['status']===404
+                && $send($disabledUnsubscribe,'GET',null,['Accept: text/html'])['status']===404
                 && $send($disabledUnsubscribe,'POST',['action'=>'unsubscribe','affirmative'=>true,'token'=>str_repeat('A',108)],
                     ['Origin: https://www.brvtal.com.co'])['status']===404,
                 'anonymous unsubscribe fixture guard denies before accessing consent tables');
@@ -428,6 +429,7 @@ function buyerAuthMissingMailKeyHttpCheck(
                 buyerAuthAssert(file_put_contents($configPath,'<?php return '.var_export($withoutMaterial,true).';')!==false,
                     'remove only synthetic material');
                 $assertResponse($send($unsubscribePath),404,'unavailable');
+                $assertResponse($send($unsubscribePath,'GET',null,['Accept: text/html']),404,'unavailable');
                 $assertResponse($send($unsubscribePath,'POST',$payload,$origin),404,'unavailable');
             } finally {
                 buyerAuthAssert(file_put_contents($configPath,'<?php return '.var_export($fixture,true).';')!==false,
@@ -441,14 +443,20 @@ function buyerAuthMissingMailKeyHttpCheck(
                 buyerAuthAssert(is_dir($captureDir) && is_dir($baseline), 'verified visual fixture directories');
                 buyerAuthAssert(copy($baseline.'/api/ticketing/recovery-unsubscribe.php',
                     $root.'/api/ticketing/recovery-unsubscribe-baseline.php'), 'isolated baseline source');
+                $report = $directory.'/unsubscribe-browser.json';
                 $browser = proc_open(['node','node_modules/@playwright/test/cli.js','test',
-                    'tests/e2e/recovery-unsubscribe.spec.mjs','--project=chromium','--workers=1','--retries=0'],
-                    [0=>['pipe','r'],1=>['file','/dev/null','w'],2=>['file','/dev/null','w']],
+                    'tests/e2e/recovery-unsubscribe.spec.mjs','--project=chromium','--workers=1','--retries=0','--reporter=json'],
+                    [0=>['pipe','r'],1=>['file',$report,'w'],2=>['file','/dev/null','w']],
                     $browserPipes,$sourceRoot,array_merge((array)getenv(),[
                         'BRVTAL_UNSUB_BROWSER_URL'=>$url,'BRVTAL_UNSUB_BROWSER_TOKEN'=>$token]));
                 buyerAuthAssert(is_resource($browser),'start isolated browser');
                 fclose($browserPipes[0]);
-                buyerAuthAssert(proc_close($browser)===0,'real HTTP browser confirmation');
+                $browserExit = proc_close($browser);
+                if ($browserExit !== 0 && preg_match_all('/recovery-unsubscribe\.spec\.mjs:\d+:\d+/',
+                    (string)file_get_contents($report),$locations)) {
+                    echo implode(' ',array_unique($locations[0])).PHP_EOL;
+                }
+                buyerAuthAssert($browserExit===0,'real HTTP browser confirmation');
                 buyerAuthAssert($snapshot()!==$beforeUnsubscribe,'browser explicit confirmation mutates ledger');
                 echo "BR2457_BROWSER_PASS: actual HTTP, two widths and keyboard\n";
             }
