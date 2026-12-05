@@ -672,8 +672,29 @@ jobs:
           done
           install -m 0600 "$BRVTAL_VISUAL_EVIDENCE/manifest.json" "$target/manifest.json"
 
+      - name: Stage synthetic RSVP browser evidence
+        id: rsvp_evidence
+        if: success()
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          target=artifacts/concept05-positive/rsvp-2170
+          mkdir -p "$target"
+          for width in 390 1440; do
+            for stage in before editor active full inbox; do
+              file="$stage-$width.png"
+              test -s "artifacts/rsvp-2170/$file"
+              test ! -L "artifacts/rsvp-2170/$file"
+              install -m 0600 "artifacts/rsvp-2170/$file" "$target/$file"
+            done
+          done
+          echo 'has_evidence=true' >> "$GITHUB_OUTPUT"
+
       - name: Upload verified Concept 05 owner-v2 A/B captures and status evidence
-        if: success() && steps.concept05_evidence.outputs.has_evidence == 'true' || success() && steps.status_evidence.outputs.required == 'true'
+        if: success() && steps.concept05_evidence.outputs.has_evidence == 'true' || success() && steps.status_evidence.outputs.required == 'true' || success() && steps.rsvp_evidence.outputs.has_evidence == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: concept05-owner-v2-ab-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}
@@ -692,6 +713,16 @@ jobs:
             artifacts/concept05-positive/status-budget/status-budget-before-1440.png
             artifacts/concept05-positive/status-budget/status-budget-after-1440.png
             artifacts/concept05-positive/status-budget/manifest.json
+            artifacts/concept05-positive/rsvp-2170/before-390.png
+            artifacts/concept05-positive/rsvp-2170/editor-390.png
+            artifacts/concept05-positive/rsvp-2170/active-390.png
+            artifacts/concept05-positive/rsvp-2170/full-390.png
+            artifacts/concept05-positive/rsvp-2170/inbox-390.png
+            artifacts/concept05-positive/rsvp-2170/before-1440.png
+            artifacts/concept05-positive/rsvp-2170/editor-1440.png
+            artifacts/concept05-positive/rsvp-2170/active-1440.png
+            artifacts/concept05-positive/rsvp-2170/full-1440.png
+            artifacts/concept05-positive/rsvp-2170/inbox-1440.png
           if-no-files-found: error
           retention-days: 14
 
